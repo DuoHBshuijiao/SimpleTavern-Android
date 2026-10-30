@@ -88,6 +88,9 @@ dependencies {
     // Scene layer. Materials are compiled by matc into src/main/assets/materials (see compileMaterials below).
     implementation("com.google.android.filament:filament-android:$filamentVersion")
     implementation("com.google.android.filament:filament-utils-android:$filamentVersion")
+    // Card faces render message Markdown into spans (scene/CardMarkdown.kt).
+    implementation("org.commonmark:commonmark:0.22.0")
+    implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.22.0")
 
     // Screenshot checks on the JVM: ./gradlew :app:testDebugUnitTest, images land in app/build/outputs/roborazzi.
     testImplementation("junit:junit:4.13.2")

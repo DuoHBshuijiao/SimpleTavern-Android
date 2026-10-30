@@ -6,6 +6,7 @@ import android.opengl.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.simpletavern.app.stage.FaceSamples
 import com.google.android.filament.Camera
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
@@ -41,6 +42,8 @@ class TableScene(
     assets: AssetManager,
     private val scene: Scene,
     private val camera: Camera,
+    /** What the top card's face shows until real sessions are read. */
+    face: FaceSamples.Sample,
     private val onDressed: () -> Unit,
 ) {
     private val materials = mutableListOf<Material>()
@@ -103,7 +106,7 @@ class TableScene(
         val main = Handler(Looper.getMainLooper())
         val started = System.nanoTime()
         thread(name = "stage-print") {
-            val prints = Prints.paint(assets)
+            val prints = Prints.paint(assets, face)
             val painted = System.nanoTime()
             main.post {
                 val picked = System.nanoTime()
@@ -120,11 +123,8 @@ class TableScene(
         fun recycle() { face.recycle(); back.recycle(); tile.recycle() }
 
         companion object {
-            fun paint(assets: AssetManager) = Prints(
-                face = CardPrint.face(
-                    index = "A", suit = "♠", speaker = "序 章",
-                    body = "灯从头顶落下来，照在这张牌上。\n\n金边应当在它转动时亮一下，又暗下去；纸面是哑的，只有一层很薄的光。\n\n这是牌桌上的第一张牌。",
-                ),
+            fun paint(assets: AssetManager, sample: FaceSamples.Sample) = Prints(
+                face = CardPrint.face(sample.index, sample.suit, sample.markdown),
                 back = CardPrint.back("序章", hue = 0xFFB0526A.toInt()),
                 tile = CardPrint.floorTile(),
                 sky = StudioLight.read(assets),

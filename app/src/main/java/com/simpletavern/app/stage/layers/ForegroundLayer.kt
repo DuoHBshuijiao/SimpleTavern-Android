@@ -29,6 +29,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.simpletavern.app.stage.scene.CardType
 import com.simpletavern.app.stage.scene.FrameStats
 import com.simpletavern.app.stage.scene.Quality
 import kotlin.math.abs
@@ -83,8 +84,9 @@ fun FrameHud(
     Box(modifier.fillMaxSize()) {
         Column(Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 10.dp, top = 4.dp)) {
             BasicText(
-                text = "%.0f/%.0fHz  %.0ffps  %.1fms  max %.1f\nGPU %.1fms  jank %d/s  skip %d/s".format(
-                    s.refreshHz, s.maxHz, s.fps, s.frameMs, s.worstMs, s.gpuMs, s.janksPerSecond, s.skipsPerSecond,
+                // The last line names the card fonts in use, to check on the phone that Chinese got the serif.
+                text = "%.0f/%.0fHz  %.0ffps  %.1fms  max %.1f\nGPU %.1fms  jank %d/s  skip %d/s\n%s".format(
+                    s.refreshHz, s.maxHz, s.fps, s.frameMs, s.worstMs, s.gpuMs, s.janksPerSecond, s.skipsPerSecond, CardType.description,
                 ),
                 style = style,
             )

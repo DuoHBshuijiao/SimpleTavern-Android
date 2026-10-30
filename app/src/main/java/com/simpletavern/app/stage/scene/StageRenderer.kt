@@ -18,6 +18,7 @@ import com.google.android.filament.android.UiHelper
 import com.google.android.filament.utils.Utils
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import com.simpletavern.app.stage.FaceSamples
 
 /** What the corner HUD shows, refreshed twice a second. */
 data class FrameStats(
@@ -68,6 +69,7 @@ class StageRenderer(
     private val clock: StageClock,
     /** Freezes the generating mood for screenshots. */
     private val fixedEnergy: Float? = null,
+    face: FaceSamples.Sample = FaceSamples.all[0],
 ) : Choreographer.FrameCallback {
     private val engine: Engine
     private val renderer: Renderer
@@ -120,7 +122,7 @@ class StageRenderer(
         view.dithering = View.Dithering.TEMPORAL
 
         // The opening shot starts once the table is on screen, not while its printing is still being painted.
-        table = TableScene(engine, context.assets, filamentScene, camera) { clock.restart() }
+        table = TableScene(engine, context.assets, filamentScene, camera, face) { clock.restart() }
         backdrop = BackdropPass(engine, context.assets, camera)
         apply(Quality())
 

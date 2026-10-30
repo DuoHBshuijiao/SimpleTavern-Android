@@ -3,8 +3,11 @@ package com.simpletavern.app.stage.scene
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
@@ -56,37 +59,76 @@ object CardPrint {
     private val serif: Typeface get() = CardType.regular
     private val serifBold: Typeface get() = CardType.bold
 
-    fun face(index: String, suit: String, speaker: String, body: String, isUser: Boolean = false): Side {
+    /** Who a message card speaks for, printed as the suit under its number: red for the user, black for the rest. */
+    enum class Suit(val glyph: String, val red: Boolean) { CHARACTER("♠", false), USER("♥", true), SYSTEM("♣", false) }
+
+    // The body's window on the face: below the top-left index, above the bottom-right one.
+    private const val BODY_X = 90f
+    private const val BODY_Y = 184f
+    private const val BODY_W = 588
+    private const val BODY_H = 712f
+    private const val BODY_SIZE = 33f
+    private const val BODY_LEADING = 19f
+
+    private val ART_INK = CardMarkdown.Ink(body = INK, muted = 0xFF6E5B47.toInt(), code = 0xFF4A3B2A.toInt(), foil = GOLD)
+    private val FINISH_INK = CardMarkdown.Ink(body = INK_FINISH, muted = INK_FINISH, code = INK_FINISH, foil = FOIL)
+
+    /**
+     * A message card: [index] (the message's number) and [suit] in two corners, [markdown] in the window between.
+     * Text that does not fit stops at the last whole line, which fades out as the cue to scroll.
+     */
+    fun face(index: Int, suit: Suit, markdown: String): Side {
         val (art, finish, cs) = pair()
         val (g, k) = cs
         paper(art)
         k.drawColor(PAPER_FINISH)
         for ((c, col) in listOf(g to GOLD, k to FOIL)) faceFrame(c, col)
 
-        val tint = if (isUser) RED else INK
+        val number = index.toString()
         for (flip in listOf(false, true)) {
-            for ((c, col) in listOf(g to tint, k to INK_FINISH)) {
+            for ((c, col) in listOf(g to if (suit.red) RED else INK, k to INK_FINISH)) {
                 c.save()
                 if (flip) c.rotate(180f, 384f, 536f)
-                val p = text(col, 46f, serifBold).apply { textAlign = Paint.Align.CENTER }
-                c.drawText(index, 80f, 112f, p)
+                val p = text(col, 44f, serifBold).apply { textAlign = Paint.Align.CENTER }
+                // Long numbers narrow to stay inside the frame.
+                p.measureText(number).let { w -> if (w > 62f) p.textSize *= 62f / w }
+                c.drawText(number, 80f, 112f, p)
                 p.textSize = 34f; p.typeface = serif
-                c.drawText(suit, 80f, 154f, p)
+                c.drawText(suit.glyph, 80f, 154f, p)
                 c.restore()
             }
         }
-        for ((c, col) in listOf(g to 0xDB2A241D.toInt(), k to INK_FINISH)) {
-            val p = text(col, 27f, serifBold).apply { textAlign = Paint.Align.CENTER; letterSpacing = 0.33f }
-            c.drawText(speaker, 388f, 122f, p)
-        }
-        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = INK; textSize = 35f; typeface = serif }
-        val layout = StaticLayout.Builder.obtain(body, 0, body.length, bodyPaint, 588)
+
+        val body = CardMarkdown.render(markdown, gap = BODY_SIZE * 0.55f)
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = BODY_SIZE; typeface = serif }
+        val layout = StaticLayout.Builder.obtain(body, 0, body.length, paint, BODY_W)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(27f, 1f)
+            .setLineSpacing(BODY_LEADING, 1f)
             .build()
-        g.save(); g.translate(90f, 194f); layout.draw(g); g.restore()
-        bodyPaint.color = INK_FINISH
-        k.save(); k.translate(90f, 194f); layout.draw(k); k.restore()
+        var last = layout.lineCount - 1
+        while (last > 0 && layout.getLineBottom(last) > BODY_H) last--
+        val overflow = last < layout.lineCount - 1
+        val shown = layout.getLineBottom(last).toFloat()
+        // Fade over the last line's glyphs, not the leading or paragraph gap under them.
+        val fade = if (overflow) LinearGradient(
+            0f, layout.getLineTop(last).toFloat(), 0f, layout.getLineBaseline(last) + paint.descent(),
+            0xB0000000.toInt(), 0x00000000, Shader.TileMode.CLAMP,
+        ) else null
+        for ((c, ink) in listOf(g to ART_INK, k to FINISH_INK)) {
+            paint.color = ink.of(CardMarkdown.Role.BODY)
+            c.save()
+            c.translate(BODY_X, BODY_Y)
+            c.clipRect(-BODY_X, 0f, BODY_W + 1f, shown)
+            if (fade != null) c.saveLayer(-BODY_X, 0f, BODY_W + 1f, shown, null)
+            CardMarkdown.Ink.with(ink) { layout.draw(c) }
+            if (fade != null) {
+                c.drawRect(-BODY_X, layout.getLineTop(last).toFloat(), BODY_W + 1f, shown, Paint().apply {
+                    shader = fade; xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+                })
+                c.restore()
+            }
+            c.restore()
+        }
         return Side(art, finish)
     }
 

@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.simpletavern.app.stage.scene.CardPrint
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
@@ -44,6 +45,44 @@ class SceneScreenshotTest {
         }
     }
 
+    /** Each sample face as printed (the art map, at texture resolution), for judging layout without the scene. */
+    @Test
+    fun faceSamples() {
+        for (sample in FaceSamples.all) {
+            val side = CardPrint.face(sample.index, sample.suit, sample.markdown)
+            save("face_${sample.name}", side.art)
+            side.recycle()
+        }
+    }
+
+    /**
+     * Real messages, when a sample file has been pushed (kept off the repo, the text is private):
+     * `adb push faces.txt /data/local/tmp/stage-faces.txt`, each message under a line `=====CARD <role> <number>=====`.
+     */
+    @Test
+    fun realFaces() {
+        val text = instrumentation.uiAutomation.executeShellCommand("cat $FACES").let { fd ->
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(fd).use { it.readBytes().toString(Charsets.UTF_8) }
+        }
+        Regex("""=====CARD (\w+) (\d+)=====\n""").findAll(text).toList().let { heads ->
+            heads.forEachIndexed { i, h ->
+                val body = text.substring(h.range.last + 1, heads.getOrNull(i + 1)?.range?.first ?: text.length).trimEnd()
+                val suit = if (h.groupValues[1] == "user") CardPrint.Suit.USER else CardPrint.Suit.CHARACTER
+                val side = CardPrint.face(h.groupValues[2].toInt(), suit, body)
+                save("real_$i", side.art)
+                side.recycle()
+            }
+        }
+    }
+
+    private fun save(name: String, bitmap: Bitmap) {
+        val file = File(context.getExternalFilesDir(null), "$name.png")
+        file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        shell("mkdir -p $OUT")
+        shell("cp ${file.absolutePath} $OUT/$name.png")
+        file.delete()
+    }
+
     private fun capture(name: String, time: Float, energy: Float, sweep: Float = -1f) {
         val intent = Intent(context, StageActivity::class.java)
             .putExtra(StageActivity.EXTRA_TIME, time)
@@ -54,12 +93,8 @@ class SceneScreenshotTest {
             // The clock is frozen, so every frame after the first few is identical; wait for textures and IBL.
             SystemClock.sleep(SETTLE_MS)
             val shot = instrumentation.uiAutomation.takeScreenshot() ?: error("screenshot failed")
-            val file = File(context.getExternalFilesDir(null), "$name.png")
-            file.outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            save(name, shot)
             shot.recycle()
-            shell("mkdir -p $OUT")
-            shell("cp ${file.absolutePath} $OUT/$name.png")
-            file.delete()
         }
     }
 
@@ -71,5 +106,6 @@ class SceneScreenshotTest {
     private companion object {
         const val SETTLE_MS = 3000L
         const val OUT = "/data/local/tmp/stage-shots"
+        const val FACES = "/data/local/tmp/stage-faces.txt"
     }
 }

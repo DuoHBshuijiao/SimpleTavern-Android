@@ -3,6 +3,7 @@ package com.simpletavern.app.stage.scene
 import android.graphics.Typeface
 import android.graphics.fonts.Font
 import android.graphics.fonts.FontFamily
+import android.graphics.fonts.FontStyle
 import android.graphics.fonts.SystemFonts
 import android.os.Build
 import android.util.Log
@@ -41,6 +42,9 @@ object CardType {
             val builder = Typeface.CustomFallbackBuilder(families[0])
             families.drop(1).forEach(builder::addCustomFallback)
             if (!bold) description = listOfNotNull(latin?.file?.name, "${han.file?.name}#${han.ttcIndex}").joinToString(" + ")
+            // AOSP ships the CJK serif in one weight; asking for bold lets the text stack embolden it
+            // (it fakes bold when the matched face is two weights lighter), while Latin uses its real bold.
+            if (bold) builder.setStyle(FontStyle(FontStyle.FONT_WEIGHT_BOLD, FontStyle.FONT_SLANT_UPRIGHT))
             builder.setSystemFallback("serif").build()
         } catch (e: Exception) {
             Log.w("Stage", "serif lookup failed", e)

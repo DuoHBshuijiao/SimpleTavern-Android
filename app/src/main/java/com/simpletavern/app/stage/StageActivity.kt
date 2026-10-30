@@ -41,7 +41,7 @@ import com.simpletavern.app.stage.scene.StageRenderer
  *
  * Intent extras, for reproducible screenshots: `time` (float, freezes the scene clock), `energy`
  * (float 0..1, the generating mood), `sweep` (float, seconds since the edge sweep started), `hud` (boolean),
- * `shadows` (a [Quality.Shadows] name).
+ * `shadows` (a [Quality.Shadows] name), `face` (a [FaceSamples] name for the top card).
  */
 class StageActivity : ComponentActivity() {
     private lateinit var renderer: StageRenderer
@@ -58,7 +58,7 @@ class StageActivity : ComponentActivity() {
         val hud = intent.getBooleanExtra(EXTRA_HUD, BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "profile")
 
         surfaceView = SurfaceView(this)
-        renderer = StageRenderer(this, surfaceView, clock, fixedEnergy)
+        renderer = StageRenderer(this, surfaceView, clock, fixedEnergy, FaceSamples.named(intent.getStringExtra(EXTRA_FACE)))
         renderer.backdrop.setPalette(StagePalette.Default.toRgb())
         if (BuildConfig.DEBUG && intent.hasExtra(EXTRA_LOOK)) {
             renderer.showEnvironment()
@@ -120,6 +120,7 @@ class StageActivity : ComponentActivity() {
         /** Debug: float[2] yaw, pitch; shows the environment as the sky and points the camera there. */
         const val EXTRA_LOOK = "look"
         const val EXTRA_SHADOWS = "shadows"
+        const val EXTRA_FACE = "face"
         private const val PREFS = "stage"
         private const val KEY_REFRESH = "refresh_request"
     }
