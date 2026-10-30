@@ -2,12 +2,39 @@ package com.simpletavern.app.stage
 
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.simpletavern.app.StApplication
+import com.simpletavern.app.stage.scene.CardPrint
+import com.simpletavern.app.stage.session.SessionHeader
+import com.simpletavern.app.stage.session.SessionPicker
+import com.simpletavern.app.stage.session.SessionSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -41,7 +68,8 @@ import com.simpletavern.app.stage.scene.StageRenderer
  *
  * Intent extras, for reproducible screenshots: `time` (float, freezes the scene clock), `energy`
  * (float 0..1, the generating mood), `sweep` (float, seconds since the edge sweep started), `hud` (boolean),
- * `shadows` (a [Quality.Shadows] name), `face` (a [FaceSamples] name for the top card).
+ * `shadows` (a [Quality.Shadows] name), `face` (a [FaceSamples] name for the top card), `chat` and `pos`
+ * (open a session and freeze its reading position).
  */
 class StageActivity : ComponentActivity() {
     private lateinit var renderer: StageRenderer
@@ -55,6 +83,10 @@ class StageActivity : ComponentActivity() {
         val clock = StageClock(frozen)
         val fixedEnergy = if (intent.hasExtra(EXTRA_ENERGY)) intent.getFloatExtra(EXTRA_ENERGY, 0f) else null
         val fixedSweep = if (intent.hasExtra(EXTRA_SWEEP)) intent.getFloatExtra(EXTRA_SWEEP, 0f) else null
+        val openChat = if (intent.hasExtra(EXTRA_CHAT)) intent.getIntExtra(EXTRA_CHAT, 0) else null
+        val openPos = if (intent.hasExtra(EXTRA_POS)) intent.getFloatExtra(EXTRA_POS, 0f) else null
+        val openScroll = if (intent.hasExtra(EXTRA_SCROLL)) intent.getFloatExtra(EXTRA_SCROLL, 0f) else null
+        val openFull = if (intent.hasExtra(EXTRA_FULL)) intent.getFloatExtra(EXTRA_FULL, 1f) else null
         val hud = intent.getBooleanExtra(EXTRA_HUD, BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "profile")
 
         surfaceView = SurfaceView(this)
@@ -72,7 +104,7 @@ class StageActivity : ComponentActivity() {
         var refresh = RefreshRequest.entries.firstOrNull { it.name == prefs.getString(KEY_REFRESH, null) } ?: RefreshRequest.MODE
         setContent {
             var shown by remember { mutableStateOf(refresh) }
-            StageScreen(surfaceView, renderer, fixedSweep, hud, shown) {
+            StageScreen(surfaceView, renderer, fixedSweep, hud, shown, openChat, openPos, openScroll, openFull) {
                 refresh = RefreshRequest.entries[(refresh.ordinal + 1) % RefreshRequest.entries.size]
                 prefs.edit().putString(KEY_REFRESH, refresh.name).apply()
                 requestRefreshRate(refresh)
@@ -121,6 +153,11 @@ class StageActivity : ComponentActivity() {
         const val EXTRA_LOOK = "look"
         const val EXTRA_SHADOWS = "shadows"
         const val EXTRA_FACE = "face"
+        /** Screenshots: open the n-th session of the list (int), and freeze its reading position (float). */
+        const val EXTRA_CHAT = "chat"
+        const val EXTRA_POS = "pos"
+        const val EXTRA_SCROLL = "scroll"
+        const val EXTRA_FULL = "fullAt"
         private const val PREFS = "stage"
         private const val KEY_REFRESH = "refresh_request"
     }
@@ -143,6 +180,12 @@ private fun StageScreen(
     fixedSweep: Float?,
     hud: Boolean,
     refresh: RefreshRequest,
+    /** Screenshots: open the n-th session of the list once the table is ready, frozen at [pos] if given. */
+    openChat: Int?,
+    pos: Float?,
+    /** Screenshots: the text scroll of the card being read, in preview units, and how far full screen has closed in. */
+    scroll: Float?,
+    fullAt: Float?,
     onRefresh: () -> Unit,
 ) {
     var generating by remember { mutableStateOf(false) }
@@ -162,10 +205,61 @@ private fun StageScreen(
     }
     val stats = renderer.stats.collectAsState()
 
+    val core = (LocalContext.current.applicationContext as StApplication).core
+    val scope = rememberCoroutineScope()
+    var entries by remember { mutableStateOf<List<SessionSource.Entry>?>(null) }
+    var picking by remember { mutableStateOf(false) }
+    var session by remember { mutableStateOf<SessionSource.Entry?>(null) }
+    val inSession = session != null
+    fun collect() { renderer.closeSession(); session = null; picking = true }
+
+    suspend fun open(entry: SessionSource.Entry, start: Float?) {
+        val messages = withContext(Dispatchers.IO) { SessionSource.messages(core, entry.id) }
+        if (messages.isEmpty()) return
+        val (back, hand) = withContext(Dispatchers.Default) { CardPrint.back(entry.title, hue = 0xFFB0526A.toInt()) to CardPrint.handFace("收牌") }
+        // Wait for the table: the session borrows its mesh, materials and lighting.
+        while (renderer.table.kit == null) withFrameNanos { }
+        val opened = renderer.openSession(
+            messages.size, back, hand, start,
+            paint = { i -> messages[i].let { CardPrint.faceArt(it.number, it.suit, it.markdown) } },
+            strip = { i, window, px -> CardPrint.bodyStrip(messages[i].markdown, window, px) },
+        )
+        if (!opened) { back.recycle(); hand.recycle(); return }
+        if (start != null && pos != null) renderer.session?.frozen = pos
+        if (start != null) renderer.session?.frozenScroll = scroll
+        if (start != null && fullAt != null) renderer.session?.let { it.frozenFull = fullAt; it.toggleFull() }
+        session = entry
+        picking = false
+    }
+
+    LaunchedEffect(Unit) {
+        val list = withContext(Dispatchers.IO) { SessionSource.list(core) }
+        entries = list
+        list.forEachIndexed { i, e -> Log.i("Stage", "session $i: ${e.messages} messages, ${e.character} / ${e.title}") }
+        openChat?.let { n -> list.getOrNull(n)?.let { open(it, pos) } }
+    }
+
+    BackHandler(enabled = inSession || picking) {
+        when {
+            renderer.session?.backFromFull() == true -> {}
+            inSession -> collect()
+            else -> picking = false
+        }
+    }
+
     Box(
         Modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
+            .pointerInput(inSession) {
+                if (inSession) {
+                    // The hand card 「收牌」 puts the session away, like the back gesture; a double tap on the card being
+                    // read opens it full screen, and closes it again.
+                    detectTapGestures(
+                        onTap = { p -> if (renderer.session?.handHit(p.x, p.y) == true) collect() },
+                        onDoubleTap = { p -> renderer.session?.let { if (it.cardHit(p.x, p.y)) it.toggleFull() } },
+                    )
+                    return@pointerInput
+                }
                 detectTapGestures(
                     onTap = {
                         generating = !generating
@@ -176,21 +270,66 @@ private fun StageScreen(
                     onLongPress = { renderer.replay() },
                 )
             }
-            .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragEnd = { renderer.table.release() },
-                    onDragCancel = { renderer.table.release() },
-                ) { change, amount ->
-                    change.consume()
-                    renderer.table.dragBy(amount.x, amount.y, size.width.toFloat())
+            .pointerInput(inSession) {
+                if (inSession) {
+                    // On the body of the card being read, the finger scrolls its text; anywhere else it moves the
+                    // column, which follows the finger and is flung on release.
+                    val velocity = VelocityTracker()
+                    var text = false
+                    detectVerticalDragGestures(
+                        onDragStart = { p ->
+                            velocity.resetTracking()
+                            val s = renderer.session
+                            text = s?.textHit(p.x, p.y) == true
+                            if (text) s?.textDragStart() else s?.dragStart()
+                        },
+                        onDragEnd = {
+                            val vy = velocity.calculateVelocity().y
+                            if (text) renderer.session?.textRelease(vy) else renderer.session?.release(vy)
+                        },
+                        onDragCancel = { if (text) renderer.session?.textRelease(0f) else renderer.session?.release(0f) },
+                    ) { change, dy ->
+                        change.consume()
+                        velocity.addPosition(change.uptimeMillis, change.position)
+                        if (text) renderer.session?.textDragBy(dy) else renderer.session?.dragBy(dy)
+                    }
+                } else {
+                    detectDragGestures(
+                        onDragEnd = { renderer.table.release() },
+                        onDragCancel = { renderer.table.release() },
+                    ) { change, amount ->
+                        change.consume()
+                        renderer.table.dragBy(amount.x, amount.y, size.width.toFloat())
+                    }
                 }
             },
     ) {
         AndroidView(factory = { surfaceView }, modifier = Modifier.fillMaxSize())
         EdgeGlowLayer(sweep, StagePalette.Default)
+        session?.let { entry ->
+            // The header makes way for full-screen reading.
+            val full by (renderer.session?.fullScreen ?: kotlinx.coroutines.flow.MutableStateFlow(false)).collectAsState()
+            val alpha by androidx.compose.animation.core.animateFloatAsState(if (full) 0f else 1f, label = "header")
+            Box(Modifier.graphicsLayer { this.alpha = alpha }) { SessionHeader(entry) }
+        }
         if (hud) {
             var quality by remember { mutableStateOf(renderer.quality) }
-            FrameHud(stats, quality, onQuality = { quality = it; renderer.apply(it) }, refresh.label, onRefresh)
+            // In a session the header has the top left, so the development HUD moves to the bottom.
+            FrameHud(stats, quality, onQuality = { quality = it; renderer.apply(it) }, refresh.label, onRefresh, atBottom = inSession)
         }
+        if (!inSession && !picking) {
+            BasicText(
+                "牌局",
+                style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 14.sp, color = Color(0xCCE9E1CF), letterSpacing = 4.sp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 28.dp)
+                    .background(Color(0x55000000), RoundedCornerShape(16.dp))
+                    .clickable { picking = true }
+                    .padding(horizontal = 22.dp, vertical = 8.dp),
+            )
+        }
+        if (picking) SessionPicker(entries, onPick = { e -> scope.launch { open(e, null) } }, onDismiss = { picking = false })
     }
 }

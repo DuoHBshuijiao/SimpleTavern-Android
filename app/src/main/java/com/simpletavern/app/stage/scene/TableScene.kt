@@ -30,10 +30,12 @@ import kotlin.math.tan
  * Stage 1 content: a deck lying in its floor slot under the studio key light, and its top card.
  *
  * Opening shot (pure function of time, so it can be frozen): the camera looks down at about 50° on the deck;
- * a thumb peels up the top card's near corner like peeking a hole card, far enough to show the index, then
- * the card lifts away hinged on its far edge while the camera lowers to eye level, and the bend springs out
- * as it settles upright. After that
- * it idles, and the finger can tilt it (spring back on release) or flip it over.
+ * the top card's whole near edge is pinched and bent up like peeking a hole card, far enough to show the face,
+ * then the card lifts away hinged on its far edge while the camera lowers to eye level, and the bend springs
+ * out as it settles upright. After that it idles, and the finger can tilt it (spring back on release) or flip
+ * it over.
+ *
+ * Once dressed it also hands out [kit], what a [SessionScene] shares with it.
  *
  * The printing is painted and the studio light read on a background thread; nothing is added to the scene until
  * they are uploaded, then [onDressed] runs (the renderer starts the scene clock there).
@@ -120,12 +122,13 @@ class TableScene(
     }
 
     /** What is drawn or read before it can be uploaded: card printing, the floor tile and the studio light. */
-    private class Prints(val face: CardPrint.Side, val back: CardPrint.Side, val tile: Bitmap, val sky: ByteBuffer) {
-        fun recycle() { face.recycle(); back.recycle(); tile.recycle() }
+    private class Prints(val face: CardPrint.Side, val blank: Bitmap, val back: CardPrint.Side, val tile: Bitmap, val sky: ByteBuffer) {
+        fun recycle() { face.recycle(); blank.recycle(); back.recycle(); tile.recycle() }
 
         companion object {
             fun paint(assets: AssetManager, sample: FaceSamples.Sample) = Prints(
                 face = CardPrint.face(sample.index, sample.suit, sample.markdown),
+                blank = CardPrint.faceArt(null, null, null),
                 back = CardPrint.back("序章", hue = 0xFFB0526A.toInt()),
                 tile = CardPrint.floorTile(),
                 sky = StudioLight.read(assets),
@@ -136,10 +139,12 @@ class TableScene(
     private fun dress(prints: Prints) {
         val sampler = TextureSampler(TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR, TextureSampler.MagFilter.LINEAR, TextureSampler.WrapMode.CLAMP_TO_EDGE)
             .apply { anisotropy = 8f }
-        val face = CardSide(texture(prints.face.art, srgb = true), texture(prints.face.finish, srgb = false))
+        val finish = texture(prints.face.finish, srgb = false)
+        val face = CardSide(texture(prints.face.art, srgb = true), finish)
         val back = CardSide(texture(prints.back.art, srgb = true), texture(prints.back.finish, srgb = false))
         card.print(face, back, sampler)
         deck.print(face, back, sampler)
+        kit = CardKit(cardMesh, cardMat, edgeMat, sampler, finish, CardSide(texture(prints.blank, srgb = true), finish), back)
         floorMi.setParameter("tile", texture(prints.tile, srgb = true), TextureSampler(TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR, TextureSampler.MagFilter.LINEAR, TextureSampler.WrapMode.REPEAT).apply { anisotropy = 8f })
         prints.recycle()
 
@@ -147,15 +152,29 @@ class TableScene(
         scene.indirectLight = studio.indirect
         studio.indirect.intensity = 0.42f
         if (showSky) skybox = Skybox.Builder().environment(studio.reflections).build(engine).also { scene.skybox = it }
-        scene.addEntity(floor)
-        scene.addEntity(deck.entity)
-        scene.addEntity(card.entity)
+        if (visible) {
+            scene.addEntity(floor)
+            scene.addEntity(deck.entity)
+            scene.addEntity(card.entity)
+        }
         dressed = true
         onDressed()
     }
 
     /** Debug only: show the studio environment itself as the sky. */
     fun showEnvironment() { showSky = true }
+
+    /** Set once dressed: the card mesh, materials and printing a session shares. */
+    var kit: CardKit? = null
+        private set
+
+    /** Takes the floor, deck and card out of the scene while a session is shown, and puts them back. */
+    var visible = true
+        set(value) {
+            if (field == value || !dressed) { field = value; return }
+            field = value
+            for (e in listOf(floor, deck.entity, card.entity)) if (value) scene.addEntity(e) else scene.remove(e)
+        }
 
     /**
      * Key light: a warm spot overhead, up and to the left in front of the card. It pools on the floor around

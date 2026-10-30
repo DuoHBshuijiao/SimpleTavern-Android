@@ -12,6 +12,15 @@ import com.google.android.filament.TextureSampler
 class CardSide(val art: Texture, val finish: Texture)
 
 /**
+ * Scrolling text for a face: a strip [texture] holding a whole body laid out for [window], [height] tall in
+ * preview units, scrolled down by [scroll].
+ */
+class TextLayer(val texture: Texture, val height: Float, val window: CardPrint.Window, val strip: CardPrint.Strip) {
+    var scroll = 0f
+    val maxScroll get() = (height - window.h).coerceAtLeast(0f)
+}
+
+/**
  * How a card is bent: it wraps round a cylinder of [radius] starting [start] along the in-plane direction
  * ([dirX], [dirY]), through [angle] radians (positive lifts towards the face, negative towards the back), then
  * carries on straight. Card-local units (see [Card]); the shader side is `materials/card_bend.inc`.
@@ -73,6 +82,12 @@ class CardBody(
         for (mi in listOf(face, back)) {
             mi.setParameter("foil", Card.GOLD_F0[0], Card.GOLD_F0[1], Card.GOLD_F0[2])
             mi.setParameter("wear", 0f)
+            for (suffix in listOf("", "2")) {
+                mi.setParameter("textWindow$suffix", 0f, 0f, 0f, 0f)
+                mi.setParameter("textView$suffix", 0f, 0f, 0f, 0f)
+                mi.setParameter("textFade$suffix", 0f, 0f)
+            }
+            mi.setParameter("textMix", 0f)
         }
         edge.setParameter("gold", Card.GOLD_F0[0] * 0.92f, Card.GOLD_F0[1] * 0.9f, Card.GOLD_F0[2] * 0.85f)
         edge.setParameter("roughness", 0.3f)
@@ -95,11 +110,72 @@ class CardBody(
 
     /** Must be called before the body is added to a scene. */
     fun print(faceSide: CardSide, backSide: CardSide, sampler: TextureSampler) {
-        face.setParameter("art", faceSide.art, sampler)
-        face.setParameter("finish", faceSide.finish, sampler)
+        printFace(faceSide, sampler)
         back.setParameter("art", backSide.art, sampler)
         back.setParameter("finish", backSide.finish, sampler)
+        // Every sampler must be bound; the scrolling-text ones only matter while showText is on.
+        for ((mi, side) in listOf(face to faceSide, back to backSide)) {
+            for (name in listOf("blank", "text", "text2")) mi.setParameter(name, side.art, sampler)
+        }
     }
+
+    /**
+     * Shows scrolling text on the face (see card.mat): [first] in its window, crossfading by [mix] to [second];
+     * both null shows the printed face again. [blank] is the face without text, laid under the windows.
+     */
+    fun showText(first: TextLayer?, second: TextLayer?, mix: Float, blank: CardSide, sampler: TextureSampler) {
+        layer(0, first, blank, sampler)
+        layer(1, second, blank, sampler)
+        if (first != null || second != null) {
+            if (blank.art !== textBlank) { textBlank = blank.art; face.setParameter("blank", blank.art, sampler) }
+            face.setParameter("textMix", if (first == null) 1f else if (second == null) 0f else mix)
+        }
+    }
+
+    private val textStrips = arrayOfNulls<com.google.android.filament.Texture>(2)
+    private var textBlank: com.google.android.filament.Texture? = null
+
+    private fun layer(i: Int, layer: TextLayer?, blank: CardSide, sampler: TextureSampler) {
+        val suffix = if (i == 0) "" else "2"
+        if (layer == null) {
+            if (textStrips[i] != null) {
+                // Unbind the strip too: it is destroyed once no card shows it.
+                face.setParameter("textView$suffix", 0f, 0f, 0f, 0f)
+                face.setParameter("text$suffix", blank.art, sampler)
+                textStrips[i] = null
+            }
+            return
+        }
+        if (layer.texture !== textStrips[i]) {
+            textStrips[i] = layer.texture
+            face.setParameter("text$suffix", layer.texture, sampler)
+            val w = layer.window
+            face.setParameter("textWindow$suffix", w.u0, w.v0, w.u1, w.v1)
+        }
+        val band = CardPrint.FADE_BAND
+        face.setParameter("textView$suffix", layer.scroll / layer.height, w(layer) / layer.height, band / w(layer), 1f)
+        face.setParameter("textFade$suffix", (layer.scroll / band).coerceIn(0f, 1f), ((layer.height - layer.scroll - w(layer)) / band).coerceIn(0f, 1f))
+    }
+
+    private fun w(layer: TextLayer) = layer.window.h
+
+    /** Changes only the face, e.g. when a pooled card is given another message. */
+    fun printFace(side: CardSide, sampler: TextureSampler) {
+        if (side === printedFace) return
+        printedFace = side
+        face.setParameter("art", side.art, sampler)
+        face.setParameter("finish", side.finish, sampler)
+    }
+
+    private var printedFace: CardSide? = null
+
+    /** Whether it throws a shadow on what is behind it. */
+    var castsShadow = true
+        set(value) {
+            if (field == value) return
+            field = value
+            engine.renderableManager.let { it.setCastShadows(it.getInstance(entity), value) }
+        }
 
     fun destroy() {
         engine.destroyEntity(entity)

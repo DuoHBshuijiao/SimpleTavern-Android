@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.text.BasicText
@@ -77,12 +78,16 @@ fun FrameHud(
     onQuality: (Quality) -> Unit,
     refreshLabel: String,
     onRefresh: () -> Unit,
+    /** At the bottom of the screen instead of the top left (a session's header has the top). */
+    atBottom: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val s by stats
     val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 13.sp, color = Color(0x99E8E0D0))
     Box(modifier.fillMaxSize()) {
-        Column(Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 10.dp, top = 4.dp)) {
+        val place = if (atBottom) Modifier.align(Alignment.BottomStart).navigationBarsPadding().padding(start = 10.dp, bottom = 4.dp)
+            else Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 10.dp, top = 4.dp)
+        Column(place) {
             BasicText(
                 // The last line names the card fonts in use, to check on the phone that Chinese got the serif.
                 text = "%.0f/%.0fHz  %.0ffps  %.1fms  max %.1f\nGPU %.1fms  jank %d/s  skip %d/s\n%s".format(

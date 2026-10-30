@@ -40,7 +40,6 @@ object CardPrint {
     // Finish values (0..255): what the shader reads as metallic / roughness / clear coat.
     private val FOIL = Color.rgb(255, 92, 0)
     private val PAPER_FINISH = Color.rgb(0, 200, 90)
-    private val INK_FINISH = Color.rgb(0, 150, 110)
     // Matte back: rough, no clear coat, so it never glares when it faces the light; only its foil shines.
     private val MATTE_BACK = Color.rgb(0, 205, 0)
 
@@ -50,9 +49,11 @@ object CardPrint {
 
     private const val S = PX_W / 768f
 
-    private fun pair(): Triple<Bitmap, Bitmap, Pair<Canvas, Canvas>> {
-        val a = Bitmap.createBitmap(PX_W, PX_H, Bitmap.Config.ARGB_8888)
-        val f = Bitmap.createBitmap(PX_W, PX_H, Bitmap.Config.ARGB_8888)
+    /** Art and finish bitmaps with canvases scaled to preview units; a side not asked for is a 1×1 stand-in. */
+    private fun pair(art: Boolean = true, finish: Boolean = true): Triple<Bitmap, Bitmap, Pair<Canvas, Canvas>> {
+        fun bitmap(full: Boolean) = Bitmap.createBitmap(if (full) PX_W else 1, if (full) PX_H else 1, Bitmap.Config.ARGB_8888)
+        val a = bitmap(art)
+        val f = bitmap(finish)
         return Triple(a, f, Canvas(a).apply { scale(S, S) } to Canvas(f).apply { scale(S, S) })
     }
 
@@ -62,74 +63,154 @@ object CardPrint {
     /** Who a message card speaks for, printed as the suit under its number: red for the user, black for the rest. */
     enum class Suit(val glyph: String, val red: Boolean) { CHARACTER("♠", false), USER("♥", true), SYSTEM("♣", false) }
 
-    // The body's window on the face: below the top-left index, above the bottom-right one.
-    private const val BODY_X = 90f
-    private const val BODY_Y = 184f
-    private const val BODY_W = 588
-    private const val BODY_H = 712f
+    /** A text window on the face, in preview units (768 × 1072). */
+    class Window(val x: Float, val y: Float, val w: Int, val h: Float) {
+        val u0 get() = x / 768f
+        val v0 get() = y / 1072f
+        val u1 get() = (x + w) / 768f
+        val v1 get() = (y + h) / 1072f
+    }
+
+    /** The body's window on the face: below the top-left index, above the bottom-right one. */
+    val BODY = Window(90f, 184f, 588, 712f)
+
+    /**
+     * The window for full-screen reading (scene-spec §12): the card then fills the screen's height and runs off
+     * both sides, so the text is laid out again for the middle of the card that shows (the corners and their
+     * indices are off screen), from under the top ornament down to just above the bottom rule.
+     */
+    val FULL = Window(180f, 176f, 408, 830f)
+
+    private val BODY_X = BODY.x
+    private val BODY_W = BODY.w
+    private val BODY_H = BODY.h
+    /** Height of the band at the bottom (and, once scrolled, the top) of the window over which text fades out. */
+    const val FADE_BAND = 64f
     private const val BODY_SIZE = 33f
     private const val BODY_LEADING = 19f
+    /** Tallest strip a texture may be; longer bodies are printed at a smaller scale. */
+    private const val MAX_STRIP_PX = 16384
 
     private val ART_INK = CardMarkdown.Ink(body = INK, muted = 0xFF6E5B47.toInt(), code = 0xFF4A3B2A.toInt(), foil = GOLD)
-    private val FINISH_INK = CardMarkdown.Ink(body = INK_FINISH, muted = INK_FINISH, code = INK_FINISH, foil = FOIL)
 
     /**
      * A message card: [index] (the message's number) and [suit] in two corners, [markdown] in the window between.
-     * Text that does not fit stops at the last whole line, which fades out as the cue to scroll.
+     * Text that does not fit is cut at the bottom of the window, fading out over the last band as the cue to
+     * scroll (scrolling itself shows a [Strip] of the body instead, see [bodyStrip]).
      */
-    fun face(index: Int, suit: Suit, markdown: String): Side {
-        val (art, finish, cs) = pair()
-        val (g, k) = cs
-        paper(art)
+    fun face(index: Int, suit: Suit, markdown: String) = Side(faceArt(index, suit, markdown), faceFinish())
+
+    /**
+     * The finish shared by every face: paper, and foil where the frame is. Ink is left at the paper's finish,
+     * so one map serves all cards and only the art differs from card to card.
+     */
+    fun faceFinish(): Bitmap {
+        val (_, finish, cs) = pair(art = false)
+        val k = cs.second
         k.drawColor(PAPER_FINISH)
-        for ((c, col) in listOf(g to GOLD, k to FOIL)) faceFrame(c, col)
+        faceFrame(k, FOIL)
+        return finish
+    }
+
+    /** The art of a face; without an [index] it is a blank face, paper and frame only. */
+    fun faceArt(index: Int?, suit: Suit?, markdown: String?): Bitmap {
+        val (art, _, cs) = pair(finish = false)
+        val g = cs.first
+        paper(art)
+        faceFrame(g, GOLD)
+        if (index == null || suit == null) return art
 
         val number = index.toString()
         for (flip in listOf(false, true)) {
-            for ((c, col) in listOf(g to if (suit.red) RED else INK, k to INK_FINISH)) {
-                c.save()
-                if (flip) c.rotate(180f, 384f, 536f)
-                val p = text(col, 44f, serifBold).apply { textAlign = Paint.Align.CENTER }
-                // Long numbers narrow to stay inside the frame.
-                p.measureText(number).let { w -> if (w > 62f) p.textSize *= 62f / w }
-                c.drawText(number, 80f, 112f, p)
-                p.textSize = 34f; p.typeface = serif
-                c.drawText(suit.glyph, 80f, 154f, p)
-                c.restore()
-            }
+            g.save()
+            if (flip) g.rotate(180f, 384f, 536f)
+            val p = text(if (suit.red) RED else INK, 44f, serifBold).apply { textAlign = Paint.Align.CENTER }
+            // Long numbers narrow to stay inside the frame.
+            p.measureText(number).let { w -> if (w > 62f) p.textSize *= 62f / w }
+            g.drawText(number, 80f, 112f, p)
+            p.textSize = 34f; p.typeface = serif
+            g.drawText(suit.glyph, 80f, 154f, p)
+            g.restore()
         }
+        if (markdown.isNullOrEmpty()) return art
 
+        val layout = bodyLayout(markdown, BODY_W)
+        g.save()
+        g.translate(BODY_X, BODY.y)
+        g.clipRect(-BODY_X, 0f, BODY_W + 1f, BODY_H)
+        val fade = bottomFade(layout.height.toFloat(), BODY_H)
+        if (fade > 0f) g.saveLayer(-BODY_X, 0f, BODY_W + 1f, BODY_H, null)
+        CardMarkdown.Ink.with(ART_INK) { layout.draw(g) }
+        if (fade > 0f) {
+            g.drawRect(-BODY_X, BODY_H - FADE_BAND, BODY_W + 1f, BODY_H, Paint().apply {
+                shader = LinearGradient(0f, BODY_H - FADE_BAND, 0f, BODY_H, 0xFF000000.toInt(), alpha(1f - fade), Shader.TileMode.CLAMP)
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            })
+            g.restore()
+        }
+        g.restore()
+        return art
+    }
+
+    /**
+     * How strongly the bottom band fades for a body [height] tall when not scrolled: fully once a band's worth
+     * is hidden, less for text that only just overflows. The card shader fades the same way (card.mat), so
+     * the printed face and the scrolling strip match where one takes over from the other.
+     */
+    fun bottomFade(height: Float, windowHeight: Float) = ((height - windowHeight) / FADE_BAND).coerceIn(0f, 1f)
+
+    /**
+     * The whole body of a message laid out for [window] on a transparent strip, [height] tall in preview units,
+     * for scrolling. Keeps its [layout] so a scroll position can be carried between strips by character.
+     */
+    class Strip(val bitmap: Bitmap, val height: Float, val window: Window, private val layout: StaticLayout) {
+        val overflows get() = height > window.h
+
+        /** The character at the top of the window when scrolled down [scroll] preview units. */
+        fun offsetAt(scroll: Float): Int = layout.getLineStart(layout.getLineForVertical(scroll.toInt().coerceAtLeast(0)))
+
+        /** The scroll that brings the line holding character [offset] to the top of the window. */
+        fun scrollTo(offset: Int): Float =
+            layout.getLineTop(layout.getLineForOffset(offset.coerceIn(0, layout.text.length))).toFloat().coerceIn(0f, (height - window.h).coerceAtLeast(0f))
+    }
+
+    /** The body laid out for [window] as a [Strip], printed at [pxPerUnit] (less if it would be too tall). */
+    fun bodyStrip(markdown: String, window: Window = BODY, pxPerUnit: Float = S): Strip {
+        val layout = bodyLayout(markdown, window.w)
+        val height = layout.height.toFloat().coerceAtLeast(1f)
+        val scale = minOf(pxPerUnit, MAX_STRIP_PX / height)
+        val bitmap = Bitmap.createBitmap((window.w * scale).toInt(), (height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val c = Canvas(bitmap).apply { scale(scale, scale) }
+        CardMarkdown.Ink.with(ART_INK) { layout.draw(c) }
+        return Strip(bitmap, height, window, layout)
+    }
+
+    private fun bodyLayout(markdown: String, width: Int): StaticLayout {
         val body = CardMarkdown.render(markdown, gap = BODY_SIZE * 0.55f)
-        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = BODY_SIZE; typeface = serif }
-        val layout = StaticLayout.Builder.obtain(body, 0, body.length, paint, BODY_W)
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = BODY_SIZE; typeface = serif; color = ART_INK.of(CardMarkdown.Role.BODY) }
+        return StaticLayout.Builder.obtain(body, 0, body.length, paint, width)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setLineSpacing(BODY_LEADING, 1f)
             .build()
-        var last = layout.lineCount - 1
-        while (last > 0 && layout.getLineBottom(last) > BODY_H) last--
-        val overflow = last < layout.lineCount - 1
-        val shown = layout.getLineBottom(last).toFloat()
-        // Fade over the last line's glyphs, not the leading or paragraph gap under them.
-        val fade = if (overflow) LinearGradient(
-            0f, layout.getLineTop(last).toFloat(), 0f, layout.getLineBaseline(last) + paint.descent(),
-            0xB0000000.toInt(), 0x00000000, Shader.TileMode.CLAMP,
-        ) else null
-        for ((c, ink) in listOf(g to ART_INK, k to FINISH_INK)) {
-            paint.color = ink.of(CardMarkdown.Role.BODY)
-            c.save()
-            c.translate(BODY_X, BODY_Y)
-            c.clipRect(-BODY_X, 0f, BODY_W + 1f, shown)
-            if (fade != null) c.saveLayer(-BODY_X, 0f, BODY_W + 1f, shown, null)
-            CardMarkdown.Ink.with(ink) { layout.draw(c) }
-            if (fade != null) {
-                c.drawRect(-BODY_X, layout.getLineTop(last).toFloat(), BODY_W + 1f, shown, Paint().apply {
-                    shader = fade; xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-                })
-                c.restore()
-            }
-            c.restore()
-        }
-        return Side(art, finish)
+    }
+
+    private fun alpha(a: Float) = ((a * 255).toInt().coerceIn(0, 255)) shl 24
+
+    /**
+     * A card held in the hand at the bottom of the screen (scene-spec §1): only its top shows, so its [label]
+     * is set large near the top edge, between two short rules.
+     */
+    fun handFace(label: String): Bitmap {
+        val (art, _, cs) = pair(finish = false)
+        val g = cs.first
+        paper(art)
+        faceFrame(g, GOLD)
+        val p = text(INK, 86f, serifBold).apply { textAlign = Paint.Align.CENTER; letterSpacing = 0.3f }
+        g.drawText(label, 384f, 300f, p)
+        val rule = stroke(GOLD, 2f)
+        g.drawLine(200f, 352f, 344f, 352f, rule); g.drawLine(424f, 352f, 568f, 352f, rule)
+        diamond(g, 384f, 352f, 6f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = GOLD })
+        return art
     }
 
     /** Matte back: hue lattice, gold frames, and the deck's name set vertically in a cartouche. */

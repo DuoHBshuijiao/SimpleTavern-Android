@@ -80,6 +80,12 @@ class StageRenderer(
     private val colorGrading: ColorGrading
     val table: TableScene
     val backdrop: BackdropPass
+    /** The session being read, shown instead of the table; null on the table. */
+    var session: SessionScene? = null
+        private set
+    private var sessionBack: List<com.google.android.filament.Texture> = emptyList()
+    private var width = 0
+    private var height = 0
 
     /** The generating mood: the backdrop glow rises and brightens on a critically damped spring. */
     var generating = false
@@ -148,8 +154,10 @@ class StageRenderer(
 
             override fun onResized(width: Int, height: Int) {
                 view.viewport = Viewport(0, 0, width, height)
+                this@StageRenderer.width = width; this@StageRenderer.height = height
                 backdrop.resize(width, height)
                 table.resize(width, height)
+                session?.resize(width, height)
             }
         }
         uiHelper.attachTo(surfaceView)
@@ -201,9 +209,44 @@ class StageRenderer(
     /** Debug only: show the studio environment itself as the sky. */
     fun showEnvironment() = table.showEnvironment()
 
+    /**
+     * Shows a session of [cards] message cards instead of the table. On a background thread, [paint] prints card
+     * i's face and [strip] its body laid out for a text window at a given pixels per unit; [back] (the session's own back) and [hand] (the 「收牌」 card's
+     * art) are painted already. Needs the table dressed.
+     */
+    fun openSession(
+        cards: Int, back: CardPrint.Side, hand: android.graphics.Bitmap, start: Float?,
+        paint: (Int) -> android.graphics.Bitmap, strip: (Int, CardPrint.Window, Float) -> CardPrint.Strip,
+    ): Boolean {
+        val kit = table.kit ?: return false
+        closeSession()
+        val art = uploadTexture(engine, back.art, srgb = true)
+        val finish = uploadTexture(engine, back.finish, srgb = false)
+        val handArt = uploadTexture(engine, hand, srgb = true)
+        back.recycle(); hand.recycle()
+        sessionBack = listOf(art, finish, handArt)
+        val faces = FacePool(engine, kit.finish, kit.blank, slots = FACE_SLOTS, paint = paint)
+        session = SessionScene(
+            engine, filamentScene, camera, kit.copy(back = CardSide(art, finish)), cards, faces, strip, CardSide(handArt, kit.finish), start,
+        ).also { it.resize(width, height) }
+        table.visible = false
+        return true
+    }
+
+    /** Back to the table. */
+    fun closeSession() {
+        val s = session ?: return
+        s.destroy()
+        session = null
+        sessionBack.forEach(engine::destroyTexture)
+        sessionBack = emptyList()
+        table.visible = true
+        table.resize(width, height)
+    }
+
     /** Plays the opening shot again: the card goes back on the deck and is peeled off. */
     fun replay() {
-        if (!table.dressed || clock.frozen) return
+        if (!table.dressed || clock.frozen || session != null) return
         table.reset()
         clock.restart()
     }
@@ -245,7 +288,7 @@ class StageRenderer(
         lastFrame = frameTimeNanos
 
         val t = clock.seconds(frameTimeNanos)
-        table.update(t, if (clock.frozen) 0f else dt)
+        session?.update(dt) ?: table.update(t, if (clock.frozen) 0f else dt)
         energy.target = if (generating) 1f else 0f
         energy.advance(if (fixedEnergy != null) 0f else dt)
         glow = if (clock.frozen) t else glow + dt
@@ -301,11 +344,15 @@ class StageRenderer(
     private companion object {
         // Loads the native libraries; must run before anything touches EntityManager.
         init { Utils.init() }
+
+        /** Full-resolution faces kept around the reading position. */
+        const val FACE_SLOTS = 9
     }
 
     fun destroy() {
         pause()
         uiHelper.detach()
+        closeSession()
         table.destroy()
         backdrop.destroy()
         engine.destroyColorGrading(colorGrading)
