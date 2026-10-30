@@ -433,6 +433,8 @@ private fun mergeValue(
 internal const val IMPORT_EPOCH = "1970-01-01T00:00:00Z"
 internal fun scoped(scope: String, id: String) = "${scope.length}:$scope:$id"
 internal fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+/** The value at [key] as JSON text; none for a missing or null one (which would otherwise be stored as the text "null"). */
+internal fun JsonObject.json(key: String): String? = this[key]?.takeIf { it !is JsonNull }?.toString()
 internal fun JsonObject.boolean(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
 internal fun JsonObject.integer(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
 internal fun JsonObject.number(key: String): Double? = (this[key] as? JsonPrimitive)?.doubleOrNull

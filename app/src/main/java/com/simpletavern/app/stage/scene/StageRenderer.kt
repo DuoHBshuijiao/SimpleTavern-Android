@@ -47,6 +47,8 @@ data class Quality(
     val shadows: Shadows = Shadows.HARD,
     /** Render scale of the scene layer; Filament upscales to the screen. */
     val scale: Float = 1f,
+    /** The session's fill light (SessionScene.fill). */
+    val fill: Boolean = true,
 ) {
     /** DPCF: contact-hardening soft shadows, sampled per pixel. VSM: a small blurred map. HARD: PCF. */
     enum class Shadows(val label: String) { DPCF("DPCF"), VSM("VSM"), HARD("硬"), OFF("关") }
@@ -180,6 +182,7 @@ class StageRenderer(
         val blurred = q.shadows == Quality.Shadows.VSM
         if (blurred != keyBlurred) { table.buildKeyLight(blurred); keyBlurred = blurred }
         quality = q
+        session?.fillOn = q.fill
         view.multiSampleAntiAliasingOptions = View.MultiSampleAntiAliasingOptions().apply { enabled = q.msaa; sampleCount = 4 }
         view.bloomOptions = View.BloomOptions().apply {
             enabled = q.bloom
@@ -216,7 +219,7 @@ class StageRenderer(
      */
     fun openSession(
         cards: Int, back: CardPrint.Side, hand: android.graphics.Bitmap, start: Float?,
-        paint: (Int) -> android.graphics.Bitmap, strip: (Int, CardPrint.Window, Float) -> CardPrint.Strip,
+        paint: (Int, Float) -> android.graphics.Bitmap, strip: (Int, CardPrint.Window, Float) -> CardPrint.Strip,
     ): Boolean {
         val kit = table.kit ?: return false
         closeSession()
@@ -228,7 +231,7 @@ class StageRenderer(
         val faces = FacePool(engine, kit.finish, kit.blank, slots = FACE_SLOTS, paint = paint)
         session = SessionScene(
             engine, filamentScene, camera, kit.copy(back = CardSide(art, finish)), cards, faces, strip, CardSide(handArt, kit.finish), start,
-        ).also { it.resize(width, height) }
+        ).also { it.resize(width, height); it.fillOn = quality.fill }
         table.visible = false
         return true
     }

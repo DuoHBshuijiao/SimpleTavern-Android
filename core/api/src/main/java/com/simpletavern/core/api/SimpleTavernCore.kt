@@ -214,7 +214,10 @@ class SimpleTavernCore private constructor(
     fun observePresets(): Flow<List<ModelPreset>> = flow { onProcessStart(); emitAll(content.observePresets()) }
     fun observeWorldBooks(): Flow<List<WorldBook>> = flow { onProcessStart(); emitAll(content.observeWorldBooks()) }
     fun observeChats(): Flow<List<ChatSession>> = flow { onProcessStart(); emitAll(chats.observeSessions()) }
-    /** Same newest-first order as pageMessages, including all candidates and current selection. */
+    /**
+     * Newest first, including all candidates and current selection. Note: [pageMessages] pages the other way,
+     * oldest first.
+     */
     fun observeMessages(chatId: String, limit: Int = 100, offset: Int = 0): Flow<List<MessageNode>> = flow {
         onProcessStart(); emitAll(chats.observeMessages(chatId, limit, offset))
     }
@@ -586,6 +589,7 @@ class SimpleTavernCore private constructor(
             useDefaultPersona, firstMessageCharacterId, useOpeningMessage, pureAiMode, groupMvuPreset, groupMvuPresetCharacterId) }
 
     // ---- messages ----
+    /** Oldest first: [offset] counts from the first message (observeMessages runs newest first). */
     suspend fun pageMessages(chatId: String, limit: Int, offset: Int) = chats.pageMessages(chatId, limit, offset)
     suspend fun getMessageNode(nodeId: String): MessageNode = chats.getMessageNode(nodeId) ?: throw StError.NotFound("node $nodeId")
     suspend fun getMessageNodeForCandidate(candidateId: String): MessageNode = chats.transaction {

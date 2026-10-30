@@ -67,20 +67,25 @@ fragment {
         prepareMaterial(material);
         vec2 uv = getUV0();
         vec4 art = texture(materialParams_art, uv);
+        vec3 finish = texture(materialParams_finish, uv).rgb;
 
         bool in1 = inWindow(uv, materialParams.textWindow, materialParams.textView);
         bool in2 = inWindow(uv, materialParams.textWindow2, materialParams.textView2);
         if (in1 || in2) {
             // The first layer fades out before the second fades in, so the two layouts never show at once.
             float m = materialParams.textMix;
+            float fadeIn = clamp(2.0 * m - 1.0, 0.0, 1.0);
             vec4 ink =
                 layerInk(materialParams_text, uv, materialParams.textWindow, materialParams.textView, materialParams.textFade) * clamp(1.0 - 2.0 * m, 0.0, 1.0) +
-                layerInk(materialParams_text2, uv, materialParams.textWindow2, materialParams.textView2, materialParams.textFade2) * clamp(2.0 * m - 1.0, 0.0, 1.0);
+                layerInk(materialParams_text2, uv, materialParams.textWindow2, materialParams.textView2, materialParams.textFade2) * fadeIn;
             vec4 paper = texture(materialParams_blank, uv);
-            art = vec4(ink.rgb + paper.rgb * (1.0 - ink.a), 1.0);
+            // The windows are plain paper. Where only the full-screen one reaches (over the head rule), the
+            // printed face, foil and all, gives way as its text comes in.
+            float k = in1 ? 1.0 : fadeIn;
+            art = mix(art, vec4(ink.rgb + paper.rgb * (1.0 - ink.a), 1.0), k);
+            finish = mix(finish, vec3(0.0, 200.0 / 255.0, 90.0 / 255.0), k);
         }
 
-        vec3 finish = texture(materialParams_finish, uv).rgb;
         float metal = finish.r;
         // Foil takes its colour (F0) from the foil parameter so it reads as real gold; wear dulls and darkens it.
         vec3 foil = mix(materialParams.foil, materialParams.foil * vec3(0.55, 0.45, 0.35), materialParams.wear);

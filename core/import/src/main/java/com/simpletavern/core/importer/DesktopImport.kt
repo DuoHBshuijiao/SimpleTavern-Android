@@ -164,8 +164,8 @@ internal class DesktopImport(
             id, obj.string("name") ?: "角色", obj.string("description").orEmpty(), obj.string("personality").orEmpty(),
             obj.string("scenario").orEmpty(), obj.string("firstMessage").orEmpty(), obj.string("exampleDialogue").orEmpty(),
             obj.string("systemPrompt").orEmpty(), avatar, books, obj.boolean("mvuEnabled") ?: false,
-            obj.string("mvuMode") ?: "regex", obj.string("mvuDirective"), obj["initialStateTables"]?.toString(),
-            obj["contentRegexRules"]?.toString(), obj.time("createdAt"), obj.time("updatedAt"), ns, sourceId,
+            obj.string("mvuMode") ?: "regex", obj.string("mvuDirective"), obj.json("initialStateTables"),
+            obj.json("contentRegexRules"), obj.time("createdAt"), obj.time("updatedAt"), ns, sourceId,
             sanitizeSecrets(obj).toString(),
         )
         merge.merge("character", id, incoming, content.getCharacter(id))?.let { content.saveCharacter(it) }
@@ -246,8 +246,8 @@ internal class DesktopImport(
                     senderName = message.string("senderName"), senderAvatar = message.string("senderAvatar")?.let { filename ->
                         merge.attachment("avatar:$filename", inside(root.resolve("avatars"), filename), originalName = filename)?.relativePath
                     },
-                    toolCallId = message.string("tool_call_id"), toolCallsJson = message["tool_calls"]?.toString(),
-                    toolRecordJson = message["toolRecord"]?.let(::sanitizeSecrets)?.toString(), usageJson = message["usage"]?.toString(),
+                    toolCallId = message.string("tool_call_id"), toolCallsJson = message.json("tool_calls"),
+                    toolRecordJson = message["toolRecord"]?.takeIf { it !is JsonNull }?.let(::sanitizeSecrets)?.toString(), usageJson = message.json("usage"),
                     generationMetadataJson = message["generationMetadata"]?.let(::sanitizeSecrets)?.toString(),
                     createdAt = message.time("ts"), extraJson = sanitizeSecrets(message).toString(),
                 )
@@ -276,13 +276,7 @@ internal class DesktopImport(
     }
 
     private suspend fun overrides(obj: JsonObject, chatSourceId: String): ChatOverrides {
-        val fields = obj.toMutableMap()
-        if (obj.string("sessionSystemPromptMode") == "override") fields["sessionSystemPromptMode"] = JsonPrimitive("override_global")
-        fields.remove("assistant") // Android binding/permissions are not executable desktop source fields.
-        listOf("params" to "paramsJson", "tts" to "ttsJson", "contentRegexRules" to "contentRegexRulesJson").forEach { (from, to) ->
-            obj[from]?.let { fields[to] = JsonPrimitive(sanitizeSecrets(it).toString()) }
-        }
-        val raw = Jsonx.decode<ChatOverrides>(JsonObject(fields).toString())
+        val raw = Jsonx.decode<ChatOverrides>(desktopOverrideFields(obj).toString())
         val tts = raw.ttsJson?.let { speechOverrides(it) }
         val rawBooks = raw.worldBookAttachments.ifEmpty { obj.strings("worldBookIds").map { WorldBookAttachment(it) } }
         val books = rawBooks.map { it.copy(worldBookId = merge.id("worldbook", it.worldBookId)) }
@@ -366,8 +360,8 @@ internal class DesktopImport(
                 } else if (variant == selected) message.number("reasoningDurationSec")?.takeIf { it.isFinite() && it >= 0 } else null
                 MessageCandidate(messageId, role(message.string("role")), text,
                     reasoningContent = variantReasoning, reasoningDurationSec = variantDuration, images = images, attachments = files,
-                    toolCallId = message.string("tool_call_id"), toolCallsJson = message["tool_calls"]?.toString(),
-                    toolRecordJson = message["toolRecord"]?.let(::sanitizeSecrets)?.toString(), usageJson = message["usage"]?.toString(),
+                    toolCallId = message.string("tool_call_id"), toolCallsJson = message.json("tool_calls"),
+                    toolRecordJson = message["toolRecord"]?.takeIf { it !is JsonNull }?.let(::sanitizeSecrets)?.toString(), usageJson = message.json("usage"),
                     generationMetadataJson = message["generationMetadata"]?.let(::sanitizeSecrets)?.toString(), createdAt = message.time("ts"), extraJson = sanitizeSecrets(message).toString())
             }
             MessageNode(merge.id("assistant_node", sourceMessage, sourceId), chatId, index.toLong(), candidates, selected)
@@ -425,8 +419,8 @@ internal class DesktopImport(
                     Jsonx.encode(CharacterCard(merge.id("character", sourceId), obj.string("name") ?: "角色", obj.string("description").orEmpty(),
                         obj.string("personality").orEmpty(), obj.string("scenario").orEmpty(), obj.string("firstMessage").orEmpty(), obj.string("exampleDialogue").orEmpty(),
                         obj.string("systemPrompt").orEmpty(), avatar, obj.strings("attachedWorldBookIds").map { merge.id("worldbook", it) },
-                        obj.boolean("mvuEnabled") ?: false, obj.string("mvuMode") ?: "regex", obj.string("mvuDirective"), obj["initialStateTables"]?.toString(),
-                        obj["contentRegexRules"]?.toString(), obj.time("createdAt"), obj.time("updatedAt"), ns, sourceId, obj.toString()))
+                        obj.boolean("mvuEnabled") ?: false, obj.string("mvuMode") ?: "regex", obj.string("mvuDirective"), obj.json("initialStateTables"),
+                        obj.json("contentRegexRules"), obj.time("createdAt"), obj.time("updatedAt"), ns, sourceId, obj.toString()))
                 } else text
                 val incoming = AssistantWorkspaceFile(configId, path, payload, IMPORT_EPOCH, ns, "ai_workspace/$path")
                 val id = AssistantWorkspaceStore.identity(configId, path)
@@ -488,4 +482,19 @@ internal fun role(value: String?): ChatRole = when (value?.lowercase()) {
     "reasoning" -> ChatRole.reasoning
     "assistant", "model" -> ChatRole.assistant
     else -> throw StError.Validation("unknown message role: $value")
+}
+
+/**
+ * Desktop chat overrides as [ChatOverrides] fields: the nested settings go in as JSON text, secrets removed.
+ * Desktop writes `"tts": null` (and may write null params or rules) for a chat without its own; those are
+ * left unset, since the text "null" is not a configuration and failed the whole import.
+ */
+internal fun desktopOverrideFields(obj: JsonObject): JsonObject {
+    val fields = obj.toMutableMap()
+    if (obj.string("sessionSystemPromptMode") == "override") fields["sessionSystemPromptMode"] = JsonPrimitive("override_global")
+    fields.remove("assistant") // Android binding/permissions are not executable desktop source fields.
+    listOf("params" to "paramsJson", "tts" to "ttsJson", "contentRegexRules" to "contentRegexRulesJson").forEach { (from, to) ->
+        obj[from]?.takeIf { it !is JsonNull }?.let { fields[to] = JsonPrimitive(sanitizeSecrets(it).toString()) }
+    }
+    return JsonObject(fields)
 }

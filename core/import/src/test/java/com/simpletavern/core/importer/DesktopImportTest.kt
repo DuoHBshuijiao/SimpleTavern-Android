@@ -1,6 +1,7 @@
 package com.simpletavern.core.importer
 
 import com.simpletavern.core.data.Jsonx
+import com.simpletavern.core.model.ChatOverrides
 import com.simpletavern.core.model.StError
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.*
@@ -25,6 +26,29 @@ class DesktopImportTest {
 
     @Test(expected = StError.Validation::class) fun nonObjectGraphIsRejected() {
         decodeDesktopKnowledgeGraph("[]", "chat")
+    }
+
+    @Test fun nullNestedOverridesAreLeftUnset() {
+        val raw = Jsonx.json.parseToJsonElement("""{"tts":null,"params":null,"contentRegexRules":null,"presetId":"p1"}""").jsonObject
+        val overrides = Jsonx.decode<ChatOverrides>(desktopOverrideFields(raw).toString())
+        assertNull(overrides.ttsJson)
+        assertNull(overrides.paramsJson)
+        assertNull(overrides.contentRegexRulesJson)
+        assertEquals("p1", overrides.presetId)
+    }
+
+    @Test fun nestedOverridesKeepTheirJson() {
+        val raw = Jsonx.json.parseToJsonElement("""{"tts":{"enabled":true},"params":{"temperature":0.7}}""").jsonObject
+        val overrides = Jsonx.decode<ChatOverrides>(desktopOverrideFields(raw).toString())
+        assertEquals("""{"enabled":true}""", overrides.ttsJson)
+        assertEquals("""{"temperature":0.7}""", overrides.paramsJson)
+    }
+
+    @Test fun nullJsonValueIsNotStoredAsText() {
+        val raw = Jsonx.json.parseToJsonElement("""{"usage":null,"tool_calls":[]}""").jsonObject
+        assertNull(raw.json("usage"))
+        assertNull(raw.json("missing"))
+        assertEquals("[]", raw.json("tool_calls"))
     }
 
     @Test fun usageLedgerPreservesEventIdentityAndTokens() {

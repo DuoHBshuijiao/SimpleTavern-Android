@@ -472,7 +472,7 @@ internal class RikkaImport(
                 .joinToString("\n") { it.string("text").orEmpty() },
             reasoningContent = parts.filter { it.string("type") == "reasoning" }.joinToString("\n") { it.string("reasoning").orEmpty() }
                 .ifBlank { obj.string("reasoning") ?: obj.string("reasoningContent") },
-            images = images, attachments = files, usageJson = obj["usage"]?.toString(),
+            images = images, attachments = files, usageJson = obj.json("usage"),
             toolRecordJson = tools.takeIf { it.isNotEmpty() }?.let { sanitizeSecrets(JsonArray(it)).toString() },
             createdAt = obj.timestamp("createdAt", "create_at"), extraJson = JsonObject(sanitizeSecrets(obj).jsonObject +
                 (if (chatId != null) mapOf("rikkaRegexProcessed" to JsonPrimitive(true)) else emptyMap())).toString(),

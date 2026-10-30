@@ -76,10 +76,11 @@ object CardPrint {
 
     /**
      * The window for full-screen reading (scene-spec §12): the card then fills the screen's height and runs off
-     * both sides, so the text is laid out again for the middle of the card that shows (the corners and their
-     * indices are off screen), from under the top ornament down to just above the bottom rule.
+     * both sides, so the text goes in the middle of the card that shows (the corners and their indices are off
+     * screen), from just under the top frame (over where the head rule was; see card.mat) down to just above
+     * the bottom rule. It is set smaller than on the card, in the same lines (see [bodyStrip]).
      */
-    val FULL = Window(180f, 176f, 408, 830f)
+    val FULL = Window(180f, 80f, 408, 926f)
 
     private val BODY_X = BODY.x
     private val BODY_W = BODY.w
@@ -112,12 +113,16 @@ object CardPrint {
         return finish
     }
 
-    /** The art of a face; without an [index] it is a blank face, paper and frame only. */
-    fun faceArt(index: Int?, suit: Suit?, markdown: String?): Bitmap {
+    /**
+     * The art of a face, its body scrolled down [scroll] preview units (where it was last read to); without an
+     * [index] it is a blank face, paper and frame only, without the head rule: the paper that card.mat lays
+     * under scrolling text (the rule's foil still shows from the finish wherever there is no text window).
+     */
+    fun faceArt(index: Int?, suit: Suit?, markdown: String?, scroll: Float = 0f): Bitmap {
         val (art, _, cs) = pair(finish = false)
         val g = cs.first
         paper(art)
-        faceFrame(g, GOLD)
+        faceFrame(g, GOLD, rule = index != null)
         if (index == null || suit == null) return art
 
         val number = index.toString()
@@ -135,54 +140,60 @@ object CardPrint {
         if (markdown.isNullOrEmpty()) return art
 
         val layout = bodyLayout(markdown, BODY_W)
+        val height = layout.height.toFloat()
+        val top = scroll.coerceIn(0f, (height - BODY_H).coerceAtLeast(0f))
         g.save()
         g.translate(BODY_X, BODY.y)
         g.clipRect(-BODY_X, 0f, BODY_W + 1f, BODY_H)
-        val fade = bottomFade(layout.height.toFloat(), BODY_H)
-        if (fade > 0f) g.saveLayer(-BODY_X, 0f, BODY_W + 1f, BODY_H, null)
+        // The bands fade as card.mat fades a scrolling strip, so the printed face and the strip match where one
+        // takes over from the other: fully once a band's worth is hidden, less for text that only just overflows.
+        val topFade = (top / FADE_BAND).coerceIn(0f, 1f)
+        val bottomFade = ((height - top - BODY_H) / FADE_BAND).coerceIn(0f, 1f)
+        val fades = topFade > 0f || bottomFade > 0f
+        if (fades) g.saveLayer(-BODY_X, 0f, BODY_W + 1f, BODY_H, null)
+        g.save()
+        g.translate(0f, -top)
         CardMarkdown.Ink.with(ART_INK) { layout.draw(g) }
-        if (fade > 0f) {
-            g.drawRect(-BODY_X, BODY_H - FADE_BAND, BODY_W + 1f, BODY_H, Paint().apply {
-                shader = LinearGradient(0f, BODY_H - FADE_BAND, 0f, BODY_H, 0xFF000000.toInt(), alpha(1f - fade), Shader.TileMode.CLAMP)
+        g.restore()
+        fun fade(from: Float, to: Float, strength: Float) {
+            if (strength <= 0f) return
+            g.drawRect(-BODY_X, minOf(from, to), BODY_W + 1f, maxOf(from, to), Paint().apply {
+                shader = LinearGradient(0f, from, 0f, to, 0xFF000000.toInt(), alpha(1f - strength), Shader.TileMode.CLAMP)
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
             })
-            g.restore()
         }
+        fade(BODY_H - FADE_BAND, BODY_H, bottomFade)
+        fade(FADE_BAND, 0f, topFade)
+        if (fades) g.restore()
         g.restore()
         return art
     }
 
     /**
-     * How strongly the bottom band fades for a body [height] tall when not scrolled: fully once a band's worth
-     * is hidden, less for text that only just overflows. The card shader fades the same way (card.mat), so
-     * the printed face and the scrolling strip match where one takes over from the other.
+     * The whole body of a message for [window] on a transparent strip, [height] tall in preview units, for
+     * scrolling: laid out as on the card and set [size] times as large.
      */
-    fun bottomFade(height: Float, windowHeight: Float) = ((height - windowHeight) / FADE_BAND).coerceIn(0f, 1f)
-
-    /**
-     * The whole body of a message laid out for [window] on a transparent strip, [height] tall in preview units,
-     * for scrolling. Keeps its [layout] so a scroll position can be carried between strips by character.
-     */
-    class Strip(val bitmap: Bitmap, val height: Float, val window: Window, private val layout: StaticLayout) {
+    class Strip(val bitmap: Bitmap, val height: Float, val window: Window, private val size: Float) {
         val overflows get() = height > window.h
 
-        /** The character at the top of the window when scrolled down [scroll] preview units. */
-        fun offsetAt(scroll: Float): Int = layout.getLineStart(layout.getLineForVertical(scroll.toInt().coerceAtLeast(0)))
-
-        /** The scroll that brings the line holding character [offset] to the top of the window. */
-        fun scrollTo(offset: Int): Float =
-            layout.getLineTop(layout.getLineForOffset(offset.coerceIn(0, layout.text.length))).toFloat().coerceIn(0f, (height - window.h).coerceAtLeast(0f))
+        /** The scroll here that puts at the top of the window what [other] (the same body) has there scrolled down [scroll]. */
+        fun scrollLike(other: Strip, scroll: Float): Float = (scroll / other.size * size).coerceIn(0f, (height - window.h).coerceAtLeast(0f))
     }
 
-    /** The body laid out for [window] as a [Strip], printed at [pxPerUnit] (less if it would be too tall). */
+    /**
+     * The body for [window] as a [Strip], printed at [pxPerUnit] (less if it would be too tall). It keeps the
+     * card's lines whatever the window, scaled to the window's width, so a narrower window (full screen) shows
+     * as many characters a line as the card, only smaller.
+     */
     fun bodyStrip(markdown: String, window: Window = BODY, pxPerUnit: Float = S): Strip {
-        val layout = bodyLayout(markdown, window.w)
-        val height = layout.height.toFloat().coerceAtLeast(1f)
+        val layout = bodyLayout(markdown, BODY_W)
+        val size = window.w.toFloat() / BODY_W
+        val height = (layout.height * size).coerceAtLeast(1f)
         val scale = minOf(pxPerUnit, MAX_STRIP_PX / height)
         val bitmap = Bitmap.createBitmap((window.w * scale).toInt(), (height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-        val c = Canvas(bitmap).apply { scale(scale, scale) }
+        val c = Canvas(bitmap).apply { scale(scale * size, scale * size) }
         CardMarkdown.Ink.with(ART_INK) { layout.draw(c) }
-        return Strip(bitmap, height, window, layout)
+        return Strip(bitmap, height, window, size)
     }
 
     private fun bodyLayout(markdown: String, width: Int): StaticLayout {
@@ -292,7 +303,7 @@ object CardPrint {
         return b
     }
 
-    private fun faceFrame(c: Canvas, col: Int) {
+    private fun faceFrame(c: Canvas, col: Int, rule: Boolean = true) {
         val st = stroke(col, 3.4f)
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = col }
         c.drawRoundRect(RectF(30f, 30f, 738f, 1042f), 20f, 20f, st)
@@ -307,6 +318,7 @@ object CardPrint {
             c.restore()
         }
         for (y in listOf(42f, 1030f)) diamond(c, 384f, y, 6f, fill)
+        if (!rule) return
         st.strokeWidth = 1.2f
         c.drawLine(292f, 150f, 372f, 150f, st); c.drawLine(396f, 150f, 476f, 150f, st)
         diamond(c, 384f, 150f, 4f, fill)

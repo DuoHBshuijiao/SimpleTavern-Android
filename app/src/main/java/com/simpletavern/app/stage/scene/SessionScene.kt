@@ -75,6 +75,14 @@ class SessionScene(
         scene.addEntity(it)
     }
 
+    /** Whether the fill is on (a HUD switch, to see what it costs on the phone). */
+    var fillOn = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) scene.addEntity(fill) else scene.remove(fill)
+        }
+
     private val layout = ColumnLayout()
     private val position = Spring((start ?: (cards - 1).toFloat()).coerceIn(0f, max(0, cards - 1).toFloat()), omega = 15f, zeta = 0.86f)
     private val activity = Spring(0f, omega = 6f, zeta = 1f)
@@ -104,8 +112,15 @@ class SessionScene(
     private var fullAsked = false
     private var normal: TextLayer? = null
     private var fullText: TextLayer? = null
-    /** How far each card was scrolled, so a card read earlier opens where it was left (its layout never changes). */
+    /**
+     * How far each card was scrolled, so a card read earlier opens where it was left (its layout never changes).
+     * Its face is printed scrolled there too ([FacePool.scrollOf]); until that face is up, the card keeps its
+     * strip in [lingering], so it never shows its top in between, turning away or coming back.
+     */
     private val readTo = HashMap<Int, Float>()
+    private val lingering = LinkedHashMap<Int, TextLayer>()
+
+    init { faces.scrollOf = { readTo[it] ?: 0f } }
     private var scrollVelocity = 0f
     private var scrolling = false
     @Volatile private var closed = false
@@ -224,7 +239,7 @@ class SessionScene(
         _fullScreen.value = false
         scrollVelocity = 0f
         val f = fullText; val n = normal
-        if (f != null && n != null) n.scroll = n.strip.scrollTo(f.strip.offsetAt(f.scroll))
+        if (f != null && n != null) n.scroll = n.strip.scrollLike(f.strip, f.scroll)
     }
 
     private fun updateText(dt: Float, k: Int) {
@@ -245,7 +260,7 @@ class SessionScene(
             if (p.full) {
                 fullText?.let { engine.destroyTexture(it.texture) }
                 fullText = layer
-                normal?.let { n -> layer.scroll = layer.strip.scrollTo(n.strip.offsetAt(n.scroll)) }
+                normal?.let { n -> layer.scroll = layer.strip.scrollLike(n.strip, n.scroll) }
             } else {
                 normal = layer
                 layer.scroll = (readTo[p.index] ?: 0f).coerceIn(0f, layer.maxScroll)
@@ -287,16 +302,31 @@ class SessionScene(
         stripPainter.execute { if (!closed && textCard == k) stripDone.add(Painted(k, full, strip(k, window, px))) }
     }
 
-    /** The column moved to card [k]: forget the text of the previous one (remembering where it was read to). */
+    /** The column moved to card [k]: put the text of the previous one away (remembering where it was read to). */
     private fun dropText(k: Int) {
-        normal?.let { n -> if (n.scroll > 0f) readTo[textCard] = n.scroll.coerceIn(0f, n.maxScroll) else readTo.remove(textCard) }
+        val old = textCard
+        val n = normal
+        if (n != null) {
+            val at = n.scroll.coerceIn(0f, n.maxScroll)
+            if (at > 0f) readTo[old] = at else readTo.remove(old)
+            n.scroll = at
+        }
         for (b in bodies) b.showText(null, null, 0f, blank, sampler)
-        normal?.let { engine.destroyTexture(it.texture) }
         fullText?.let { engine.destroyTexture(it.texture) }
+        if (n != null) {
+            if (faces.shows(old, n.scroll)) engine.destroyTexture(n.texture)
+            else { lingering.remove(old)?.let { engine.destroyTexture(it.texture) }; lingering[old] = n; faces.repaint(old) }
+        }
         normal = null; fullText = null
         normalAsked = false; fullAsked = false
         textCard = k
         scrollVelocity = 0f; scrolling = false
+        // Back on a card whose strip is still there: read on from it.
+        lingering.remove(k)?.let { normal = it; normalAsked = true }
+        while (lingering.size > MAX_LINGERING) {
+            val first = lingering.keys.first()
+            lingering.remove(first)?.let { engine.destroyTexture(it.texture) }
+        }
     }
 
     // --- frame ---------------------------------------------------------------------------------------------
@@ -331,14 +361,19 @@ class SessionScene(
         val mix = Motion.smooth(0.1f, 0.65f, f)
         val lo = (k - WINDOW).coerceAtLeast(0)
         val hi = (k + WINDOW).coerceAtMost(cards - 1)
+        // A lingering strip goes once its card's face is printed where it was read to, or the card is gone; it is
+        // unbound in the loop below and destroyed after it.
+        val retired = lingering.entries.filter { (i, t) -> i !in lo..hi || faces.sideFor(i) === blank || faces.shows(i, t.scroll) }
+            .map { it.key }.mapNotNull { lingering.remove(it) }
         for ((slot, body) in bodies.withIndex()) {
             val i = lo + slot
-            if (i > hi) { hide(body.entity); continue }
+            if (i > hi) { body.showText(null, null, 0f, blank, sampler); hide(body.entity); continue }
             place(body, i)
             body.printFace(faces.sideFor(i), sampler)
-            if (i == textCard) body.showText(normal, fullText, mix, blank, sampler) else body.showText(null, null, 0f, blank, sampler)
+            if (i == textCard) body.showText(normal, fullText, mix, blank, sampler) else body.showText(lingering[i], null, 0f, blank, sampler)
             show(body.entity)
         }
+        retired.forEach { engine.destroyTexture(it.texture) }
         block(older, 0, lo - 1, faceDown = true)
         block(newer, hi + 1, cards - 1, faceDown = false)
         placeHand(dist)
@@ -416,11 +451,13 @@ class SessionScene(
         stripPainter.shutdownNow()
         dropText(-1)
         while (true) { stripDone.poll()?.strip?.bitmap?.recycle() ?: break }
-        scene.remove(fill)
+        if (fillOn) scene.remove(fill)
         engine.destroyEntity(fill)
         com.google.android.filament.EntityManager.get().destroy(fill)
         for (e in shown.toList()) hide(e)
         bodies.forEach { it.destroy() }
+        lingering.values.forEach { engine.destroyTexture(it.texture) }
+        lingering.clear()
         older.destroy(); newer.destroy(); handCard.destroy()
         faces.destroy()
     }
@@ -436,6 +473,8 @@ class SessionScene(
         const val HOLD_Y = TableScene.HOLD_Y
         /** Cards drawn one by one either side of the reading position. */
         const val WINDOW = 7
+        /** Most strips kept for cards turned away while their faces are printed again. */
+        const val MAX_LINGERING = 3
         /** The fill: off to the right and below the slot (z as a share of the camera distance), aimed where the
          *  nearest older card rests (relative to the slot). */
         const val FILL_CANDELA = 6f

@@ -99,6 +99,7 @@ fun FrameHud(
                 val q = quality
                 Switch("MSAA " + if (q.msaa) "开" else "关", style) { onQuality(q.copy(msaa = !q.msaa)) }
                 Switch("辉光 " + if (q.bloom) "开" else "关", style) { onQuality(q.copy(bloom = !q.bloom)) }
+                if (atBottom) Switch("补光 " + if (q.fill) "开" else "关", style) { onQuality(q.copy(fill = !q.fill)) }
                 Switch("阴影 " + q.shadows.label, style) {
                     onQuality(q.copy(shadows = Quality.Shadows.entries[(q.shadows.ordinal + 1) % Quality.Shadows.entries.size]))
                 }

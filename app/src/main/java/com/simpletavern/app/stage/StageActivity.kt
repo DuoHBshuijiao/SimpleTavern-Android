@@ -69,7 +69,8 @@ import com.simpletavern.app.stage.scene.StageRenderer
  * Intent extras, for reproducible screenshots: `time` (float, freezes the scene clock), `energy`
  * (float 0..1, the generating mood), `sweep` (float, seconds since the edge sweep started), `hud` (boolean),
  * `shadows` (a [Quality.Shadows] name), `face` (a [FaceSamples] name for the top card), `chat` and `pos`
- * (open a session and freeze its reading position).
+ * (open a session and freeze its reading position; with `live` true it opens there and stays movable, for
+ * driving it with `adb shell input`).
  */
 class StageActivity : ComponentActivity() {
     private lateinit var renderer: StageRenderer
@@ -85,6 +86,7 @@ class StageActivity : ComponentActivity() {
         val fixedSweep = if (intent.hasExtra(EXTRA_SWEEP)) intent.getFloatExtra(EXTRA_SWEEP, 0f) else null
         val openChat = if (intent.hasExtra(EXTRA_CHAT)) intent.getIntExtra(EXTRA_CHAT, 0) else null
         val openPos = if (intent.hasExtra(EXTRA_POS)) intent.getFloatExtra(EXTRA_POS, 0f) else null
+        val live = intent.getBooleanExtra(EXTRA_LIVE, false)
         val openScroll = if (intent.hasExtra(EXTRA_SCROLL)) intent.getFloatExtra(EXTRA_SCROLL, 0f) else null
         val openFull = if (intent.hasExtra(EXTRA_FULL)) intent.getFloatExtra(EXTRA_FULL, 1f) else null
         val hud = intent.getBooleanExtra(EXTRA_HUD, BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "profile")
@@ -104,7 +106,7 @@ class StageActivity : ComponentActivity() {
         var refresh = RefreshRequest.entries.firstOrNull { it.name == prefs.getString(KEY_REFRESH, null) } ?: RefreshRequest.MODE
         setContent {
             var shown by remember { mutableStateOf(refresh) }
-            StageScreen(surfaceView, renderer, fixedSweep, hud, shown, openChat, openPos, openScroll, openFull) {
+            StageScreen(surfaceView, renderer, fixedSweep, hud, shown, openChat, openPos, live, openScroll, openFull) {
                 refresh = RefreshRequest.entries[(refresh.ordinal + 1) % RefreshRequest.entries.size]
                 prefs.edit().putString(KEY_REFRESH, refresh.name).apply()
                 requestRefreshRate(refresh)
@@ -156,6 +158,7 @@ class StageActivity : ComponentActivity() {
         /** Screenshots: open the n-th session of the list (int), and freeze its reading position (float). */
         const val EXTRA_CHAT = "chat"
         const val EXTRA_POS = "pos"
+        const val EXTRA_LIVE = "live"
         const val EXTRA_SCROLL = "scroll"
         const val EXTRA_FULL = "fullAt"
         private const val PREFS = "stage"
@@ -183,6 +186,7 @@ private fun StageScreen(
     /** Screenshots: open the n-th session of the list once the table is ready, frozen at [pos] if given. */
     openChat: Int?,
     pos: Float?,
+    live: Boolean,
     /** Screenshots: the text scroll of the card being read, in preview units, and how far full screen has closed in. */
     scroll: Float?,
     fullAt: Float?,
@@ -221,11 +225,11 @@ private fun StageScreen(
         while (renderer.table.kit == null) withFrameNanos { }
         val opened = renderer.openSession(
             messages.size, back, hand, start,
-            paint = { i -> messages[i].let { CardPrint.faceArt(it.number, it.suit, it.markdown) } },
+            paint = { i, scroll -> messages[i].let { CardPrint.faceArt(it.number, it.suit, it.markdown, scroll) } },
             strip = { i, window, px -> CardPrint.bodyStrip(messages[i].markdown, window, px) },
         )
         if (!opened) { back.recycle(); hand.recycle(); return }
-        if (start != null && pos != null) renderer.session?.frozen = pos
+        if (start != null && pos != null && !live) renderer.session?.frozen = pos
         if (start != null) renderer.session?.frozenScroll = scroll
         if (start != null && fullAt != null) renderer.session?.let { it.frozenFull = fullAt; it.toggleFull() }
         session = entry

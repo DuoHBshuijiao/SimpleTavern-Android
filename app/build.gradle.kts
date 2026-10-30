@@ -71,6 +71,18 @@ android {
     }
 }
 
+// Debug and profile builds install over each other on the phone. HyperOS's installer offers only "open", not
+// "update", for an APK whose version code matches the installed one, so each of these builds gets a fresh
+// version code: minutes since 2026-01-01 (UTC). Release keeps defaultConfig's.
+androidComponents {
+    onVariants { variant ->
+        if (variant.buildType == "debug" || variant.buildType == "profile") {
+            val minutes = ((System.currentTimeMillis() - 1_767_225_600_000L) / 60_000L).toInt()
+            variant.outputs.forEach { it.versionCode.set(1000 + minutes) }
+        }
+    }
+}
+
 dependencies {
     implementation(project(":core:api"))
     implementation(project(":runtime:host"))
