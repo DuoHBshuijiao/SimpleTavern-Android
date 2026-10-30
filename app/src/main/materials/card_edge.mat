@@ -1,0 +1,43 @@
+// The cut edge of a card or of a tight stack: gilt, with faint paper layers showing through the gold.
+// uv0.x runs along the perimeter in world units, uv0.y across the thickness from face (0) to back (1).
+material {
+    name : card_edge,
+    shadingModel : lit,
+    requires : [ uv0 ],
+    specularAntiAliasing : true,
+    specularAntiAliasingVariance : 0.25,
+    specularAntiAliasingThreshold : 0.15,
+    parameters : [
+        { type : float3, name : gold },
+        { type : float, name : roughness },
+        // Cards in the stack; one dark seam between neighbours. 1 for a single card.
+        { type : float, name : layers },
+        { type : float, name : thickness },
+        { type : float4, name : curl },
+        { type : float, name : curlRadius }
+    ]
+}
+
+vertex {
+    #include "card_bend.inc"
+
+    void materialVertex(inout MaterialVertexInputs material) {
+        bendCard(material);
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 uv = getUV0();
+        float layer = uv.y * materialParams.layers;
+        float seam = 1.0 - smoothstep(0.0, 0.18, abs(fract(layer) - 0.5) * 2.0 - 0.82);
+        // Seams finer than about a pixel would shimmer; fade them to their average darkness instead.
+        float fine = smoothstep(0.35, 0.7, fwidth(layer));
+        seam = mix(seam, 0.12, fine) * step(1.5, materialParams.layers);
+        float grain = fract(sin(dot(floor(uv * vec2(900.0, 1.0)), vec2(12.9898, 78.233))) * 43758.5453);
+        material.baseColor = vec4(materialParams.gold * (1.0 - 0.55 * seam) * (0.94 + 0.06 * grain), 1.0);
+        material.metallic = 1.0 - 0.6 * seam;
+        material.roughness = materialParams.roughness + 0.08 * grain;
+    }
+}

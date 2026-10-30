@@ -1,0 +1,45 @@
+// Card face or back. The art map carries the printing; the finish map says what each texel is made of:
+// R = metallic (gold foil), G = roughness, B = clear coat (lacquer).
+material {
+    name : card,
+    shadingModel : lit,
+    requires : [ uv0 ],
+    specularAntiAliasing : true,
+    specularAntiAliasingVariance : 0.2,
+    specularAntiAliasingThreshold : 0.1,
+    parameters : [
+        { type : sampler2d, name : art },
+        { type : sampler2d, name : finish },
+        { type : float3, name : foil },
+        { type : float, name : wear },
+        { type : float, name : thickness },
+        { type : float4, name : curl },
+        { type : float, name : curlRadius }
+    ]
+}
+
+vertex {
+    #include "card_bend.inc"
+
+    void materialVertex(inout MaterialVertexInputs material) {
+        bendCard(material);
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 uv = getUV0();
+        vec4 art = texture(materialParams_art, uv);
+        vec3 finish = texture(materialParams_finish, uv).rgb;
+        float metal = finish.r;
+        // Foil takes its colour (F0) from the foil parameter so it reads as real gold; wear dulls and darkens it.
+        vec3 foil = mix(materialParams.foil, materialParams.foil * vec3(0.55, 0.45, 0.35), materialParams.wear);
+        material.baseColor = vec4(mix(art.rgb, foil, metal), 1.0);
+        material.metallic = metal;
+        material.roughness = mix(finish.g, min(1.0, finish.g + 0.25), materialParams.wear * metal);
+        material.clearCoat = finish.b;
+        material.clearCoatRoughness = 0.18;
+        material.reflectance = 0.45;
+    }
+}

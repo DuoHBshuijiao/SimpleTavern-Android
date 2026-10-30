@@ -1,0 +1,1380 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>牌桌预演</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Noto+Serif+SC:wght@400;600&display=swap">
+<style>
+/* Layout: one full-bleed WebGL stage; HUD floats in the corners, text set in serif like the card faces. */
+:root{
+  --ink:#0a0a0c; --ivory:#ebe3d1; --ivory-dim:rgba(235,227,209,.62); --gold:#c9a354;
+  --glass:rgba(16,15,19,.72); --line:rgba(201,163,84,.28);
+  --serif:"Noto Serif SC","Noto Serif CJK SC","Source Han Serif SC","Songti SC","STSong",serif;
+  --latin:"Cormorant Garamond","Noto Serif SC","Noto Serif CJK SC",Georgia,serif;
+  color-scheme:dark;
+}
+[hidden]{display:none!important}
+html,body{height:100%;background:var(--ink);color:var(--ivory);overflow:hidden;overscroll-behavior:none}
+body{font-family:var(--serif);-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+#gl{position:fixed;inset:0;width:100vw;height:100%;display:block;touch-action:none;outline:none}
+.top{position:fixed;left:0;right:0;top:0;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;
+  padding:calc(env(safe-area-inset-top,0px) + 16px) max(18px,env(safe-area-inset-right,0px)) 0 max(18px,env(safe-area-inset-left,0px));
+  pointer-events:none;background:linear-gradient(rgba(10,10,12,.78),rgba(10,10,12,.5) 55%,rgba(10,10,12,0));padding-bottom:30px}
+.who{min-width:0;transition:opacity .35s}
+#hName{font-weight:600;font-size:22px;letter-spacing:.32em;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#hSub{margin-top:6px;font-size:13px;letter-spacing:.18em;color:var(--ivory-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.tools{display:flex;gap:8px;pointer-events:auto;flex:none}
+.tools button,.panel button{font:500 13px/1 var(--serif);letter-spacing:.14em;color:var(--ivory);background:var(--glass);
+  border:1px solid var(--line);border-radius:999px;padding:9px 13px;cursor:pointer;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.tools button[aria-pressed="true"]{border-color:var(--gold);color:var(--gold)}
+.tools button:focus-visible,.panel button:focus-visible,#bSend:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+#hint{position:fixed;transition:opacity .6s,bottom .4s;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom,0px) + 18px);
+  width:min(92vw,520px);text-align:center;font-size:12.5px;letter-spacing:.16em;line-height:1.9;color:var(--ivory-dim);
+  pointer-events:none;transition:opacity .6s;text-wrap:balance}
+.panel{position:fixed;right:max(14px,env(safe-area-inset-right,0px));top:calc(env(safe-area-inset-top,0px) + 64px);
+  width:min(300px,calc(100vw - 28px));max-height:calc(100% - 90px);overflow:auto;background:var(--glass);border:1px solid var(--line);
+  border-radius:14px;padding:14px 16px 12px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);display:grid;gap:12px}
+.panel h2{margin:0;font-size:13px;font-weight:600;letter-spacing:.3em;color:var(--gold)}
+.row{display:grid;grid-template-columns:1fr auto;gap:4px 10px;align-items:center;font-size:12.5px;letter-spacing:.08em}
+.row output{font-family:var(--latin);font-size:15px;color:var(--gold);font-variant-numeric:tabular-nums}
+.row input[type=range]{grid-column:1/-1;width:100%;accent-color:var(--gold)}
+.row.check{grid-template-columns:auto 1fr}
+.panel .acts{display:flex;gap:8px;flex-wrap:wrap}
+.panel .stat{margin:0;font-size:12px;letter-spacing:.08em;color:var(--ivory-dim)}
+.panel button[aria-pressed="true"]{border-color:var(--gold);color:var(--gold)}
+#inputWrap{position:fixed;display:grid;grid-template-rows:1fr auto;gap:10px;pointer-events:auto}
+#ta{width:100%;height:100%;resize:none;border:0;outline:0;background:transparent;color:#2a241d;font-family:var(--serif);
+  padding:0;margin:0;caret-color:#8e2b2b;user-select:text;-webkit-user-select:text}
+#ta::placeholder{color:rgba(42,36,29,.38)}
+#bSend{justify-self:center;font:600 15px/1 var(--serif);letter-spacing:.5em;padding:10px 12px 10px 20px;color:#6f5320;
+  background:transparent;border:1px solid rgba(150,114,46,.65);border-radius:999px;cursor:pointer}
+#reader{position:fixed;overflow:auto;color:#2a241d;font-family:var(--serif);text-align:justify;
+  -webkit-mask-image:linear-gradient(transparent,#000 28px,#000 calc(100% - 36px),transparent);
+  mask-image:linear-gradient(transparent,#000 28px,#000 calc(100% - 36px),transparent);transition:opacity .18s;user-select:text;-webkit-user-select:text}
+#reader p{margin:0 0 1em}
+#veil{position:fixed;inset:0;display:grid;place-items:center;background:var(--ink);font-size:13px;letter-spacing:.6em;color:var(--ivory-dim);transition:opacity .8s;z-index:5}
+@media (prefers-reduced-motion:reduce){#veil,#hint,.who{transition:none}}
+</style>
+
+<canvas id="gl" tabindex="0" aria-label="牌桌场景"></canvas>
+<header class="top">
+  <div class="who"><div id="hName">　</div><div id="hSub">　</div></div>
+  <div class="tools"><button id="bSlow" aria-pressed="false">慢放</button><button id="bTune" aria-expanded="false">调参</button></div>
+</header>
+<div id="hint"></div>
+<div class="panel" id="panel" hidden></div>
+<div id="inputWrap" hidden><textarea id="ta" placeholder="写下你的这一张……" aria-label="写牌"></textarea><button id="bSend">出牌</button></div>
+<div id="reader" hidden></div>
+<div id="veil">洗牌中</div>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.165.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+/* ============================================================ params */
+const P = {
+  timeScale: 1, slow: 0.25,
+  enterDur: 1.6, exitDur: 0.7,
+  floatN: 2.5, floatGap: 0.07,
+  sessionFov: 58, homeFov: 30,
+  bloom: 0.5, aurora: 1, mirror: false,
+  lift: 2.4, mist: 1, genLight: 1, forceGen: false,
+};
+const W = 0.63, H = 0.88, TH = 0.0036, COL = 0.94, ROW = 1.24, DECK_N = 54;
+const DEG = Math.PI / 180;
+
+/* ============================================================ utils */
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const sat = x => clamp(x, 0, 1);
+const lerp = (a, b, t) => a + (b - a) * t;
+const easeInOut = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+const easeOut = t => 1 - Math.pow(1 - t, 3);
+const easeIn = t => t * t;
+const easeOutBack = (t, s = 1.25) => 1 + (s + 1) * Math.pow(t - 1, 3) + s * Math.pow(t - 1, 2);
+const smooth = (a, b, x) => { const t = sat((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+function rng(seed) { let s = (seed >>> 0) || 1; return () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; }; }
+const R = rng(20261029);
+function hexA(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; }
+function buzz(ms = 8) { try { navigator.vibrate && navigator.vibrate(ms); } catch (e) {} }
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+class Spring {
+  constructor(x = 0, w = 12, z = 1) { this.x = x; this.v = 0; this.t = x; this.w = w; this.z = z; }
+  step(dt) {
+    const n = Math.max(1, Math.ceil(dt * 240)), h = dt / n, k = this.w * this.w, c = 2 * this.z * this.w;
+    for (let i = 0; i < n; i++) { const a = -k * (this.x - this.t) - c * this.v; this.v += a * h; this.x += this.v * h; }
+  }
+  snap(x) { this.x = this.t = x; this.v = 0; }
+}
+const tweens = [];
+function tween(dur, fn, { delay = 0, done } = {}) { const tw = { t: -delay, dur, fn, done }; tweens.push(tw); return tw; }
+function updateTweens(dt) {
+  for (let i = tweens.length - 1; i >= 0; i--) {
+    const tw = tweens[i]; if (!tw) continue; tw.t += dt; if (tw.t < 0) continue;
+    const p = Math.min(1, tw.t / tw.dur); tw.fn(p);
+    if (p >= 1) { tweens.splice(tweens.indexOf(tw), 1); tw.done && tw.done(); }
+  }
+}
+
+/* ============================================================ data (sample content) */
+const CHARS = [
+  { name: '沈砚', initial: '砚', hue: '#d39a4f', hues: ['#d39a4f', '#b8573a', '#e9c27a'],
+    sessions: [['雨夜收书', 23], ['第三十七本账簿', 13], ['城南旧事', 31], ['渡口', 7]],
+    c: ['雨下到第三更的时候，门板被叩了两声。我把灯芯挑亮些，看见你抱着一摞湿透的书站在檐下。\n「先进来，」我说，「书比人金贵，可人也别冻着。」',
+      '这本是光绪年间的刻本，可惜虫蛀了半页。你看这里，补纸的颜色比原纸浅一分，是后人修的。修书的人手很稳，只是不懂纸性。',
+      '你问我为什么守着这间铺子。说来话长。我父亲那辈，铺子在北门外，后来城墙拆了，铺子跟着搬了三回。每搬一回，就丢一批书，也丢一批老主顾。到我手上的时候，只剩下这两进的屋子和半屋子没人要的账本。\n可账本也是书。你翻开看，哪一年米价涨了，哪一家办了喜事，哪一户欠了三个月的租子没还上，城里的日子都在里头。别人收的是宋元善本，我收的是这些零碎。零碎的东西最容易被扔掉，所以总得有个人捡起来。\n至于冷清，铺子里从来不冷清。每一本书里都住着一个早就不在的人，夜深了，他们会小声说话。',
+      '灯油快尽了。你若不急着走，后屋还有一壶冷茶。',
+      '这页上的批注不是原主写的。墨色新，笔锋却学得很像。有人想让这本书看起来比它本来更旧。',
+      '我不问你从哪儿来。只问一句：这摞书，你是要卖，还是要我替你藏着？'],
+    u: ['我把书放在柜台上，抖掉袖子上的雨水。「掌柜的，这些书能看出是哪家流出来的吗？」', '我凑近灯下，看那半页虫蛀的痕迹。', '「藏着吧。过些日子会有人来找，你就说没见过我。」', '我翻到账簿最后一页，指着一行褪色的字问他认不认得。', '「你守着这些，不觉得冷清吗？」'] },
+  { name: '伊薇特', initial: '薇', hue: '#49a7a6', hues: ['#49a7a6', '#3d6fa8', '#8fd0b8'],
+    sessions: [['雾号', 17], ['一百一十七级台阶', 9], ['漂来的信', 25]],
+    c: ['雾号响了三声。我把望远镜递给你：「东北方向，那艘船没有挂灯。」',
+      '灯塔的透镜每天要擦两遍，盐会结在玻璃上，像一层薄霜。我父亲说，灯不亮的那一晚，海会记得。',
+      '你上来的时候数了台阶吗？一百一十七级。我小时候每天数，数到后来闭着眼也不会踩空。\n冬天最难熬，风从缝里钻进来，煤油冻得发稠，得抱在怀里捂热了才点得着。可最冷的那几夜，海上的船反而最多。渔汛到了，没人肯错过。我就坐在灯室里，一盏一盏数他们的桅灯，数到天亮，再一盏一盏看着他们回港。\n少了一盏，我就记在本子上。那个本子我从来不给人看。',
+      '潮水退了。你若想去礁石那边，得赶在下一次涨潮之前回来。',
+      '这封信上的邮戳是三年前的。它在海里漂了三年，才漂到这片岸上。',
+      '别碰那个开关。灯一旦熄了，要等整整一刻钟才能重新点亮。'],
+    u: ['「那艘船是冲着灯塔来的吗？」', '我接过望远镜，调了调焦。', '「信上写了什么？」', '我在台阶上坐下来，听着风从塔顶灌下来。', '「你父亲后来去哪儿了？」'] },
+  { name: '阿岚', initial: '岚', hue: '#c8485c', hues: ['#c8485c', '#8c3fa0', '#e88a6a'],
+    sessions: [['三百与八十', 19], ['破庙', 11], ['假桥', 27], ['北边的驿站', 15]],
+    c: ['她把通缉令拍在桌上，指尖按住画像的眼睛。「这个人，活的值三百，死的值八十。你选。」',
+      '刀鞘上的缺口是去年留下的。那人用的是钩镰，我没躲开。',
+      '你想知道我为什么接这一单。好，我告诉你。\n三年前在北边的驿站，我追一个盗马贼追了七天。第七天夜里下大雪，我在一座破庙里堵住了他。他没跑，蹲在火堆边上给一个小孩喂粥。那孩子烧得说胡话，嘴里一直喊娘。\n我在门口站了一炷香的工夫，最后转身走了。赏金没拿到，回去被同行笑了整整一年。\n这一次的画像上，就是那个孩子长大以后的脸。',
+      '天亮前出发。马已经喂过了，你那匹脾气不好，别站在它后面。',
+      '地图上这条路是假的。画图的人收了钱，故意多画了一座桥。',
+      '别把后背留给陌生人。包括我。'],
+    u: ['「我选活的。」', '我看着她刀鞘上的缺口，没有说话。', '「那你这次还会转身吗？」', '我把地图摊开，用匕首压住四角。', '「我信你。」'] },
+  { name: '白榆', initial: '榆', hue: '#8487e0', hues: ['#8487e0', '#5a9fd8', '#c39be0'],
+    sessions: [['天鹅座', 21], ['刮过的墨迹', 9]],
+    c: ['他把一卷星图在桌上铺开，用镇纸压住四角。「今晚云散得早，我们能测到天鹅座。」',
+      '这颗星的位置和五十年前的记录差了半度。不是我测错了，是它真的在走。',
+      '测绘员的规矩是：每一个数字，都要写下当晚的温度、湿度、风向和测量者的名字。你可能觉得多余。\n可星图是要传下去的。一百年后，有人翻到这一页，看到某颗星的位置对不上，他得知道那天晚上是不是起了雾，是不是我手抖了，是不是我那天心情不好，多喝了一杯。\n我们画的不只是天上的东西，也是画天的这个人。所以你看我每一页的角落，都有一行很小的字，写着那天我在想什么。',
+      '把灯熄了吧。眼睛要在黑暗里待够二十分钟，才看得见暗星。',
+      '这一页的墨迹被人刮过。原来写的数字，比现在这个大。',
+      '你听，屋顶的风向标转了。云要从西边压过来了。'],
+    u: ['我在他对面坐下，帮他按住被风掀起的一角。', '「那颗星会走到哪里去？」', '「你那天在想什么？」', '我吹灭了灯，在黑暗里等眼睛慢慢适应。', '「我们还来得及测完吗？」'] },
+];
+const NEW_HUES = [['#7fae5a', '#4c8a6e', '#c9d77a'], ['#d07a9a', '#9a5ac0', '#f0a77a'], ['#5aa0c8', '#4a6ad0', '#8ad0d0']];
+function genMessages(ch, n, seed) {
+  if (n % 2 === 0) n += 1;
+  const r = rng(seed), msgs = []; let lastC = 0, lastU = -1;
+  for (let i = 0; i < n; i++) {
+    const isC = i % 2 === 0; let text;
+    if (i === 0) text = ch.c[0];
+    else if (isC) { let k; do k = Math.floor(r() * ch.c.length); while (k === lastC); lastC = k; text = ch.c[k]; }
+    else { let k; do k = Math.floor(r() * ch.u.length); while (k === lastU); lastU = k; text = ch.u[k]; }
+    msgs.push({ speaker: isC ? 'char' : 'user', versions: [{ text, scroll: 0 }], active: 0 });
+  }
+  const last = msgs[msgs.length - 1];
+  if (r() < 0.6) last.versions.push({ text: ch.c[(lastC + 2) % ch.c.length], scroll: 0 });
+  return msgs;
+}
+
+/* ============================================================ renderer */
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+const isMobile = matchMedia('(pointer: coarse)').matches;
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const maxAniso = renderer.capabilities.getMaxAnisotropy();
+
+const scene = new THREE.Scene();
+const BG = new THREE.Color('#0b0a0d');
+scene.background = BG;
+scene.fog = new THREE.FogExp2(BG.clone(), 0.075);
+scene.background = scene.fog.color;
+const MIST_C = new THREE.Color('#17151c');
+const camera = new THREE.PerspectiveCamera(30, 1, 0.02, 80);
+scene.add(camera);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environment = envTex;
+
+const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4 });
+const composer = new EffectComposer(renderer, rt);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), P.bloom, 0.6, 2.4);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+const finish = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2(1, 1) } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float uTime; uniform vec2 uRes; varying vec2 vUv;
+    void main(){ vec4 c=texture2D(tDiffuse,vUv); vec2 p=vUv-.5; p.x*=uRes.x/uRes.y;
+      float v=smoothstep(1.0,.22,length(p)*1.1); c.rgb*=mix(.5,1.,v);
+      float n=fract(sin(dot(floor(vUv*uRes)+fract(uTime)*91.,vec2(12.9898,78.233)))*43758.5453);
+      c.rgb+=(n-.5)*.022; gl_FragColor=c; }`,
+});
+composer.addPass(finish);
+
+/* ============================================================ lights */
+const hemi = new THREE.HemisphereLight('#2c2733', '#0d0b09', 0.55);
+scene.add(hemi);
+const key = new THREE.SpotLight('#ffd6a0', 60, 16, 0.5, 0.8, 2);
+key.castShadow = true;
+key.shadow.mapSize.set(isMobile ? 1024 : 2048, isMobile ? 1024 : 2048);
+key.shadow.bias = -0.0004; key.shadow.normalBias = 0.015;
+key.shadow.camera.near = 1; key.shadow.camera.far = 14;
+scene.add(key, key.target);
+const rim = new THREE.SpotLight('#ffffff', 0, 12, 0.7, 1, 2);
+scene.add(rim, rim.target);
+const fill = new THREE.DirectionalLight('#fff0dc', 0);
+scene.add(fill, fill.target);
+
+/* ============================================================ canvases & textures */
+const SERIF = '"Noto Serif SC","Noto Serif CJK SC","Source Han Serif SC","Songti SC","STSong",serif';
+const LATIN = '"Cormorant Garamond","Noto Serif SC","Noto Serif CJK SC",Georgia,serif';
+const GOLD = '#c9a354', INK = '#2a241d', RED = '#8e2b2b', PAPER = '#ece4d2';
+const FW = 768, FH = 1072;
+function cnv(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+function ctex(c, srgb = true) { const t = new THREE.CanvasTexture(c); if (srgb) t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = maxAniso; return t; }
+function rr(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+
+const paper = cnv(FW, FH);
+(() => {
+  const g = paper.getContext('2d'); g.fillStyle = PAPER; g.fillRect(0, 0, FW, FH);
+  const id = g.getImageData(0, 0, FW, FH), d = id.data, r = rng(7);
+  for (let i = 0; i < d.length; i += 4) { const n = (r() - .5) * 9; d[i] += n; d[i + 1] += n; d[i + 2] += n * .85; }
+  g.putImageData(id, 0, 0);
+  g.globalAlpha = .045; g.strokeStyle = '#6d5c40';
+  for (let i = 0; i < 280; i++) { g.lineWidth = r() * 1.1 + .3; const x = r() * FW, y = r() * FH, a = r() * Math.PI; g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + Math.cos(a) * 18 + r() * 9, y + Math.sin(a) * 18, x + Math.cos(a) * 38, y + Math.sin(a) * 38); g.stroke(); }
+  g.globalAlpha = 1;
+  const vg = g.createRadialGradient(FW / 2, FH / 2, FH * .22, FW / 2, FH / 2, FH * .78);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(90,64,30,.17)'); g.fillStyle = vg; g.fillRect(0, 0, FW, FH);
+})();
+
+// Face frame is identical on every card face, so its metal and roughness masks are shared.
+function drawFaceFrame(g, c) {
+  g.save(); g.strokeStyle = c; g.fillStyle = c;
+  g.lineWidth = 3.4; rr(g, 30, 30, FW - 60, FH - 60, 20); g.stroke();
+  g.lineWidth = 1.2; rr(g, 42, 42, FW - 84, FH - 84, 12); g.stroke();
+  for (const [x, y, sx, sy] of [[FW - 42, 42, -1, 1], [42, FH - 42, 1, -1]]) {
+    g.save(); g.translate(x, y); g.scale(sx, sy); g.lineWidth = 1.4;
+    g.beginPath(); g.arc(0, 0, 60, 0.05, Math.PI / 2 - 0.05); g.stroke();
+    g.beginPath(); g.arc(0, 0, 70, 0.16, Math.PI / 2 - 0.16); g.stroke();
+    g.save(); g.translate(44, 44); g.rotate(Math.PI / 4); g.fillRect(-5, -5, 10, 10); g.restore();
+    g.beginPath(); g.arc(0, 0, 22, 0, Math.PI / 2); g.stroke();
+    g.restore();
+  }
+  for (const y of [42, FH - 42]) { g.save(); g.translate(FW / 2, y); g.rotate(Math.PI / 4); g.fillRect(-6, -6, 12, 12); g.restore(); }
+  // header rule
+  g.lineWidth = 1.2; g.beginPath(); g.moveTo(FW / 2 - 92, 150); g.lineTo(FW / 2 - 12, 150); g.moveTo(FW / 2 + 12, 150); g.lineTo(FW / 2 + 92, 150); g.stroke();
+  g.save(); g.translate(FW / 2, 150); g.rotate(Math.PI / 4); g.fillRect(-4, -4, 8, 8); g.restore();
+  g.restore();
+}
+const faceMetal = cnv(FW, FH), faceRough = cnv(FW, FH);
+{ const g = faceMetal.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, FW, FH); drawFaceFrame(g, '#fff');
+  const k = faceRough.getContext('2d'); k.fillStyle = 'rgb(222,222,222)'; k.fillRect(0, 0, FW, FH); drawFaceFrame(k, 'rgb(95,95,95)'); }
+const faceMetalTex = ctex(faceMetal, false), faceRoughTex = ctex(faceRough, false);
+const roundA = cnv(256, 358);
+{ const g = roundA.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, 256, 358); g.fillStyle = '#fff'; rr(g, 1, 1, 254, 356, 13); g.fill(); }
+const roundTex = ctex(roundA, false);
+
+/* ---- text layout */
+const NOSTART = '，。、；：？！”’）》」』】…—,.;:?!)';
+const wrapCache = new Map();
+function wrap(g, text, maxW, font) {
+  const key = font + '|' + maxW + '|' + text; if (wrapCache.has(key)) return wrapCache.get(key);
+  g.font = font; const lines = [];
+  for (const para of text.split('\n')) {
+    let line = ''; for (const ch of [...para]) {
+      const test = line + ch;
+      if (line && g.measureText(test).width > maxW) {
+        if (NOSTART.includes(ch) && line.length > 1) { const last = line.slice(-1); lines.push(line.slice(0, -1)); line = last + ch; }
+        else { lines.push(line); line = ch; }
+      } else line = test;
+    }
+    lines.push(line); lines.push(null); // null = paragraph gap
+  }
+  lines.pop(); wrapCache.set(key, lines); return lines;
+}
+const BODY = { x: 90, y: 194, w: FW - 180, h: 774, size: 35, lh: 62, gap: 20 };
+
+function drawIndex(g, label, suit, color) {
+  for (const flip of [false, true]) {
+    g.save(); if (flip) { g.translate(FW, FH); g.rotate(Math.PI); }
+    g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.fillStyle = color;
+    g.font = `600 46px ${LATIN}`; g.fillText(label, 80, 112);
+    g.font = `34px ${SERIF}`; g.fillText(suit, 80, 154);
+    g.restore();
+  }
+}
+const ROMAN = ['Ⅰ', 'Ⅱ', 'Ⅲ', 'Ⅳ', 'Ⅴ', 'Ⅵ', 'Ⅶ', 'Ⅷ'];
+function drawMsgFace(g, o) {
+  g.drawImage(paper, 0, 0); drawFaceFrame(g, GOLD);
+  const isUser = o.speaker === 'user';
+  drawIndex(g, String(o.index), isUser ? '♥' : '♠', isUser ? RED : INK);
+  g.textAlign = 'center'; g.fillStyle = 'rgba(42,36,29,.86)'; g.font = `600 27px ${SERIF}`;
+  g.letterSpacing = '9px'; g.fillText(o.name, FW / 2 + 4, 122); g.letterSpacing = '0px';
+  if (o.vCount > 1) { g.font = `600 34px ${LATIN}`; g.fillStyle = 'rgba(42,36,29,.72)'; g.fillText(ROMAN[o.vIndex] || o.vIndex + 1, FW - 82, 112); }
+  let maxScroll = 0;
+  if (!o.hideBody) {
+    const font = `400 ${BODY.size}px ${SERIF}`;
+    const lines = wrap(g, o.text || '', BODY.w, font);
+    let total = 0; for (const l of lines) total += l === null ? BODY.gap : BODY.lh;
+    maxScroll = Math.max(0, total - BODY.h + 10);
+    const sc = clamp(o.scroll || 0, 0, maxScroll);
+    g.save(); g.beginPath(); g.rect(BODY.x - 6, BODY.y - 4, BODY.w + 12, BODY.h + 8); g.clip();
+    g.font = font; g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.fillStyle = INK;
+    let y = BODY.y + BODY.size - sc;
+    for (const l of lines) { if (l === null) { y += BODY.gap; continue; } if (y > BODY.y - BODY.lh && y < BODY.y + BODY.h + BODY.lh) g.fillText(l, BODY.x, y); y += BODY.lh; }
+    if (o.gen) { const t = performance.now() / 1000; g.globalAlpha = .5 + .5 * Math.sin(t * 8); g.fillStyle = GOLD; g.fillRect(BODY.x + (lastLineW(g, lines, font)) + 4, y - BODY.lh - BODY.size + 4, 3, BODY.size); g.globalAlpha = 1; }
+    g.restore();
+    const fadeTop = sc > 2, fadeBot = sc < maxScroll - 2;
+    if (fadeTop) { const gr = g.createLinearGradient(0, BODY.y - 4, 0, BODY.y + 50); gr.addColorStop(0, hexA(PAPER, 1)); gr.addColorStop(1, hexA(PAPER, 0)); g.fillStyle = gr; g.fillRect(BODY.x - 8, BODY.y - 4, BODY.w + 16, 54); }
+    if (fadeBot) { const gr = g.createLinearGradient(0, BODY.y + BODY.h - 70, 0, BODY.y + BODY.h + 4); gr.addColorStop(0, hexA(PAPER, 0)); gr.addColorStop(1, hexA(PAPER, 1)); g.fillStyle = gr; g.fillRect(BODY.x - 8, BODY.y + BODY.h - 70, BODY.w + 16, 74);
+      g.fillStyle = 'rgba(42,36,29,.5)'; g.font = `600 30px ${LATIN}`; g.textAlign = 'center'; g.fillText('· · ·', FW / 2, BODY.y + BODY.h + 22); }
+  }
+  if (o.vCount > 1) { g.textAlign = 'center'; g.font = `italic 500 30px ${LATIN}`; g.fillStyle = 'rgba(42,36,29,.6)'; g.fillText(`‹   ${o.vIndex + 1} / ${o.vCount}   ›`, FW / 2, 1010); }
+  return maxScroll;
+}
+function lastLineW(g, lines, font) { g.font = font; for (let i = lines.length - 1; i >= 0; i--) if (lines[i] !== null) return g.measureText(lines[i]).width; return 0; }
+function drawBlankFace(g, hint) {
+  g.drawImage(paper, 0, 0); drawFaceFrame(g, GOLD);
+  g.textAlign = 'center'; g.fillStyle = 'rgba(42,36,29,.55)'; g.font = `600 27px ${SERIF}`; g.letterSpacing = '9px'; g.fillText('落笔', FW / 2 + 4, 122); g.letterSpacing = '0px';
+  if (hint) { g.fillStyle = 'rgba(42,36,29,.32)'; g.font = `400 28px ${SERIF}`; g.fillText('写下你的这一张', FW / 2, FH / 2); }
+}
+function drawGeneric(g, kind) {
+  g.drawImage(paper, 0, 0); drawFaceFrame(g, GOLD);
+  if (kind === 'blank') return;
+  drawIndex(g, '', kind === 'user' ? '♥' : '♠', kind === 'user' ? RED : INK);
+  g.fillStyle = 'rgba(42,36,29,.22)'; const r = rng(kind === 'user' ? 3 : 5);
+  for (let y = BODY.y + 12; y < BODY.y + 520; y += BODY.lh) g.fillRect(BODY.x, y, BODY.w * (y > BODY.y + 450 ? .45 : .82 + r() * .18), 14);
+}
+const genericTex = {};
+for (const k of ['char', 'user', 'blank']) { const c = cnv(FW / 2, FH / 2); const g = c.getContext('2d'); g.scale(.5, .5); drawGeneric(g, k); genericTex[k] = ctex(c); }
+
+/* ---- backs (one per character) */
+function makeBack(ch) {
+  const c = cnv(FW, FH), m = cnv(FW, FH), g = c.getContext('2d'), k = m.getContext('2d');
+  const rg = g.createRadialGradient(FW / 2, FH / 2, 40, FW / 2, FH / 2, FH * .7); rg.addColorStop(0, '#1d1a22'); rg.addColorStop(1, '#0b0a0d');
+  g.fillStyle = rg; g.fillRect(0, 0, FW, FH); k.fillStyle = '#000'; k.fillRect(0, 0, FW, FH);
+  g.save(); rr(g, 60, 60, FW - 120, FH - 120, 9); g.clip(); g.strokeStyle = hexA(ch.hue, .3); g.lineWidth = 1.3;
+  const s = 52; for (let y = 60 - s; y < FH; y += s) for (let x = FW / 2 - s * 8; x < FW; x += s) { g.beginPath(); g.arc(x + s / 2, y + s / 2, s * .72, 0, Math.PI * 2); g.stroke(); }
+  g.restore();
+  for (const [ctx, col] of [[g, GOLD], [k, '#fff']]) {
+    ctx.save(); ctx.strokeStyle = col; ctx.fillStyle = col;
+    ctx.lineWidth = 3.4; rr(ctx, 30, 30, FW - 60, FH - 60, 20); ctx.stroke();
+    ctx.lineWidth = 1.2; rr(ctx, 46, 46, FW - 92, FH - 92, 12); ctx.stroke();
+    ctx.lineWidth = 1; rr(ctx, 60, 60, FW - 120, FH - 120, 9); ctx.stroke();
+    ctx.translate(FW / 2, FH / 2);
+    if (ctx === g) { ctx.fillStyle = '#100e13'; ctx.beginPath(); ctx.arc(0, 0, 158, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = col; }
+    ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(0, 0, 150, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 1.1; ctx.beginPath(); ctx.arc(0, 0, 137, 0, Math.PI * 2); ctx.stroke();
+    for (let i = 0; i < 8; i++) { ctx.save(); ctx.rotate(i * Math.PI / 4); ctx.translate(0, -172); ctx.rotate(Math.PI / 4); ctx.fillRect(-6, -6, 12, 12); ctx.restore(); }
+    for (const sy of [-1, 1]) { ctx.save(); ctx.scale(1, sy); ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(0, -196); ctx.lineTo(0, -FH / 2 + 92); ctx.stroke(); ctx.beginPath(); ctx.arc(0, -FH / 2 + 104, 9, 0, Math.PI * 2); ctx.stroke(); ctx.restore(); }
+    ctx.font = `600 150px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(ch.initial, 0, 8);
+    ctx.restore();
+  }
+  const map = ctex(c), metal = ctex(m, false);
+  const mapFlip = map.clone(); mapFlip.wrapT = THREE.RepeatWrapping; mapFlip.repeat.set(1, -1); mapFlip.offset.set(0, 1); mapFlip.needsUpdate = true;
+  const metalFlip = metal.clone(); metalFlip.wrapT = THREE.RepeatWrapping; metalFlip.repeat.set(1, -1); metalFlip.offset.set(0, 1); metalFlip.needsUpdate = true;
+  ch.backCap = new THREE.MeshStandardMaterial({ map, metalnessMap: metal, metalness: 1, roughness: .34, envMapIntensity: .55 });
+  ch.backCard = new THREE.MeshStandardMaterial({ map: mapFlip, metalnessMap: metalFlip, metalness: 1, roughness: .34, envMapIntensity: .55, side: THREE.BackSide, alphaMap: roundTex, alphaTest: .5, alphaToCoverage: true, fog: false });
+}
+
+/* ---- gilt deck edges */
+const gilt = cnv(32, 256);
+{ const g = gilt.getContext('2d'); const gr = g.createLinearGradient(0, 0, 0, 256); gr.addColorStop(0, '#b38a42'); gr.addColorStop(.5, '#e0c07a'); gr.addColorStop(1, '#b38a42');
+  g.fillStyle = gr; g.fillRect(0, 0, 32, 256); g.fillStyle = 'rgba(70,46,12,.55)'; for (let i = 0; i < 16; i++) g.fillRect(0, i * 16, 32, 2); }
+function giltMat(count) { const t = ctex(gilt); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(1, count / 16); return new THREE.MeshStandardMaterial({ map: t, metalness: 1, roughness: .32, envMapIntensity: .7 }); }
+
+/* ---- floor */
+const tile = cnv(256, 338);
+{ const g = tile.getContext('2d'), w = 256, h = 338; g.fillStyle = '#131215'; g.fillRect(0, 0, w, h);
+  const id = g.getImageData(0, 0, w, h), d = id.data, r = rng(11); for (let i = 0; i < d.length; i += 4) { const n = (r() - .5) * 7; d[i] += n; d[i + 1] += n; d[i + 2] += n; } g.putImageData(id, 0, 0);
+  g.strokeStyle = '#050506'; g.lineWidth = 7; g.strokeRect(0, 0, w, h);
+  g.strokeStyle = 'rgba(255,255,255,.035)'; g.lineWidth = 2; g.strokeRect(5, 5, w - 10, h - 10);
+  g.strokeStyle = 'rgba(201,163,84,.16)'; g.lineWidth = 1; rr(g, 20, 20, w - 40, h - 40, 5); g.stroke();
+  g.strokeStyle = 'rgba(201,163,84,.36)'; g.lineWidth = 1.4;
+  for (const [x, y, sx, sy] of [[14, 14, 1, 1], [w - 14, 14, -1, 1], [14, h - 14, 1, -1], [w - 14, h - 14, -1, -1]]) { g.beginPath(); g.moveTo(x + sx * 12, y); g.lineTo(x, y); g.lineTo(x, y + sy * 12); g.stroke(); }
+  // card slot
+  const cw = W / COL * w, chh = H / ROW * h; g.strokeStyle = 'rgba(0,0,0,.55)'; g.lineWidth = 3; rr(g, (w - cw) / 2 - 3, (h - chh) / 2 - 3, cw + 6, chh + 6, 8); g.stroke();
+}
+const tileTex = ctex(tile); tileTex.wrapS = tileTex.wrapT = THREE.RepeatWrapping; tileTex.repeat.set(41, 41);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(41 * COL, 41 * ROW), new THREE.MeshStandardMaterial({ map: tileTex, roughness: .62, metalness: .0, envMapIntensity: .25 }));
+floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+
+/* ---- labels on the floor */
+function labelMesh(text, { size = 30, weight = 500, color = 'rgba(233,225,207,.78)', w = .86 } = {}) {
+  const c = cnv(512, 64), g = c.getContext('2d');
+  const mat = new THREE.MeshBasicMaterial({ map: ctex(c), transparent: true, depthWrite: false, fog: true });
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, w / 8), mat); m.rotation.x = -Math.PI / 2; m.renderOrder = 2;
+  m.userData.set = (t, col = color) => { g.clearRect(0, 0, 512, 64); g.font = `${weight} ${size}px ${SERIF}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.letterSpacing = '5px'; g.fillStyle = col; g.fillText(t, 258, 34); g.letterSpacing = '0px'; mat.map.needsUpdate = true; };
+  m.userData.set(text); scene.add(m); return m;
+}
+
+/* ---- card geometry & glow */
+const flatGeo = new THREE.PlaneGeometry(W, H, 1, 24);
+const glowMat = () => new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uI: { value: 0 }, uC: { value: new THREE.Color('#ffcf7a') } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `uniform float uTime,uI; uniform vec3 uC; varying vec2 vUv;
+    float sd(vec2 p,vec2 b,float r){ vec2 q=abs(p)-b+r; return length(max(q,0.))+min(max(q.x,q.y),0.)-r; }
+    void main(){ vec2 p=(vUv-.5)*vec2(${(W + .2).toFixed(3)},${(H + .2).toFixed(3)}); float d=sd(p,vec2(${(W / 2).toFixed(3)},${(H / 2).toFixed(3)}),.03);
+      float g=exp(-max(d,0.)*42.)*smoothstep(-.004,.002,d); float a=atan(p.y,p.x);
+      float run=.45+.55*pow(.5+.5*sin(a-uTime*2.6),5.)+.25*pow(.5+.5*sin(a*2.+uTime*1.7),8.);
+      gl_FragColor=vec4(uC*g*run*uI*1.7,1.); }`,
+  blending: THREE.AdditiveBlending, transparent: true, depthWrite: false,
+});
+const glowGeo = new THREE.PlaneGeometry(W + .2, H + .2);
+
+function bendGeo(geo, curv, y0 = -0.12) {
+  const pos = geo.attributes.position, base = flatGeo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = base.getX(i), y = base.getY(i);
+    if (y <= y0 || Math.abs(curv) < 1e-4) { pos.setXYZ(i, x, y, 0); continue; }
+    const th = (y - y0) * curv; pos.setXYZ(i, x, y0 + Math.sin(th) / curv, -(1 - Math.cos(th)) / curv);
+  }
+  pos.needsUpdate = true; geo.computeVertexNormals();
+}
+
+/* A physical card: front (face material) + back (character back), sharing one plane. */
+function makePair(ch) {
+  const grp = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ map: genericTex.char, metalnessMap: faceMetalTex, roughnessMap: faceRoughTex, metalness: 1, roughness: 1, envMapIntensity: .32, alphaMap: roundTex, alphaTest: .5, alphaToCoverage: true, shadowSide: THREE.DoubleSide, fog: false });
+  const front = new THREE.Mesh(flatGeo, mat); front.castShadow = true; front.receiveShadow = true;
+  const back = new THREE.Mesh(flatGeo, ch.backCard); back.receiveShadow = true;
+  grp.add(front, back);
+  return { grp, front, back, mat, slot: null, geo: flatGeo, glow: null, dirty: true };
+}
+function setPairGeo(pr, curv) {
+  if (Math.abs(curv) < 1e-3) { if (pr.geo !== flatGeo) { pr.geo.dispose(); pr.geo = flatGeo; pr.front.geometry = pr.back.geometry = flatGeo; } return; }
+  if (pr.geo === flatGeo) { pr.geo = flatGeo.clone(); pr.front.geometry = pr.back.geometry = pr.geo; }
+  bendGeo(pr.geo, curv);
+}
+function ensureGlow(pr) { if (!pr.glow) { pr.glow = new THREE.Mesh(glowGeo, glowMat()); pr.glow.position.z = -0.002; pr.glow.renderOrder = 3; pr.grp.add(pr.glow); } return pr.glow; }
+
+/* ---- hi-res face texture pool */
+const slots = [];
+function getSlot(owner) {
+  let s = slots.find(s => !s.owner);
+  if (!s && slots.length < 14) { const c = cnv(FW, FH); s = { c, g: c.getContext('2d'), t: ctex(c), owner: null }; slots.push(s); }
+  if (!s) { s = slots.reduce((a, b) => (a.owner.prio > b.owner.prio ? a : b)); releaseSlot(s.owner); }
+  s.owner = owner; owner.slot = s; owner.mat.map = s.t; owner.dirty = true; return s;
+}
+function releaseSlot(pr) { if (!pr.slot) return; pr.slot.owner = null; pr.slot = null; pr.mat.map = pr.genericTex || genericTex.char; }
+
+/* ============================================================ world: rows of decks */
+const deckShape = new THREE.Shape(); { const r = .03, x = -W / 2, y = -H / 2; deckShape.moveTo(x + r, y); deckShape.lineTo(x + W - r, y); deckShape.quadraticCurveTo(x + W, y, x + W, y + r); deckShape.lineTo(x + W, y + H - r); deckShape.quadraticCurveTo(x + W, y + H, x + W - r, y + H); deckShape.lineTo(x + r, y + H); deckShape.quadraticCurveTo(x, y + H, x, y + H - r); deckShape.lineTo(x, y + r); deckShape.quadraticCurveTo(x, y, x + r, y); }
+const deckGeo = new THREE.ExtrudeGeometry(deckShape, { depth: 1, bevelEnabled: false, curveSegments: 5 });
+deckGeo.rotateX(-Math.PI / 2);
+{ const p = deckGeo.attributes.position, n = deckGeo.attributes.normal, uv = deckGeo.attributes.uv;
+  for (let i = 0; i < p.count; i++) if (Math.abs(n.getY(i)) > .9) uv.setXY(i, .5 + p.getX(i) / W, .5 - p.getZ(i) / H); }
+
+const rows = [];
+let ghost = null;
+function makeDeck(row, col, kind, ch, session) {
+  const count = session ? Math.max(DECK_N, session.messages.length + 10) : DECK_N;
+  const mesh = new THREE.Mesh(deckGeo, [ch.backCap, giltMat(count)]);
+  mesh.castShadow = true; mesh.receiveShadow = true; scene.add(mesh);
+  const d = { kind, row, col, x: col * COL, y: 0, z: -row * ROW, lift: new Spring(0, 14, .9), squash: new Spring(1, 22, .45), count, mesh, session, ch,
+    label: labelMesh(kind === 'char' ? ch.name : session.title, kind === 'char' ? { size: 34, weight: 600, color: 'rgba(214,180,110,.95)' } : {}), labelFade: 1 };
+  mesh.userData.deck = d; return d;
+}
+function setDeckCount(d, n) { d.count = n; d.mesh.material[1].map.repeat.set(1, n / 16); }
+function buildRow(r, ch) {
+  makeBack(ch);
+  const row = { ch, decks: [makeDeck(r, 0, 'char', ch)] };
+  ch.sessions.forEach(([title, n], k) => { const sess = { title, messages: genMessages(ch, n, r * 97 + k * 13 + 5) }; row.decks.push(makeDeck(r, k + 1, 'session', ch, sess)); });
+  rows[r] = row;
+}
+function makeGhost(r) {
+  if (ghost) { scene.remove(ghost.mesh, ghost.label); }
+  const c = cnv(256, 358), g = c.getContext('2d');
+  g.strokeStyle = 'rgba(201,163,84,.55)'; g.setLineDash([10, 8]); g.lineWidth = 3; rr(g, 6, 6, 244, 346, 14); g.stroke(); g.setLineDash([]);
+  g.strokeStyle = 'rgba(201,163,84,.8)'; g.lineWidth = 3; g.beginPath(); g.moveTo(128, 150); g.lineTo(128, 208); g.moveTo(99, 179); g.lineTo(157, 179); g.stroke();
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(W, H), new THREE.MeshBasicMaterial({ map: ctex(c), transparent: true, depthWrite: false }));
+  mesh.rotation.x = -Math.PI / 2; mesh.position.set(0, .002, -r * ROW); scene.add(mesh);
+  const label = labelMesh('新角色', { color: 'rgba(214,180,110,.8)' }); label.position.set(0, .003, -r * ROW + .54);
+  mesh.userData.ghost = true; ghost = { mesh, label, row: r };
+}
+
+/* ============================================================ ambience: aurora + dust + burst */
+const aurora = new THREE.Mesh(new THREE.PlaneGeometry(14, 7), new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uA: { value: 0 }, c1: { value: new THREE.Color() }, c2: { value: new THREE.Color() }, c3: { value: new THREE.Color() } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `uniform float uTime,uA; uniform vec3 c1,c2,c3; varying vec2 vUv;
+    float h(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+    float n(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); }
+    float fbm(vec2 p){ float s=0.,a=.5; for(int i=0;i<4;i++){ s+=a*n(p); p*=2.03; a*=.5; } return s; }
+    void main(){ vec2 uv=vUv; float x=uv.x*3.2; float t=uTime;
+      float crest=.42+.12*sin(x*1.3+t*.22)+.07*sin(x*2.9-t*.37)+.10*(fbm(vec2(x*1.6,t*.08))-.5);
+      float band=smoothstep(crest+.30,crest,uv.y)*smoothstep(crest-.38,crest-.02,uv.y);
+      float rays=.55+.45*fbm(vec2(x*7.,uv.y*.6-t*.06));
+      float m=smoothstep(.1,.9,uv.x+.15*sin(t*.11));
+      vec3 col=mix(c1,c2,m); col=mix(col,c3,smoothstep(crest-.05,crest+.2,uv.y)*.6);
+      float edge=smoothstep(0.,.3,uv.x)*smoothstep(1.,.7,uv.x);
+      gl_FragColor=vec4(col*band*rays*edge*uA*.55,1.); }`,
+  blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, fog: false,
+}));
+aurora.renderOrder = -4; scene.add(aurora);
+
+/* Mist: layered sheets lit like any surface, so coloured light spreads over them as soft diffuse gradients. */
+const mistTex = (() => {
+  const c = cnv(512, 512), g = c.getContext('2d'), r = rng(31); g.fillStyle = '#000'; g.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 220; i++) {
+    const x = r() * 512, y = r() * 512, rad = 40 + r() * 130, a = .07 + r() * .12;
+    for (const [dx, dy] of [[0, 0], [512, 0], [-512, 0], [0, 512], [0, -512], [512, 512], [-512, -512], [512, -512], [-512, 512]]) {
+      const gr = g.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, rad); gr.addColorStop(0, `rgba(255,255,255,${a})`); gr.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = gr; g.fillRect(x + dx - rad, y + dy - rad, rad * 2, rad * 2);
+    }
+  }
+  const t = ctex(c, false); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t;
+})();
+const mist = new THREE.Group(); scene.add(mist);
+const sheets = [];
+function addSheet(w, h, horizontal, y, z, op, rep, speed) {
+  const tex = mistTex.clone(); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(rep, rep * h / w); tex.offset.set(R(), R()); tex.needsUpdate = true;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshLambertMaterial({ color: '#6c6774', alphaMap: tex, transparent: true, opacity: 0, depthWrite: false, fog: false, side: THREE.DoubleSide }));
+  if (horizontal) m.rotation.x = -Math.PI / 2;
+  m.position.set(0, y, z); m.renderOrder = -3; m.userData = { op, speed, tex }; mist.add(m); sheets.push(m);
+}
+for (let k = 0; k < 6; k++) addSheet(18, 18, true, -.72 - k * .3, -3, .95 - k * .08, 1.6 + k * .35, .005 + k * .002);
+for (const [z, op] of [[-2.6, .55], [-4.2, .7], [-6, .85]]) addSheet(14, 9, false, .2, z, op, 1.3, .003);
+const genLights = [0, 1, 2].map(() => { const l = new THREE.PointLight('#ffffff', 0, 10, 2); scene.add(l); return l; });
+
+/* Ground unloading: once the mist is fully up, the floor and every deck on it are dropped from the frame. */
+let unloaded = null;
+function unloadGround() {
+  if (unloaded) return; unloaded = [];
+  const objs = [floor]; rows.forEach(r => r.decks.forEach(d => objs.push(d.mesh, d.label))); if (ghost) objs.push(ghost.mesh, ghost.label);
+  for (const o of objs) if (o.visible) { o.visible = false; unloaded.push(o); }
+  groundStatus();
+}
+function reloadGround() { if (!unloaded) return; unloaded.forEach(o => o.visible = true); unloaded = null; groundStatus(); }
+function groundStatus() { const el = document.getElementById('gstat'); if (el) el.textContent = unloaded ? `地面：已隐入薄雾，卸载 ${unloaded.length} 个模型` : '地面：已加载'; }
+
+const DUST = reduceMotion ? 60 : 240;
+const dust = new THREE.Points(new THREE.BufferGeometry(), new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uPx: { value: 1 } },
+  vertexShader: `attribute float seed; uniform float uTime,uPx; varying float vA;
+    void main(){ vec3 p=position; p.x+=sin(uTime*.13+seed*40.)*.18; p.y+=mod(uTime*.03*(.5+seed)+seed*3.,3.)-1.; p.z+=cos(uTime*.11+seed*20.)*.18;
+      vec4 mv=modelViewMatrix*vec4(p,1.); gl_Position=projectionMatrix*mv; gl_PointSize=max(1.,(.004+seed*.007)*uPx/(-mv.z));
+      vA=(.25+.75*fract(seed*7.))*(.6+.4*sin(uTime*(1.+seed)+seed*9.)); }`,
+  fragmentShader: `varying float vA; void main(){ float d=length(gl_PointCoord-.5); gl_FragColor=vec4(vec3(1.,.85,.62)*vA*smoothstep(.5,0.,d)*.55,1.); }`,
+  blending: THREE.AdditiveBlending, transparent: true, depthWrite: false,
+}));
+{ const p = new Float32Array(DUST * 3), s = new Float32Array(DUST); for (let i = 0; i < DUST; i++) { p[i * 3] = (R() - .5) * 4; p[i * 3 + 1] = R() * 2.6; p[i * 3 + 2] = (R() - .5) * 4; s[i] = R(); }
+  dust.geometry.setAttribute('position', new THREE.BufferAttribute(p, 3)); dust.geometry.setAttribute('seed', new THREE.BufferAttribute(s, 1)); }
+dust.frustumCulled = false; scene.add(dust);
+
+const BURST = 70;
+const burst = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: '#d8c6a4', size: .018, transparent: true, opacity: 0, depthWrite: false }));
+burst.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(BURST * 3), 3)); scene.add(burst);
+let burstV = [];
+function puff(x, y, z) {
+  const p = burst.geometry.attributes.position; burstV = [];
+  for (let i = 0; i < BURST; i++) { const a = R() * Math.PI * 2, sp = .4 + R() * .9; p.setXYZ(i, x + Math.cos(a) * W * .5, y, z + Math.sin(a) * H * .5); burstV.push([Math.cos(a) * sp, .15 + R() * .35, Math.sin(a) * sp]); }
+  p.needsUpdate = true; burst.material.opacity = .7;
+}
+
+/* ============================================================ camera rig */
+const rig = { tx: 0, ty: 0, tz: 0, yaw: 0, el: .9, dist: 5, fov: 30 };
+const focus = { row: new Spring(0, 9, 1), col: new Spring(1, 9, 1) };
+function homeYaw() { return (P.mirror ? 1 : -1) * 0.62; }
+function homeRig(row = focus.row.x, col = focus.col.x) {
+  const a = camera.aspect, dist = a < 1 ? 7.2 : 5.6;
+  return { tx: col * COL, ty: 0, tz: -row * ROW, yaw: homeYaw(), el: 0.87, dist, fov: P.homeFov };
+}
+function sessionRig(O) {
+  const fov = P.sessionFov, t = Math.tan(fov * DEG / 2), a = camera.aspect;
+  const dH = (H / .54) / (2 * t), dW = (W / .80) / (2 * t * a);
+  return { tx: O.x, ty: O.y, tz: O.z, yaw: 0, el: 0, dist: Math.max(dH, dW), fov };
+}
+function mixRig(a, b, t) { const o = {}; for (const k in a) o[k] = lerp(a[k], b[k], t); return o; }
+function setRig(r) { Object.assign(rig, r); }
+let sway = 0;
+function applyRig() {
+  const ce = Math.cos(rig.el), se = Math.sin(rig.el);
+  const sx = reduceMotion ? 0 : Math.sin(clock * .31) * .004 * sway, sy = reduceMotion ? 0 : Math.sin(clock * .23 + 1) * .003 * sway;
+  camera.position.set(rig.tx + rig.dist * ce * Math.sin(rig.yaw) + sx, rig.ty + rig.dist * se + sy, rig.tz + rig.dist * ce * Math.cos(rig.yaw));
+  camera.lookAt(rig.tx + sx * .3, rig.ty + sy * .3, rig.tz);
+  if (camera.fov !== rig.fov) { camera.fov = rig.fov; camera.updateProjectionMatrix(); }
+  camera.updateMatrixWorld();
+}
+
+/* ============================================================ state */
+let mode = 'boot';          // boot | home | busy | entering | session | exiting | form
+let clock = 0;
+let sess = null;            // active session view
+const sS = new Spring(0, 15, .86), act = new Spring(0, 6, 1);
+const O = new THREE.Vector3();
+let curChar = null;
+const fx = { mist: new Spring(0, 2.6, 1), gen: new Spring(0, 1.8, 1), aurora: new Spring(0, 3, 1), fill: new Spring(0, 4, 1), hand: new Spring(0, 9, .8), rimI: new Spring(0, 3, 1) };
+
+/* ============================================================ session: cards */
+function buildSession(deck) {
+  const ch = deck.ch, s = deck.session, msgs = s.messages;
+  const total = deck.count, cards = [];
+  for (let i = 0; i < total; i++) {
+    const msg = msgs[i] || null;
+    const c = { i, kind: msg ? 'msg' : 'blank', msg, pending: null, group: new THREE.Group(), pairs: [], activeF: new Spring(msg ? msg.active : 0, 16, .82), drag: 0,
+      jx: (R() - .5) * .012, jz: (R() - .5) * .012, jr: (R() - .5) * .028, phase: 'pile', t0: 0, dur: 0, from: null, a: Math.PI / 2, bend: 0 };
+    scene.add(c.group); c.group.visible = false; cards.push(c); syncPairs(c, ch);
+  }
+  return { deck, ch, cards, L: msgs.length - 1, fs: null, settings: null, inputOpen: false };
+}
+function msgOf(c) { return c.msg || c.pending; }
+function syncPairs(c, ch) {
+  const m = msgOf(c), n = m ? m.versions.length : 1;
+  while (c.pairs.length < n) { const pr = makePair(ch); pr.card = c; pr.vi = c.pairs.length; pr.appear = new Spring(c.pairs.length ? 0 : 1, 10, .9); pr.prio = 0; c.group.add(pr.grp); c.pairs.push(pr); }
+  c.pairs.forEach(pr => { pr.genericTex = !m ? genericTex.blank : m.speaker === 'user' ? genericTex.user : genericTex.char; if (!pr.slot) pr.mat.map = pr.genericTex; pr.dirty = true; });
+}
+function addBlanks(k) {
+  for (let j = 0; j < k; j++) {
+    const i = sess.cards.length;
+    const c = { i, kind: 'blank', msg: null, pending: null, group: new THREE.Group(), pairs: [], activeF: new Spring(0, 16, .82), drag: 0,
+      jx: (R() - .5) * .012, jz: (R() - .5) * .012, jr: (R() - .5) * .028, phase: 'column', a: Math.PI / 2, bend: 0 };
+    scene.add(c.group); sess.cards.push(c); syncPairs(c, sess.ch);
+  }
+  setDeckCount(sess.deck, sess.cards.length);
+}
+
+/* Column layout: every card's pose is a function of (index − s). */
+const LY = [], LZ = [], LA = [], LH = [];
+function angleOf(c, rel) {
+  const u = Math.abs(rel);
+  if (c.kind === 'blank' && rel > 0) return (Math.PI / 2) * Math.pow(sat(u), .85);
+  const A = (Math.PI / 2) * (1 - Math.exp(-1.25 * u));
+  return rel > 0 ? -A : A;
+}
+function layout(s, activity) {
+  const cs = sess.cards, n = cs.length;
+  const Nf = P.floatN + activity * 2.2, fg = P.floatGap * (1 + activity * .5);
+  for (let i = 0; i < n; i++) { const rel = i - s, a = angleOf(cs[i], rel); LA[i] = a; LH[i] = (H / 2) * Math.abs(Math.cos(a)); LZ[i] = -0.42 * Math.abs(Math.sin(a)); }
+  const sp = (i, j) => {
+    const bi = cs[i].kind === 'blank' && i > s, bj = cs[j].kind === 'blank' && j > s;
+    const um = Math.abs((i + j) / 2 - s);
+    const w = 1 - smooth(Nf - .5, Nf + .5, um);
+    let gap; if (bi && bj) gap = TH; else if (bj) gap = TH * 2.2; else gap = lerp(TH, fg, w);
+    return LH[i] + gap + LH[j];
+  };
+  const k = clamp(Math.round(s), 0, n - 1), rk = k - s;
+  LY[k] = rk > 0 ? (k > 0 ? -rk * sp(k - 1, k) : 0) : (k < n - 1 ? -rk * sp(k, k + 1) : 0);
+  for (let j = k + 1; j < n; j++) LY[j] = LY[j - 1] - sp(j - 1, j);
+  for (let j = k - 1; j >= 0; j--) LY[j] = LY[j + 1] + sp(j, j + 1);
+}
+const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), tmpE = new THREE.Euler(), tmpM = new THREE.Matrix4();
+function columnPose(c, out) {
+  const i = c.i, a = LA[i], f = Math.abs(Math.sin(a));
+  out.x = O.x + c.jx * f; out.y = O.y + LY[i]; out.z = O.z + LZ[i] + c.jz * f; out.a = a; out.r = c.jr * f;
+  return out;
+}
+function groundPose(c, deck, out) {
+  out.x = deck.x + c.jx * .5; out.y = deck.y + (sess.cards.length - 1 - c.i + .5) * TH; out.z = deck.z + c.jz * .5; out.a = Math.PI / 2; out.r = c.jr * .5;
+  return out;
+}
+
+/* ============================================================ entering a session */
+const pA = {}, pB = {};
+function enterSession(deck, { lifted = false } = {}) {
+  mode = 'entering'; hideOverlays();
+  sess = buildSession(deck); curChar = deck.ch;
+  const L = sess.L; sS.snap(L); act.snap(0);
+  layout(L, 0);
+  const nBl = sess.cards.length - (L + 1);
+  sess.lift = P.lift;
+  O.set(deck.x, sess.lift + (nBl - .5) * TH - LY[L + 1], deck.z + 0.42);
+  const T = P.enterDur, w0 = .36 * T, d = .38 * T, wEnd = T - d;
+  sess.cards.forEach(c => { if (c.i <= L) { c.t0 = w0 + Math.pow(c.i / Math.max(1, L), .7) * (wEnd - w0); c.dur = d; } c.phase = 'pile'; c.group.visible = false; });
+  const r0 = { ...rig }, align = { tx: deck.x, ty: 0, tz: deck.z, yaw: 0, el: 1.08, dist: 2.6, fov: 36 }, fin = sessionRig(O);
+  const y0 = deck.y;
+  setAmbience(deck.ch);
+  tween(T * 1.02, p => {
+    const t = p * T * 1.02;
+    const p1 = easeInOut(sat(t / (.5 * T))), p2 = easeInOut(sat((t - .3 * T) / (.7 * T)));
+    if (!lifted) deck.y = lerp(y0, sess.lift, easeInOut(sat((t - .04 * T) / (.46 * T))));
+    align.ty = deck.y + DECK_N * TH;
+    setRig(mixRig(mixRig(r0, align, p1), fin, p2));
+    fx.mist.t = t > .45 * T ? 1 : 0;
+    let gone = 0;
+    for (const c of sess.cards) {
+      if (c.i > L) continue;
+      const u = (t - c.t0) / c.dur;
+      if (u < 0) { c.phase = 'pile'; c.group.visible = false; continue; }
+      gone++; c.phase = u >= 1 ? 'column' : 'fly'; c.fly = sat(u); c.group.visible = true;
+    }
+    setDeckCount(deck, sess.cards.length - gone);
+    sway = p;
+    if (p >= .7) fx.hand.t = 1;
+  }, { done: () => {
+    deck.mesh.visible = false; deck.label.visible = false;
+    sess.cards.forEach(c => { c.phase = 'column'; c.group.visible = true; });
+    setDeckCount(deck, sess.cards.length);
+    mode = 'session'; updateHUD(true); showHint();
+  } });
+  fx.aurora.t = 1; fx.fill.t = 1;
+  updateHUD(true);
+}
+
+function setAmbience(ch) {
+  const u = aurora.material.uniforms; u.c1.value.set(ch.hues[0]); u.c2.value.set(ch.hues[1]); u.c3.value.set(ch.hues[2]);
+  rim.color.set(ch.hue);
+}
+
+/* ============================================================ leaving a session */
+function exitSession() {
+  if (mode !== 'session') return;
+  closeFS(true); closeSettings(true); hideOverlays();
+  mode = 'exiting'; const T = P.exitDur, deck = sess.deck;
+  const vis = sess.cards.slice();
+  vis.forEach(c => { c.from = { x: c.group.position.x, y: c.group.position.y, z: c.group.position.z, a: c.a, r: c.group.rotation.z }; });
+  const order = vis.slice().sort((a, b) => b.from.y - a.from.y);
+  order.forEach((c, k) => { c.t0 = Math.pow(k / Math.max(1, order.length - 1), 1.6) * .42 * T; c.dur = .36 * T; c.phase = 'fall'; });
+  const r0 = { ...rig }; focus.row.snap(deck.row); focus.col.snap(deck.col);
+  fx.hand.t = 0; fx.aurora.t = 0; fx.fill.t = 0; fx.mist.t = 0; reloadGround();
+  const lift = sess.lift;
+  let landed = false;
+  tween(T * 1.6, p => {
+    const t = p * T * 1.6;
+    setRig(mixRig(r0, homeRig(), easeInOut(sat(t / (1.15 * T)))));
+    sway = 1 - p;
+    for (const c of vis) c.fly = sat((t - c.t0) / c.dur);
+    if (!landed && t >= .8 * T) {
+      landed = true; vis.forEach(c => { c.group.visible = false; c.phase = 'gone'; });
+      deck.mesh.visible = true; deck.label.visible = true; deck.y = lift; setDeckCount(deck, sess.cards.length);
+    }
+    if (landed) {
+      const q = sat((t - .8 * T) / (.7 * T));
+      deck.y = lerp(lift, 0, easeIn(q));
+      if (q >= 1 && !deck._tapped) { deck._tapped = true; deck.squash.x = .9; deck.squash.v = 0; buzz(12); }
+    }
+  }, { done: () => {
+    deck._tapped = false; deck.y = 0;
+    sess.cards.forEach(c => { c.pairs.forEach(pr => { releaseSlot(pr); pr.mat.dispose(); if (pr.geo !== flatGeo) pr.geo.dispose(); }); scene.remove(c.group); });
+    sess = null; mode = 'home'; updateHUD(true); showHint();
+  } });
+}
+
+/* ============================================================ per-frame session update */
+const pose = {};
+function updateSession(dt) {
+  if (!sess) return;
+  if (!(drag && drag.kind === 'deck')) sS.step(dt);
+  const s = sS.x;
+  act.t = drag && drag.kind === 'deck' ? 1 : clamp(Math.abs(sS.v) / 2.5, 0, 1); act.step(dt);
+  layout(s, act.x);
+  const ch = sess.ch, deck = sess.deck;
+  for (const c of sess.cards) {
+    const g = c.group; if (c.phase === 'pile' || c.phase === 'gone') continue;
+    columnPose(c, pB);
+    let P0 = pB;
+    if (c.phase === 'fly') {
+      groundPose(c, deck, pA); const u = c.fly;
+      const ey = easeOutBack(sat(u), 1.15), exz = easeInOut(sat(u)), ea = easeInOut(sat((u - .08) / .92));
+      P0 = { x: lerp(pA.x, pB.x, exz), y: lerp(pA.y, pB.y, ey), z: lerp(pA.z, pB.z, exz), a: lerp(pA.a, pB.a, ea), r: lerp(pA.r, pB.r, ea) + Math.sin(u * Math.PI) * (c.jr > 0 ? .06 : -.06) };
+    } else if (c.phase === 'fall') {
+      groundPose(c, { x: deck.x, y: sess.lift, z: deck.z }, pA); const u = c.fly, f = c.from;
+      P0 = { x: lerp(f.x, pA.x, easeInOut(u)), y: lerp(f.y, pA.y, easeIn(u)), z: lerp(f.z, pA.z, easeInOut(u)), a: lerp(f.a, pA.a, easeInOut(u)), r: lerp(f.r, pA.r, u) };
+    }
+    c.a = P0.a;
+    g.position.set(P0.x, P0.y, P0.z); g.rotation.set(P0.a, 0, P0.r);
+    // input pull: curl the near edge while a blank card stands up
+    const rel = c.i - s;
+    const curv = (c.kind === 'blank' && rel > 0 && rel < 1 && c.phase === 'column') ? Math.sin(Math.PI * (1 - rel)) * 2.4 : 0;
+    // fullscreen override
+    if (sess.fs && sess.fs.card === c) applyFS(c);
+    updatePairs(c, rel, curv, dt);
+  }
+  // generation streams
+  for (let i = gens.length - 1; i >= 0; i--) {
+    const v = gens[i]; v.acc += dt * 26; const add = Math.floor(v.acc);
+    if (add > 0) { v.acc -= add; v.i = Math.min(v.full.length, v.i + add); v.text = v.full.slice(0, v.i); markVer(v); }
+    else if (Math.floor(clock * 4) !== v.blink) { v.blink = Math.floor(clock * 4); markVer(v); }
+    if (v.i >= v.full.length) { v.gen = false; gens.splice(i, 1); markVer(v); buzz(6); }
+  }
+  // conversion of a pending reply when it arrives at the centre
+  for (const c of sess.cards) if (c.pending && c.i - s <= 0.02) { c.msg = c.pending; c.pending = null; c.kind = 'msg'; }
+}
+const gens = [];
+function markVer(v) { if (!sess) return; for (const c of sess.cards) for (const pr of c.pairs) if (pr.ver === v) pr.dirty = true; }
+
+function updatePairs(c, rel, curv, dt) {
+  const m = msgOf(c), u = Math.abs(rel);
+  c.activeF.t = m ? m.active : 0;
+  c.activeF.step(dt);
+  const near = u < .6 && c.phase === 'column', spread = sat(1 - u * 2.2);
+  c.pairs.forEach((pr, vi) => {
+    pr.ver = m ? m.versions[vi] : null;
+    pr.appear.t = 1; pr.appear.step(dt);
+    const k = vi - c.activeF.x - c.drag;
+    const ak = Math.abs(k), sg = Math.sign(k), ap = pr.appear.x, sp = spread * ap;
+    const out = Math.sin(Math.PI * Math.min(ak, 1)) * .3;
+    if (vi === (m ? m.active : 0) || near) {
+      pr.grp.visible = true;
+      pr.grp.position.set(sg * (.044 * Math.min(ak, 3) + out) * sp, .03 * Math.min(ak, 3) * sp, -.0045 * Math.min(ak, 3) - (ak > .02 ? .0008 : 0));
+      pr.grp.rotation.set(0, 0, -sg * .06 * Math.min(ak, 3) * sp);
+    } else pr.grp.visible = false;
+    if (pr.grp.visible && !(c.pairs.length > 1 && vi !== m.active) ) setPairGeo(pr, curv); else setPairGeo(pr, 0);
+    // hi-res when close to the reading position
+    pr.prio = u + (vi === (m ? m.active : 0) ? 0 : .5);
+    const want = pr.grp.visible && (u < 3.2 || (sess.fs && sess.fs.card === c));
+    if (want && !pr.slot) getSlot(pr); else if (!want && pr.slot) releaseSlot(pr);
+    if (pr.slot && pr.dirty) drawPair(pr, c);
+    // generation glow
+    const gen = pr.ver && pr.ver.gen;
+    if (gen || pr.glow) { const gl = ensureGlow(pr); gl.material.uniforms.uTime.value = clock; const tI = gen ? 1 : 0; gl.material.uniforms.uI.value += (tI - gl.material.uniforms.uI.value) * Math.min(1, dt * 5); gl.visible = gl.material.uniforms.uI.value > .01; gl.material.uniforms.uC.value.set(sess.ch.hue).lerp(new THREE.Color('#ffd28a'), .55); }
+  });
+}
+function drawPair(pr, c) {
+  pr.dirty = false; const g = pr.slot.g, m = msgOf(c);
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  if (!m) drawBlankFace(g, c.i === sess.L + 1 && inputWrap.hidden);
+  else { const v = pr.ver; v.maxScroll = drawMsgFace(g, { speaker: m.speaker, name: m.speaker === 'user' ? '你' : sess.ch.name, index: c.i + 1, text: v.text, scroll: v.scroll, vIndex: pr.vi, vCount: m.versions.length, hideBody: pr.hideBody, gen: v.gen }); }
+  pr.slot.t.needsUpdate = true;
+}
+
+/* ============================================================ write / send / regenerate */
+function pickLine(arr, avoid) { let t; do t = arr[Math.floor(R() * arr.length)]; while (arr.length > 1 && t === avoid); return t; }
+function sendInput() {
+  if (!sess || mode !== 'session') return;
+  const n = sess.L + 1, c = sess.cards[n]; if (!c || Math.abs(sS.x - n) > .2) return;
+  const text = ta.value.trim() || pickLine(sess.ch.u);
+  if (ta.value.trim()) document.fonts && document.fonts.load(`400 30px ${SERIF}`, text).then(() => markVer(c.msg && c.msg.versions[0]));
+  ta.value = ''; ta.blur(); hideInput();
+  c.kind = 'msg'; c.msg = { speaker: 'user', versions: [{ text, scroll: 0 }], active: 0 }; sess.deck.session.messages.push(c.msg); syncPairs(c, sess.ch);
+  const c2 = sess.cards[n + 1]; const reply = { speaker: 'char', versions: [{ text: '', scroll: 0 }], active: 0 };
+  c2.pending = reply; sess.deck.session.messages.push(reply); syncPairs(c2, sess.ch);
+  startGen(reply.versions[0], pickLine(sess.ch.c, sess.cards[n - 1] && msgOf(sess.cards[n - 1]) ? msgOf(sess.cards[n - 1]).versions[0].text : ''));
+  sess.L = n + 1;
+  if (sess.cards.length - (sess.L + 1) < 10) addBlanks(10);
+  buzz(10);
+  // a short beat with the played card facing you, then the next card is lifted
+  tween(.32, () => {}, { done: () => { sS.w = 11; sS.t = n + 1; tween(.8, () => {}, { done: () => { sS.w = 15; } }); } });
+  updateHUD(true);
+}
+function startGen(v, full) { v.text = ''; v.full = full; v.i = 0; v.acc = 0; v.gen = true; gens.push(v); }
+function regen(dir) {
+  const c = currentCard(); if (!c || c.kind !== 'msg' || c.msg.speaker !== 'char') return false;
+  const m = c.msg;
+  if (dir > 0) {
+    if (m.active < m.versions.length - 1) { m.active++; buzz(6); }
+    else if (!m.versions.some(v => v.gen)) { const v = { text: '', scroll: 0 }; m.versions.push(v); syncPairs(c, sess.ch); startGen(v, pickLine(sess.ch.c, m.versions[m.active].text)); buzz(8); }
+  } else if (m.active > 0) { m.active--; buzz(6); }
+  c.pairs.forEach(pr => pr.dirty = true);
+  updateHUD(true); return true;
+}
+function currentCard() { if (!sess) return null; const i = Math.round(sS.x); const c = sess.cards[i]; return c && Math.abs(sS.x - i) < .3 ? c : null; }
+
+/* ============================================================ fullscreen read & settings (camera-space) */
+function coverDist(scale = 1) { return (H * scale / 2) / Math.tan(camera.fov * DEG / 2) * .985; }
+function openFS() {
+  const c = currentCard(); if (!c || c.kind !== 'msg' || sess.fs) return;
+  sess.fs = { card: c, f: 0, state: 'in' }; buzz(6);
+  tween(.5, p => { if (sess && sess.fs) sess.fs.f = easeInOut(p); }, { done: () => { if (!sess || !sess.fs) return; sess.fs.state = 'open'; const pr = c.pairs[c.msg.active]; pr.hideBody = true; pr.dirty = true; showReader(c); } });
+}
+function closeFS(instant) {
+  if (!sess || !sess.fs || sess.fs.state === 'out') return;
+  const fs = sess.fs, c = fs.card; hideReader(); c.pairs.forEach(pr => { pr.hideBody = false; pr.dirty = true; });
+  if (instant) { sess.fs = null; return; }
+  fs.state = 'out'; const f0 = fs.f;
+  tween(.42, p => { fs.f = f0 * (1 - easeInOut(p)); }, { done: () => { if (sess) sess.fs = null; } });
+}
+function applyFS(c) {
+  const f = sess.fs.f; if (f <= 0) return;
+  const d = coverDist();
+  tmpV.set(0, 0, -d).applyMatrix4(camera.matrixWorld);
+  const g = c.group;
+  g.position.lerp(tmpV, f);
+  tmpQ.setFromEuler(g.rotation); tmpQ.slerp(camera.quaternion, f); g.quaternion.copy(tmpQ);
+}
+
+/* hand cards: two cards held at the bottom of the frame */
+function makeHandFace(label, suit, sub) {
+  const c = cnv(FW, FH), g = c.getContext('2d'); g.drawImage(paper, 0, 0); drawFaceFrame(g, GOLD); drawIndex(g, '', suit, suit === '♦' ? RED : INK);
+  g.textAlign = 'center'; g.fillStyle = INK; g.font = `600 84px ${SERIF}`; g.letterSpacing = '18px'; g.fillText(label, FW / 2 + 9, 290); g.letterSpacing = '0px';
+  g.font = `italic 500 34px ${LATIN}`; g.fillStyle = 'rgba(42,36,29,.55)'; g.fillText(sub, FW / 2, 350);
+  return { c, g, t: ctex(c) };
+}
+const handFaces = { menu: makeHandFace('收牌', '♣', 'menu'), set: makeHandFace('设置', '♦', 'setting') };
+const hand = {};
+for (const k of ['menu', 'set']) {
+  const mat = new THREE.MeshStandardMaterial({ map: handFaces[k].t, metalnessMap: faceMetalTex, roughnessMap: faceRoughTex, metalness: 1, roughness: 1, envMapIntensity: .5, alphaMap: roundTex, alphaTest: .5, alphaToCoverage: true, fog: false });
+  const front = new THREE.Mesh(flatGeo, mat); front.userData.hand = k; front.renderOrder = 10;
+  const grp = new THREE.Group(); grp.add(front); camera.add(grp); hand[k] = { grp, front, mat, cover: new Spring(0, 11, .88) };
+}
+function updateHand(dt) {
+  fx.hand.step(dt);
+  const d = coverDist(), hh = d * Math.tan(camera.fov * DEG / 2), hw = hh * camera.aspect, sc = Math.min(.3, hw * .62 / W), ch = H * sc;
+  const sx = Math.min(hw - W * sc * .5 - .012, hw * .5 + W * sc * .4);
+  const base = { menu: { x: sx - W * sc * .72, r: .06, z: 0 }, set: { x: sx, r: -.07, z: .0015 } };
+  for (const k of ['menu', 'set']) {
+    const h = hand[k]; h.cover.step(dt); const cv = easeInOut(sat(h.cover.x));
+    const y0 = -hh - ch / 2 + ch * .33 + (1 - fx.hand.x) * -ch * .9;
+    const b = base[k];
+    h.grp.visible = fx.hand.x > .01 || cv > .01;
+    h.grp.position.set(lerp(b.x, 0, cv), lerp(y0, 0, cv), -d + b.z + cv * .002);
+    h.grp.rotation.set(0, 0, lerp(b.r, 0, cv));
+    const s = lerp(sc, 1, cv); h.grp.scale.set(s, s, 1);
+  }
+}
+function openSettings() {
+  if (!sess || sess.settings) return;
+  closeFS(true); hideInput();
+  drawSettings(); hand.set.mat.map = settingsFace.t; sess.settings = true; hand.set.cover.t = 1; buzz(8); updateHUD(true);
+}
+function closeSettings(instant) {
+  if (!sess || !sess.settings) return; sess.settings = false; hand.set.cover.t = 0;
+  if (instant) hand.set.cover.snap(0);
+  tween(.35, () => {}, { done: () => { if (!sess || !sess.settings) hand.set.mat.map = handFaces.set.t; } });
+  updateHUD(true);
+}
+const settingsFace = (() => { const c = cnv(FW, FH); return { c, g: c.getContext('2d'), t: ctex(c) }; })();
+function drawSettings() {
+  const g = settingsFace.g; g.setTransform(1, 0, 0, 1, 0, 0);
+  g.drawImage(paper, 0, 0); drawFaceFrame(g, GOLD); drawIndex(g, '', '♦', RED);
+  const f = Math.min(1, camera.aspect / (W / H)), x0 = FW * (1 - f) / 2 + 52, x1 = FW * (1 + f) / 2 - 52, cx = FW / 2;
+  g.textAlign = 'center'; g.fillStyle = INK; g.font = `600 44px ${SERIF}`; g.letterSpacing = '14px'; g.fillText('设置', cx + 7, 118); g.letterSpacing = '0px';
+  const sec = (t, y) => { g.textAlign = 'left'; g.font = `600 22px ${SERIF}`; g.fillStyle = '#8a6a2c'; g.letterSpacing = '6px'; g.fillText(t, x0, y); g.letterSpacing = '0px'; };
+  sec('模型预设', 232);
+  const presets = [['DeepSeek V3', '默认 · 128K', true], ['Claude Sonnet', '长文 · 200K', false], ['本地 Qwen', '测试', false]];
+  presets.forEach(([n, s, on], k) => {
+    const y = 290 + k * 92; g.textAlign = 'left'; g.fillStyle = INK; g.font = `400 29px ${SERIF}`; g.fillText(n, x0 + 30, y);
+    g.font = `400 21px ${SERIF}`; g.fillStyle = 'rgba(42,36,29,.55)'; g.fillText(s, x0 + 30, y + 32);
+    if (on) { g.fillStyle = RED; g.font = `26px ${SERIF}`; g.fillText('♦', x0, y); }
+    g.fillStyle = 'rgba(201,163,84,.5)'; g.fillRect(x0, y + 52, x1 - x0, 1);
+  });
+  sec('这一局用', 610);
+  g.textAlign = 'center'; g.fillStyle = INK; g.font = `400 30px ${SERIF}`; g.fillText('‹   DeepSeek V3   ›', cx, 664);
+  const btn = (t, y) => { g.strokeStyle = 'rgba(150,114,46,.7)'; g.lineWidth = 1.6; rr(g, x0, y, x1 - x0, 64, 32); g.stroke(); g.fillStyle = '#6f5320'; g.font = `600 25px ${SERIF}`; g.letterSpacing = '6px'; g.fillText(t, cx + 3, y + 41); g.letterSpacing = '0px'; };
+  btn('测试连接', 740); btn('导入桌面 ZIP', 826);
+  g.fillStyle = 'rgba(42,36,29,.45)'; g.font = `400 20px ${SERIF}`; g.fillText('预演：点按任意处收回', cx, 960);
+  settingsFace.t.needsUpdate = true;
+}
+
+/* ============================================================ new session (copy) & new character */
+function newSession(row) {
+  if (mode !== 'home') return; mode = 'busy'; hideHint(); followFocus = true;
+  const r = rows[row], A = r.decks[0], ch = r.ch, ax = A.mesh.position.x;
+  r.decks.slice(1).forEach((d, k) => { d.col++; const x0 = d.x, x1 = d.col * COL; tween(.46, p => { d.x = lerp(x0, x1, easeInOut(p)); d.y = Math.sin(Math.PI * p) * .05; }, { delay: .05 + k * .045 }); });
+  const s = { title: '新的一局', messages: [{ speaker: 'char', versions: [{ text: ch.c[0], scroll: 0 }], active: 0 }] };
+  const nd = makeDeck(row, 1, 'session', ch, s); setDeckCount(nd, A.count);
+  nd.x = ax; nd.y = 0; r.decks.splice(1, 0, nd);
+  focus.row.t = row; focus.col.t = 1; buzz(8);
+  tween(1.05, p => { const e = easeInOut(p); nd.x = lerp(ax, COL, e); nd.y = lerp(0, P.lift, easeOut(p)) + Math.sin(Math.PI * p) * .08; }, { delay: .15, done: () => { nd.y = P.lift; followFocus = false; enterSession(nd, { lifted: true }); } });
+  updateHUD(true);
+}
+let form = null;
+function newCharacter() {
+  if (mode !== 'home') return; mode = 'busy'; hideHint(); followFocus = true;
+  const r = ghost.row, hues = NEW_HUES[(r - CHARS.length) % NEW_HUES.length];
+  const ch = { name: '未命名', initial: '新', hue: hues[0], hues, sessions: [], c: CHARS[0].c, u: CHARS[0].u, fresh: true };
+  makeBack(ch);
+  const d = makeDeck(r, 0, 'char', ch); d.y = 4.5; d.label.visible = false;
+  focus.row.t = r; focus.col.t = 0; ghost.mesh.visible = true;
+  setAmbience(ch); curChar = ch;
+  tween(.62, p => { d.y = lerp(4.5, 0, p * p); }, { delay: .45, done: () => {
+    d.y = 0; d.squash.x = .86; buzz(14); puff(d.x, .02, d.z); ghost.mesh.visible = false; ghost.label.visible = false;
+    followFocus = false; const r0 = { ...rig }, tf = Math.tan(17 * DEG), close = { tx: d.x, ty: DECK_N * TH, tz: d.z + .02, yaw: 0, el: 1.3, dist: Math.max((H / .78) / (2 * tf), (W / .84) / (2 * tf * camera.aspect)), fov: 34 };
+    tween(.95, p => setRig(mixRig(r0, close, easeInOut(p))));
+    // top card turns over towards the camera and lands face up
+    const pr = makePair(ch); const fc = cnv(FW, FH); drawForm(fc.getContext('2d')); const ft = ctex(fc); pr.mat.map = ft;
+    scene.add(pr.grp); form = { pr, deck: d, ch, row: r, tex: ft };
+    const top = () => d.count * TH + TH * .5;
+    pr.grp.position.set(d.x, top(), d.z); pr.grp.rotation.set(Math.PI / 2, 0, 0);
+    tween(.7, p => {
+      const e = easeInOut(p); if (p > 0 && d.count === DECK_N) setDeckCount(d, DECK_N - 1);
+      pr.grp.position.set(d.x, top() + Math.sin(Math.PI * e) * .42 + TH, d.z + Math.sin(Math.PI * e) * .12);
+      pr.grp.rotation.set(lerp(Math.PI / 2, -Math.PI / 2, e), 0, Math.sin(Math.PI * e) * .05);
+    }, { delay: .55, done: () => { buzz(8); mode = 'form'; setHint('预演：角色卡的牌面就是编辑页。点按任意处收回。'); updateHUD(true); } });
+  } });
+  updateHUD(true);
+}
+function finishForm() {
+  if (mode !== 'form' || !form) return; mode = 'busy'; hideHint();
+  const { pr, deck: d, ch, row } = form;
+  const top = () => (DECK_N - 1) * TH + TH * .5;
+  tween(.55, p => { const e = easeInOut(p); pr.grp.position.set(d.x, top() + Math.sin(Math.PI * e) * .32 + TH, d.z); pr.grp.rotation.set(lerp(-Math.PI / 2, Math.PI / 2, e), 0, 0); },
+    { done: () => {
+      scene.remove(pr.grp); pr.mat.dispose(); form.tex.dispose(); setDeckCount(d, DECK_N); d.squash.x = .95;
+      CHARS.push(ch); rows[row] = { ch, decks: [d] }; d.label.visible = true; d.label.userData.set(ch.name, 'rgba(214,180,110,.95)');
+      makeGhost(row + 1); form = null;
+      const r0 = { ...rig };
+      tween(.9, p => setRig(mixRig(r0, homeRig(), easeInOut(p))), { done: () => { mode = 'home'; updateHUD(true); showHint(); } });
+    } });
+}
+function drawForm(g) {
+  g.drawImage(paper, 0, 0); drawFaceFrame(g, GOLD); drawIndex(g, 'A', '♠', INK);
+  g.textAlign = 'center'; g.fillStyle = INK; g.font = `600 27px ${SERIF}`; g.letterSpacing = '9px'; g.fillText('角色卡', FW / 2 + 4, 122); g.letterSpacing = '0px';
+  g.strokeStyle = 'rgba(150,114,46,.7)'; g.lineWidth = 1.5; g.beginPath(); g.arc(FW / 2, 262, 74, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = 'rgba(42,36,29,.45)'; g.font = `400 26px ${SERIF}`; g.fillText('头像', FW / 2, 271);
+  const fields = ['名字', '简介', '性格 / 外貌', '情景 / 世界观', '系统提示词', '首句', '示例对话'];
+  fields.forEach((t, k) => { const y = 418 + k * 82; g.textAlign = 'left'; g.font = `600 28px ${SERIF}`; g.fillStyle = '#7a5b22'; g.letterSpacing = '5px'; g.fillText(t, 104, y); g.letterSpacing = '0px';
+    g.strokeStyle = 'rgba(42,36,29,.22)'; g.setLineDash([2, 6]); g.lineWidth = 1.4; g.beginPath(); g.moveTo(104, y + 36); g.lineTo(FW - 104, y + 36); g.stroke(); g.setLineDash([]); });
+}
+
+/* ============================================================ home update */
+const selLight = new THREE.Vector3();
+function updateHome(dt) {
+  if (!(drag && drag.kind === 'home')) { focus.row.step(dt); focus.col.step(dt); }
+  if (mode === 'home' || followFocus) setRig(homeRig());
+}
+let followFocus = false;
+function updateDecks(dt) {
+  const fr = Math.round(focus.row.x), fcx = focus.col.x * COL;
+  rows.forEach((row, r) => row.decks.forEach(d => {
+    let x = d.x;
+    if (d.kind === 'char' && mode !== 'form') { const fx0 = Math.max(0, fcx - COL); x = Math.max(d.x, fx0); d.frozen = x > d.x + .01; }
+    const sel = (mode === 'home' || mode === 'busy') && r === fr && Math.abs(d.col - focus.col.x) < .5 && d.kind !== 'ghost';
+    d.lift.t = (sel ? .03 : 0) + (d.frozen ? .2 : 0); d.lift.step(dt); d.squash.t = 1; d.squash.step(dt);
+    d.mesh.position.set(x, d.y + d.lift.x, d.z);
+    d.mesh.scale.set(1, Math.max(1e-4, d.count * TH * d.squash.x), 1);
+    d.label.position.set(x, .003, d.z + .54);
+    const covered = d.kind === 'session' && rows[r].decks[0].frozen && d.x < rows[r].decks[0].mesh.position.x + COL * .5;
+    d.labelFade += ((covered ? 0 : sel ? 1 : .55) - d.labelFade) * Math.min(1, dt * 8);
+    d.label.material.opacity = d.labelFade;
+  }));
+}
+
+/* ============================================================ ambience update */
+function updateAmbient(dt) {
+  for (const k in fx) fx[k].step(dt);
+  fx.gen.t = (sess && (gens.length || P.forceGen)) ? 1 : 0;
+  const gen = fx.gen.x, mi = fx.mist.x;
+  aurora.material.uniforms.uTime.value = clock; aurora.material.uniforms.uA.value = fx.aurora.x * P.aurora * (.4 + .9 * gen);
+  aurora.visible = fx.aurora.x * P.aurora > .005;
+  if (sess) aurora.position.set(O.x, O.y + .2, O.z - 7.2);
+  // mist rises around the lifted deck and swallows the floor
+  scene.fog.density = lerp(.075, .6, mi); scene.fog.color.copy(BG).lerp(MIST_C, mi);
+  mist.visible = mi * P.mist > .004;
+  if (sess) mist.position.copy(O);
+  for (const m of sheets) { m.material.opacity = m.userData.op * mi * P.mist; m.userData.tex.offset.x += m.userData.speed * dt; m.userData.tex.offset.y += m.userData.speed * .4 * dt; }
+  if (mode === 'session' && mi > .97) unloadGround();
+  // background light while a reply is being written: soft coloured sources behind the column, seen only through what they light
+  const hues = curChar ? curChar.hues : ['#ffffff', '#ffffff', '#ffffff'];
+  genLights.forEach((l, i) => {
+    l.color.set(hues[i]);
+    l.intensity = (.5 + 15 * gen) * mi * P.genLight;
+    l.visible = l.intensity > .01;
+    const ph = clock * (.17 + i * .05) + i * 2.1;
+    l.position.set(O.x + [-1.5, .1, 1.6][i] + Math.sin(ph) * .9, O.y + [-.2, .85, .3][i] + Math.sin(ph * 1.3 + 1) * .3, O.z - 1.25 - i * .25);
+  }); aurora.lookAt(camera.position.x, aurora.position.y, camera.position.z);
+  dust.material.uniforms.uTime.value = clock; dust.material.uniforms.uPx.value = renderer.getPixelRatio() * innerHeight / (2 * Math.tan(camera.fov * DEG / 2));
+  dust.position.set(rig.tx, rig.ty - .3, rig.tz);
+  // key light follows the subject
+  const tgt = sess ? O : selLight.set(rig.tx, 0, rig.tz);
+  key.target.position.lerp(tgt, Math.min(1, dt * 6));
+  key.position.set(key.target.position.x - 1.7, key.target.position.y + 4.4, key.target.position.z + 2.4);
+  rim.intensity = 40 * (sess ? fx.aurora.x : .35); rim.target.position.copy(key.target.position);
+  rim.position.set(key.target.position.x + 1.4, key.target.position.y + 2.2, key.target.position.z - 3.2);
+  if (curChar) rim.color.set(curChar.hue);
+  fill.intensity = .65 * fx.fill.x; key.intensity = lerp(60, 34, fx.fill.x); fill.position.copy(camera.position).add(tmpV.set(.3, -.6, 0)); fill.target.position.set(rig.tx, rig.ty, rig.tz);
+  // dust burst
+  if (burst.material.opacity > 0) {
+    const p = burst.geometry.attributes.position;
+    for (let i = 0; i < BURST; i++) { const v = burstV[i]; p.setXYZ(i, p.getX(i) + v[0] * dt * .5, Math.max(.005, p.getY(i) + v[1] * dt), p.getZ(i) + v[2] * dt * .5); v[1] -= dt * .9; v[0] *= .97; v[2] *= .97; }
+    p.needsUpdate = true; burst.material.opacity = Math.max(0, burst.material.opacity - dt * .8);
+  }
+  bloom.strength = P.bloom;
+  finish.uniforms.uTime.value = clock;
+}
+
+/* ============================================================ input */
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+function pick(x, y, objs) { ndc.set(x / innerWidth * 2 - 1, -(y / innerHeight) * 2 + 1); ray.setFromCamera(ndc, camera); return ray.intersectObjects(objs, false)[0]; }
+let drag = null;
+canvas.addEventListener('pointerdown', e => {
+  if (e.button > 0) return; canvas.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, t0: performance.now(), kind: null, hist: [[performance.now(), e.clientX, e.clientY]] };
+  if (mode === 'home') { drag.r0 = focus.row.x; drag.c0 = focus.col.x; }
+  if (mode === 'session') { drag.s0 = sS.x; drag.startNewest = sS.x >= sess.L - .05; }
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  drag.x = e.clientX; drag.y = e.clientY; const now = performance.now(); drag.hist.push([now, e.clientX, e.clientY]); while (drag.hist.length > 2 && now - drag.hist[0][0] > 90) drag.hist.shift();
+  const dx = drag.x - drag.x0, dy = drag.y - drag.y0;
+  if (!drag.kind && Math.hypot(dx, dy) > 9) decide(dx, dy);
+  if (drag.kind === 'home') homeDrag(dx, dy);
+  else if (drag.kind === 'deck') deckDrag(dy);
+  else if (drag.kind === 'text') textDrag();
+  else if (drag.kind === 'swipe') { const c = drag.card; c.drag = clamp(-dx / 520, -.35, .35); }
+});
+const endDrag = e => {
+  if (!drag || e.pointerId !== drag.id) return; const d = drag; drag = null;
+  const h = d.hist, a = h[0], b = h[h.length - 1], dtv = Math.max(16, b[0] - a[0]) / 1000;
+  const vx = (b[1] - a[1]) / dtv, vy = (b[2] - a[2]) / dtv;
+  if (!d.kind) return tap(d.x, d.y);
+  if (d.kind === 'home') homeRelease(vx, vy, d);
+  if (d.kind === 'deck') deckRelease(vy, d);
+  if (d.kind === 'swipe') { const c = d.card, dx = d.x - d.x0; c.drag = 0; if (dx < -50 || vx < -600) regen(1); else if (dx > 50 || vx > 600) regen(-1); }
+};
+canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);
+
+function decide(dx, dy) {
+  if (mode === 'home') { drag.kind = 'home'; drag.axis = null; hideHint(); return; }
+  if (mode !== 'session' || sess.fs || sess.settings) { drag.kind = 'none'; return; }
+  if (Math.abs(dy) > Math.abs(dx)) {
+    const c = currentCard(), hit = c && pickBody(drag.x0, drag.y0, c);
+    if (hit && hit.ver && hit.ver.maxScroll > 0) {
+      const v = hit.ver, down = dy > 0;
+      if ((down && v.scroll > 1) || (!down && v.scroll < v.maxScroll - 1)) { drag.kind = 'text'; drag.ver = v; drag.sc0 = v.scroll; drag.pr = hit.pr; drag.ly = drag.y0; hideHint(); return; }
+    }
+    drag.kind = 'deck'; drag.s0 = sS.x; drag.y0 = drag.y; hideHint(); hideInput(); ta.blur();
+  } else {
+    const c = currentCard();
+    if (c && c.kind === 'msg' && c.msg.speaker === 'char') { drag.kind = 'swipe'; drag.card = c; hideHint(); }
+    else drag.kind = 'none';
+  }
+}
+function pickBody(x, y, c) {
+  const fronts = c.pairs.filter(p => p.grp.visible).map(p => p.front);
+  const hit = pick(x, y, fronts); if (!hit) return null;
+  const pr = c.pairs.find(p => p.front === hit.object); return { pr, ver: pr && pr.ver, uv: hit.uv };
+}
+function cardPx() { // projected height of a card at the reading slot, in CSS px
+  const d = camera.position.distanceTo(O); return innerHeight * H / (2 * d * Math.tan(camera.fov * DEG / 2));
+}
+function deckDrag(dy) {
+  const px = cardPx() * .52; let s = drag.s0 - dy / px;
+  const max = drag.startNewest ? sess.L + 1 : sess.L;
+  if (s > max) s = max + (s - max) * .28; if (s < 0) s = s * .28;
+  sS.x = s; sS.t = s; sS.v = 0;
+}
+function deckRelease(vy, d) {
+  const px = cardPx() * .52, v = -vy / px, s = sS.x, L = sess.L;
+  let t;
+  if (d.startNewest && s > L) {
+    const p = s - L, wasOpen = d.s0 > L + .5;
+    t = wasOpen ? ((p < .58 || v < -2.5) ? L : L + 1) : (((p > .42 || v > 3.2) && v > -2.5) ? L + 1 : L);
+  } else t = clamp(Math.round(s + v * .14), 0, L);
+  sS.t = t; sS.v = v * .6;
+  if (t === L + 1) buzz(8);
+}
+function textDrag() {
+  const v = drag.ver, k = FH / cardPx(); const ddy = drag.y - drag.ly; drag.ly = drag.y;
+  const ns = v.scroll - ddy * k;
+  if (ns < 0 || ns > v.maxScroll) {
+    v.scroll = clamp(ns, 0, v.maxScroll); drag.pr.dirty = true;
+    drag.kind = 'deck'; drag.s0 = sS.x; drag.y0 = drag.y; return;
+  }
+  v.scroll = ns; drag.pr.dirty = true;
+}
+function homeDrag(dx, dy) {
+  // drag the floor: decompose finger motion along the projected row/column axes
+  const o = new THREE.Vector3(rig.tx, 0, rig.tz).project(camera), ax = new THREE.Vector3(rig.tx + 1, 0, rig.tz).project(camera), az = new THREE.Vector3(rig.tx, 0, rig.tz - 1).project(camera);
+  const ex = [(ax.x - o.x) * innerWidth / 2, -(ax.y - o.y) * innerHeight / 2], ez = [(az.x - o.x) * innerWidth / 2, -(az.y - o.y) * innerHeight / 2];
+  const det = ex[0] * ez[1] - ex[1] * ez[0]; if (Math.abs(det) < 1e-6) return;
+  const a = (dx * ez[1] - dy * ez[0]) / det, b = (ex[0] * dy - ex[1] * dx) / det;
+  if (!drag.axis && Math.hypot(a / COL, b / ROW) > .12) drag.axis = Math.abs(a / COL) > Math.abs(b / ROW) ? 'col' : 'row';
+  const maxC = (rows[Math.round(focus.row.x)] || { decks: [0] }).decks.length - 1, maxR = ghost.row;
+  if (drag.axis !== 'row') { let c = drag.c0 - a / COL; if (c < 0) c *= .3; if (c > maxC) c = maxC + (c - maxC) * .3; focus.col.x = focus.col.t = c; focus.col.v = 0; }
+  if (drag.axis !== 'col') { let r = drag.r0 - b / ROW; if (r < 0) r *= .3; if (r > maxR) r = maxR + (r - maxR) * .3; focus.row.x = focus.row.t = r; focus.row.v = 0; }
+}
+function homeRelease(vx, vy, d) {
+  const o = new THREE.Vector3(rig.tx, 0, rig.tz).project(camera), ax = new THREE.Vector3(rig.tx + 1, 0, rig.tz).project(camera), az = new THREE.Vector3(rig.tx, 0, rig.tz - 1).project(camera);
+  const ex = [(ax.x - o.x) * innerWidth / 2, -(ax.y - o.y) * innerHeight / 2], ez = [(az.x - o.x) * innerWidth / 2, -(az.y - o.y) * innerHeight / 2];
+  const det = ex[0] * ez[1] - ex[1] * ez[0];
+  const a = (vx * ez[1] - vy * ez[0]) / det, b = (ex[0] * vy - ex[1] * vx) / det;
+  const maxR = ghost.row;
+  const r = clamp(Math.round(focus.row.x - (d.axis === 'col' ? 0 : b / ROW * .18)), 0, maxR);
+  const maxC = (rows[r] || { decks: [0] }).decks.length - 1;
+  const c = clamp(Math.round(focus.col.x - a / COL * .18), 0, maxC);
+  focus.row.t = r; focus.col.t = c; if (r !== Math.round(focus.row.x) || c !== Math.round(focus.col.x)) buzz(5);
+  updateHUD(true);
+}
+function tap(x, y) {
+  if (mode === 'home') {
+    const objs = []; rows.forEach(r => r.decks.forEach(d => objs.push(d.mesh))); objs.push(ghost.mesh);
+    const hit = pick(x, y, objs); if (!hit) return;
+    if (hit.object.userData.ghost) return newCharacter();
+    const d = hit.object.userData.deck;
+    if (d.kind === 'char') return newSession(d.row);
+    focus.row.t = d.row; focus.col.t = d.col; enterSession(d); return;
+  }
+  if (mode === 'form') return finishForm();
+  if (mode !== 'session') return;
+  if (sess.settings) return closeSettings();
+  if (sess.fs) return closeFS();
+  const hh = pick(x, y, [hand.menu.front, hand.set.front]);
+  if (hh) { if (hh.object.userData.hand === 'menu') exitSession(); else openSettings(); return; }
+  const c = currentCard(); if (!c) return;
+  const hit = pickBody(x, y, c); if (!hit) return;
+  const m = msgOf(c);
+  if (m && hit.pr.vi !== m.active) { m.active = hit.pr.vi; c.pairs.forEach(p => p.dirty = true); buzz(6); updateHUD(true); return; }
+  if (c.kind === 'blank' && c.i === sess.L + 1) { ta.focus(); return; }
+  if (c.kind === 'msg') openFS();
+}
+addEventListener('keydown', e => {
+  if (e.target === ta) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) sendInput(); return; }
+  if (e.key === 'Escape') { if (sess && sess.settings) closeSettings(); else if (sess && sess.fs) closeFS(); else if (mode === 'session') exitSession(); else if (mode === 'form') finishForm(); }
+  if (mode === 'session' && !sess.fs && !sess.settings) {
+    if (e.key === 'ArrowUp') { sS.t = Math.min(sess.L + (sS.t >= sess.L ? 1 : 0), Math.round(sS.t) + 1); }
+    if (e.key === 'ArrowDown') sS.t = Math.max(0, Math.round(sS.t) - 1);
+    if (e.key === 'ArrowLeft') regen(-1); if (e.key === 'ArrowRight') regen(1);
+  }
+});
+canvas.addEventListener('wheel', e => {
+  if (mode !== 'session' || sess.fs || sess.settings) return; e.preventDefault();
+  const step = Math.sign(e.deltaY); if (!step) return;
+  if (canvas._wheelLock) return; canvas._wheelLock = true; setTimeout(() => canvas._wheelLock = false, 160);
+  const L = sess.L, cur = Math.round(sS.t);
+  sS.t = step > 0 ? clamp(cur + 1, 0, cur >= L ? L + 1 : L) : clamp(cur - 1, 0, L + 1);
+}, { passive: false });
+
+/* ============================================================ overlays: input, reader, HUD */
+const ta = document.getElementById('ta'), inputWrap = document.getElementById('inputWrap'), reader = document.getElementById('reader');
+document.getElementById('bSend').addEventListener('click', sendInput);
+function hideInput() { if (inputWrap.hidden) return; inputWrap.hidden = true; if (sess && sess.inputCard) { sess.inputCard.pairs[0].dirty = true; sess.inputCard = null; } }
+function hideReader() { reader.hidden = true; }
+function hideOverlays() { hideInput(); hideReader(); }
+function screenRect(group) {
+  const pts = [[-W / 2, H / 2], [W / 2, -H / 2]].map(([x, y]) => tmpV.set(x, y, 0).applyMatrix4(group.matrixWorld).project(camera).clone());
+  return { l: (pts[0].x + 1) / 2 * innerWidth, t: (1 - pts[0].y) / 2 * innerHeight, r: (pts[1].x + 1) / 2 * innerWidth, b: (1 - pts[1].y) / 2 * innerHeight };
+}
+function updateOverlays() {
+  if (!sess || mode !== 'session') { if (!inputWrap.hidden) hideInput(); return; }
+  const n = sess.L + 1, c = sess.cards[n];
+  const open = c && !sess.fs && !sess.settings && !drag && Math.abs(sS.x - n) < .01 && Math.abs(sS.v) < .05 && c.kind === 'blank';
+  if (open) {
+    c.group.updateMatrixWorld(); const r = screenRect(c.group), cw = r.r - r.l, chh = r.b - r.t;
+    const fs = BODY.size / FH * chh;
+    Object.assign(inputWrap.style, { left: r.l + cw * BODY.x / FW + 'px', top: r.t + chh * (BODY.y - 8) / FH + 'px', width: cw * BODY.w / FW + 'px', height: chh * (BODY.h + 40) / FH + 'px' });
+    Object.assign(ta.style, { fontSize: fs + 'px', lineHeight: (BODY.lh / BODY.size) + '' });
+    if (inputWrap.hidden) { inputWrap.hidden = false; c.pairs[0].dirty = true; sess.inputCard = c; }
+  } else if (!inputWrap.hidden) hideInput();
+  if (!reader.hidden && sess.fs) {
+    const g = sess.fs.card.group; g.updateMatrixWorld(); const r = screenRect(g), chh = r.b - r.t;
+    const l = Math.max(r.l + (r.r - r.l) * BODY.x / FW, 0) + innerWidth * .07, rr2 = Math.min(r.l + (r.r - r.l) * (BODY.x + BODY.w) / FW, innerWidth) - innerWidth * .07;
+    Object.assign(reader.style, { left: l + 'px', width: Math.max(120, rr2 - l) + 'px', top: r.t + chh * (BODY.y - 20) / FH + 'px', height: chh * (BODY.h + 30) / FH + 'px', fontSize: Math.max(15, BODY.size / FH * chh * .62) + 'px', lineHeight: '1.9' });
+  }
+}
+function showReader(c) {
+  const v = c.msg.versions[c.msg.active];
+  reader.replaceChildren(...v.text.split('\n').map(t => { const p = document.createElement('p'); p.textContent = t; return p; }));
+  reader.scrollTop = 0; reader.hidden = false; reader.style.opacity = 0; requestAnimationFrame(() => reader.style.opacity = 1);
+}
+reader.addEventListener('click', () => closeFS());
+
+const hName = document.getElementById('hName'), hSub = document.getElementById('hSub'), hintEl = document.getElementById('hint');
+let hudKey = '';
+function updateHUD(force) {
+  let name = '　', sub = '　';
+  if (sess && (mode === 'session' || mode === 'entering')) {
+    name = sess.ch.name; const i = Math.round(sS.t);
+    if (sess.settings) sub = '设置';
+    else if (i > sess.L) sub = `${sess.deck.session.title} · 写牌`;
+    else sub = `${sess.deck.session.title} · 第 ${i + 1} / ${sess.L + 1} 张`;
+  } else if (mode === 'form' || (mode === 'busy' && form)) { name = '新角色'; sub = '角色卡'; }
+  else {
+    const r = clamp(Math.round(focus.row.t), 0, ghost ? ghost.row : 0);
+    if (ghost && r === ghost.row) { name = '新角色'; sub = '点按虚线格，落下一副新牌'; }
+    else if (rows[r]) { const row = rows[r]; name = row.ch.name; const c = clamp(Math.round(focus.col.t), 0, row.decks.length - 1); const d = row.decks[c];
+      sub = d.kind === 'char' ? (row.decks.length > 1 ? `角色卡组 · 点按开新的一局` : '角色卡组 · 点按开第一局') : `${d.session.title} · ${d.session.messages.length} 张`; }
+  }
+  const k = name + '|' + sub; if (k === hudKey && !force) return; hudKey = k; hName.textContent = name; hSub.textContent = sub;
+}
+const HINTS = {
+  home: '斜向拖动看这个角色的会话，另一方向换角色。点一副牌进入，点最左边的角色卡组开新的一局。',
+  session: '上下拖动翻阅。在最新一张处继续上拉，掀开空牌写字。左右滑重写回复。点牌全屏阅读，点手牌「收牌」回到牌桌。',
+};
+let hintTimer = 0;
+function setHint(t) { hintEl.style.bottom = mode === 'session' ? `calc(env(safe-area-inset-bottom,0px) + ${Math.round(innerHeight * .2)}px)` : ''; hintEl.textContent = t; hintEl.style.opacity = 1; clearTimeout(hintTimer); }
+function showHint() { if (mode === 'home') setHint(HINTS.home); else if (mode === 'session') setHint(HINTS.session); hintTimer = setTimeout(hideHint, 9000); }
+function hideHint() { hintEl.style.opacity = 0; }
+
+/* ---- tools: slow motion + tuning panel */
+const bSlow = document.getElementById('bSlow'), bTune = document.getElementById('bTune'), panel = document.getElementById('panel');
+bSlow.addEventListener('click', () => { const on = bSlow.getAttribute('aria-pressed') !== 'true'; bSlow.setAttribute('aria-pressed', on); P.timeScale = on ? P.slow : 1; });
+bTune.addEventListener('click', () => { panel.hidden = !panel.hidden; bTune.setAttribute('aria-expanded', !panel.hidden); });
+const SPEC = [
+  ['enterDur', '入场时长', 0.8, 3, .05, 's'], ['exitDur', '退场时长', .4, 1.6, .05, 's'],
+  ['floatN', '静止时漂浮张数', 1, 4.5, .5, ''], ['floatGap', '漂浮间隙', .02, .16, .005, ''],
+  ['sessionFov', '会话镜头视角', 40, 80, 1, '°'], ['homeFov', '牌桌镜头视角', 18, 45, 1, '°'],
+  ['lift', '牌组离地高度', .4, 4, .1, ''], ['mist', '薄雾浓度', 0, 1.6, .05, ''], ['genLight', '生成时背景光', 0, 2, .05, ''],
+  ['slow', '慢放倍率', .1, .6, .05, '×'], ['bloom', '辉光', 0, 1.2, .05, ''], ['aurora', '极光', 0, 2, .05, ''],
+];
+{
+  const h = document.createElement('h2'); h.textContent = '调参'; panel.append(h);
+  for (const [k, label, min, max, step, unit] of SPEC) {
+    const row = document.createElement('label'); row.className = 'row';
+    const id = 'p_' + k, inp = Object.assign(document.createElement('input'), { type: 'range', min, max, step, value: P[k], id });
+    const out = document.createElement('output'); const fmt = () => out.textContent = (+P[k]).toFixed(step < .1 ? (step < .01 ? 3 : 2) : step < 1 ? 1 : 0) + unit; fmt();
+    inp.addEventListener('input', () => { P[k] = +inp.value; fmt(); if (k === 'slow' && P.timeScale !== 1) P.timeScale = P.slow; if (k === 'sessionFov' && sess && mode === 'session') setRig(sessionRig(O)); });
+    const sp = document.createElement('span'); sp.textContent = label; row.append(sp, out, inp); panel.append(row);
+  }
+  const row = document.createElement('label'); row.className = 'row check';
+  const cb = Object.assign(document.createElement('input'), { type: 'checkbox', id: 'p_mirror' }); cb.addEventListener('change', () => P.mirror = cb.checked);
+  const sp = document.createElement('span'); sp.textContent = '牌桌镜头镜像'; row.append(cb, sp); panel.append(row);
+  const acts = document.createElement('div'); acts.className = 'acts';
+  const bg = Object.assign(document.createElement('button'), { textContent: '预览生成氛围', id: 'bGen' }); bg.setAttribute('aria-pressed', 'false');
+  bg.addEventListener('click', () => { P.forceGen = !P.forceGen; bg.setAttribute('aria-pressed', P.forceGen); bg.textContent = P.forceGen ? '停止预览' : '预览生成氛围'; });
+  acts.append(bg); panel.append(acts);
+  const st = Object.assign(document.createElement('p'), { id: 'gstat', className: 'stat' }); panel.append(st); groundStatus();
+}
+
+/* ============================================================ resize & loop */
+let lastW = 0;
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  if (document.activeElement === ta && w === lastW) return; // keyboard opening: keep the stage size
+  lastW = w; renderer.setSize(w, h, false); composer.setSize(w, h); composer.setPixelRatio(renderer.getPixelRatio());
+  bloom.resolution.set(w / 2, h / 2);
+  camera.aspect = w / h; camera.updateProjectionMatrix(); finish.uniforms.uRes.value.set(w * renderer.getPixelRatio(), h * renderer.getPixelRatio());
+  if (mode === 'session' && sess) setRig(sessionRig(O));
+}
+addEventListener('resize', resize);
+
+let last = performance.now();
+let paused = false;
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  if (paused) return;
+  tick(dt * P.timeScale, true);
+}
+function tick(sdt, render) {
+  clock += sdt;
+  updateTweens(sdt);
+  if (mode === 'home' || mode === 'busy') updateHome(sdt);
+  if (mode === 'session' && sess && !sess.settings) {} // camera fixed in session
+  applyRig();
+  updateSession(sdt);
+  updateDecks(sdt); updateHand(sdt); updateAmbient(sdt);
+  updateOverlays();
+  if (mode === 'session' && sess) updateHUD();
+  else if (mode === 'home') updateHUD();
+  if (render) composer.render();
+}
+
+/* ============================================================ boot */
+async function boot() {
+  resize();
+  const all = new Set(); CHARS.forEach(c => { [c.name, ...c.c, ...c.u, ...c.sessions.map(s => s[0])].forEach(t => [...t].forEach(ch => all.add(ch))); });
+  '落笔写下你的这一张收牌设置角色卡新的一局名字简介性格外貌情景世界观系统提示词首句示例对话头像模型预设这一局用测试连接导入桌面预演点按任意处收回长文默认本地未命名新'.split('').forEach(c => all.add(c));
+  const txt = [...all].join('');
+  try { await Promise.race([Promise.all([document.fonts.load(`400 30px "Noto Serif SC"`, txt), document.fonts.load(`600 30px "Noto Serif SC"`, txt), document.fonts.load(`600 40px "Cormorant Garamond"`, '0123456789ⅠⅡⅢ'), document.fonts.load(`italic 500 30px "Cormorant Garamond"`, 'menu setting 0123')]), new Promise(r => setTimeout(r, 4500))]); } catch (e) {}
+  CHARS.forEach((ch, r) => buildRow(r, ch));
+  // redraw hand faces with loaded fonts
+  Object.assign(handFaces.menu, makeHandFace('收牌', '♣', 'menu')); Object.assign(handFaces.set, makeHandFace('设置', '♦', 'setting'));
+  hand.menu.mat.map = handFaces.menu.t; hand.set.mat.map = handFaces.set.t;
+  for (const k of ['char', 'user', 'blank']) { const c = genericTex[k].image, g = c.getContext('2d'); g.setTransform(.5, 0, 0, .5, 0, 0); drawGeneric(g, k); genericTex[k].needsUpdate = true; }
+  makeGhost(rows.length);
+  focus.row.snap(0); focus.col.snap(1); curChar = rows[0].ch; setAmbience(curChar);
+  const end = homeRig(); setRig({ ...end, el: 1.35, dist: end.dist * 1.9, yaw: end.yaw * .3 });
+  mode = 'busy';
+  const r0 = { ...rig };
+  tween(2.0, p => setRig(mixRig(r0, homeRig(), easeInOut(p))), { delay: .2, done: () => { mode = 'home'; showHint(); updateHUD(true); } });
+  document.getElementById('veil').style.opacity = 0; setTimeout(() => document.getElementById('veil').hidden = true, 900);
+  updateHUD(true);
+  requestAnimationFrame(loop);
+}
+boot();
+
+/* test hooks for the preview harness */
+window.__pv = { composer, bloom, finish, renderer, scene, key, resume() { paused = false; last = performance.now(); }, advance(sec, render = true) { paused = true; const n = Math.round(sec * 60); for (let i = 0; i < n; i++) tick(1 / 60, false); if (render) composer.render(); }, render() { composer.render(); }, P, get mode() { return mode; }, get sess() { return sess; }, sS, focus, enter: (r, c) => enterSession(rows[r].decks[c]), exit: exitSession, newSession, newCharacter, finishForm, openFS, closeFS, openSettings, closeSettings, regen, sendInput, rows };
+</script>

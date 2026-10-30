@@ -1,0 +1,35 @@
+// Studio floor tiles. Lit and shadowed, and fades into the backdrop layer away from the centre,
+// so only the patch under the cards is visible.
+material {
+    name : floor,
+    shadingModel : lit,
+    blending : fade,
+    requires : [ uv0 ],
+    parameters : [
+        { type : sampler2d, name : tile },
+        { type : float2, name : repeat },
+        { type : float2, name : center },
+        { type : float, name : radius }
+    ],
+    variables : [ planar ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        material.planar = vec4(getPosition().xz, 0.0, 0.0);
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 uv = getUV0() * materialParams.repeat;
+        vec4 t = texture(materialParams_tile, uv);
+        float d = length(variable_planar.xy - materialParams.center) / materialParams.radius;
+        float a = 1.0 - smoothstep(0.35, 1.0, d);
+        material.baseColor = vec4(t.rgb * a, a);
+        material.metallic = 0.0;
+        material.roughness = mix(0.55, 0.8, t.a);
+        material.reflectance = 0.3;
+    }
+}

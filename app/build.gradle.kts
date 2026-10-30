@@ -1,3 +1,7 @@
+import java.util.Properties
+
+val filamentVersion = "1.75.1"
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -15,6 +19,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0-core"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
@@ -30,7 +35,19 @@ android {
         debug {
             applicationIdSuffix = ".debug"
         }
+        // Same package and signature as debug, so it installs over it and keeps the data,
+        // but not debuggable: this is the build to judge frame rate with.
+        create("profile") {
+            initWith(getByName("debug"))
+            isDebuggable = false
+            isJniDebuggable = false
+            matchingFallbacks += listOf("release")
+        }
     }
+
+    lint { checkReleaseBuilds = false }
+
+    androidResources { noCompress += listOf("filamat", "ktx") }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -68,6 +85,10 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.5")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    // Scene layer. Materials are compiled by matc into src/main/assets/materials (see compileMaterials below).
+    implementation("com.google.android.filament:filament-android:$filamentVersion")
+    implementation("com.google.android.filament:filament-utils-android:$filamentVersion")
+
     // Screenshot checks on the JVM: ./gradlew :app:testDebugUnitTest, images land in app/build/outputs/roborazzi.
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
@@ -75,4 +96,39 @@ dependencies {
     testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.32.2")
     testImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+
+    // On-device scene screenshots: ./gradlew :app:connectedDebugAndroidTest, see SceneScreenshotTest.
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
+
+// matc must match filamentVersion exactly (the runtime rejects materials from another version).
+// Set filament.matc=<path to matc.exe> in local.properties; without it the committed .filamat files are used.
+val matc: String? = rootProject.file("local.properties").takeIf { it.exists() }
+    ?.let { f -> Properties().apply { f.inputStream().use(::load) }.getProperty("filament.matc") }
+    ?.takeIf { file(it).exists() }
+
+val compileMaterials by tasks.registering {
+    group = "build"
+    description = "Compiles src/main/materials/*.mat into assets/materials/*.filamat with matc."
+    val sources = fileTree("src/main/materials") { include("*.mat") }
+    val outDir = file("src/main/assets/materials")
+    // Shared shader code the materials #include.
+    inputs.files(fileTree("src/main/materials") { include("*.inc") })
+    inputs.files(sources)
+    outputs.dir(outDir)
+    onlyIf { matc != null }
+    doLast {
+        outDir.mkdirs()
+        sources.forEach { src ->
+            val out = File(outDir, src.nameWithoutExtension + ".filamat")
+            val proc = ProcessBuilder(matc, "-p", "mobile", "-a", "opengl", "-o", out.absolutePath, src.absolutePath)
+                .redirectErrorStream(true).start()
+            val log = proc.inputStream.bufferedReader().readText()
+            if (proc.waitFor() != 0) throw GradleException("matc failed on ${src.name}: $log")
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(compileMaterials) }
