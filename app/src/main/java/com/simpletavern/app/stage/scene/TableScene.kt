@@ -22,6 +22,7 @@ import com.google.android.filament.android.TextureHelper
 import java.nio.ByteBuffer
 import kotlin.concurrent.thread
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.math.tan
 
@@ -230,10 +231,13 @@ class TableScene(
         camera.lookAt(eye[0].toDouble(), eye[1].toDouble(), eye[2].toDouble(), at[0].toDouble(), at[1].toDouble(), at[2].toDouble(), 0.0, 1.0, 0.0)
         camera.setExposure(1f)
 
-        // The near left corner (card -X +Y while it lies face down, where the index is printed) curls up
-        // towards the back, past the camera's elevation so the face shows, and springs flat as the card is
-        // lifted; the overshoot of the lift makes it flutter once the other way.
-        card.curl = Curl(PEEL_DIR[0], PEEL_DIR[1], PEEL_START, angle = -PEEL_ANGLE * peel * (1f - lift), radius = PEEL_RADIUS)
+        // The whole near edge (card +Y while it lies face down) is pinched and bent up towards the back, like
+        // peeking a hole card, past the camera's elevation so the face shows; it springs flat as the card is
+        // lifted, and the overshoot of the lift makes it flutter once the other way. The bend is spread evenly
+        // over the near part of the card (the radius grows as the angle shrinks), so it reads as stiff card
+        // stock flexing rather than paper folding: no tight curl to suggest a crease.
+        val bend = -PEEL_ANGLE * peel * (1f - lift)
+        card.curl = Curl(0f, 1f, PEEL_START, angle = bend, radius = (PEEL_LENGTH / abs(bend).coerceAtLeast(1e-3f)).coerceAtMost(100f))
 
         val sway = idle * 13f * sin(0.42f * t)
         val nod = idle * 3f * sin(0.37f * t + 1.1f)
@@ -315,14 +319,9 @@ class TableScene(
         const val TILE_D = 1.24f
         /** Cards left in the deck under the one being held. */
         const val DECK_CARDS = 36
-        /** The peek: towards which corner, how deep into the card the curl starts, how far and how tightly. */
-        private val PEEL_DIR = floatArrayOf(-0.7f, 0.714f)
-        private val PEEL_START = run {
-            // The corner's furthest point along PEEL_DIR, less the depth that curls.
-            val cx = -(Card.W / 2 - Card.CORNER); val cy = Card.H / 2 - Card.CORNER
-            cx * PEEL_DIR[0] + cy * PEEL_DIR[1] + Card.CORNER - 0.22f
-        }
-        const val PEEL_ANGLE = 1.45f
-        const val PEEL_RADIUS = 0.08f
+        /** The peek: where the bend starts (card +Y is the near edge), how much of the card bends, how far. */
+        private const val PEEL_START = -0.3f
+        private const val PEEL_LENGTH = Card.H / 2 - PEEL_START
+        const val PEEL_ANGLE = 1.5f
     }
 }
