@@ -22,8 +22,16 @@ import androidx.compose.ui.unit.sp
  * drawn full screen underneath; a very faint gradient keeps the type legible over bright cards.
  */
 @Composable
-fun SessionHeader(entry: SessionSource.Entry) {
-    val name = TextStyle(fontFamily = FontFamily.Serif, fontSize = 15.sp, color = Color(0xE6E9E1CF), letterSpacing = 1.sp)
+fun SessionHeader(entry: SessionSource.Entry) =
+    StageHeader(entry.character.ifBlank { entry.title }, listOf(entry.title, entry.model).filter { it.isNotBlank() }.joinToString("  ·  "))
+
+/**
+ * The header itself: [name] large, [line] under it. On the floor it names the deck at the centre in the same
+ * words the session will (scene-spec §3's indicator, at the top: the author asked for no crosshair or leader).
+ */
+@Composable
+fun StageHeader(name: String, line: String) {
+    val nameStyle = TextStyle(fontFamily = FontFamily.Serif, fontSize = 15.sp, color = Color(0xE6E9E1CF), letterSpacing = 1.sp)
     val detail = TextStyle(fontFamily = FontFamily.Serif, fontSize = 11.sp, color = Color(0x99E9E1CF))
     Column(
         Modifier
@@ -32,8 +40,7 @@ fun SessionHeader(entry: SessionSource.Entry) {
             .statusBarsPadding()
             .padding(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 22.dp),
     ) {
-        BasicText(entry.character.ifBlank { entry.title }, style = name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        val line = listOf(entry.title, entry.model).filter { it.isNotBlank() }.joinToString("  ·  ")
+        BasicText(name, style = nameStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (line.isNotEmpty()) BasicText(line, style = detail, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

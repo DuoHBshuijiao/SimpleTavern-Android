@@ -184,6 +184,14 @@ object CardPrint {
         val overflows get() = height > window.h
         private val maxScroll get() = (height - window.h).coerceAtLeast(0f)
 
+        /** Draws the body on [c] (any thread) as the strip has it, at [pxPerUnit] screen pixels a preview unit. */
+        fun draw(c: Canvas, pxPerUnit: Float) {
+            c.save()
+            c.scale(pxPerUnit * size, pxPerUnit * size)
+            CardMarkdown.Ink.with(ART_INK) { layout.draw(c) }
+            c.restore()
+        }
+
         /**
          * The scroll here that puts at the top of the window what [other] (the same body, maybe in other lines)
          * has there scrolled down [scroll]: the same character, as far into its line.
@@ -244,25 +252,35 @@ object CardPrint {
         return art
     }
 
-    /** Matte back: hue lattice, gold frames, and the deck's name set vertically in a cartouche. */
-    fun back(name: String, hue: Int): Side {
+    /**
+     * What a back says (scene-spec §1): the deck's [title] down the middle, the line above it ([over]: whose deck
+     * it is) and the small print at its foot ([footer]: how long, when last played, on which model).
+     */
+    data class BackInfo(val title: String, val over: String? = null, val footer: List<String> = emptyList())
+
+    /**
+     * Matte back: hue lattice and gold frames; [info]'s title set vertically in one or two columns between
+     * hairlines, its line above and small print below. All the type is gold ink, not foil: the finish carries
+     * only the frames, so every back can share one (the floor's backs do).
+     */
+    fun back(info: BackInfo, hue: Int): Side {
         val (art, finish, cs) = pair()
-        drawBack(cs.first, cs.second, name, hue)
+        drawBack(cs.first, cs.second, info, hue)
         return Side(art, finish)
     }
 
     /**
      * The art of a back only, [width] pixels wide: for decks lying on the floor, which show small, so many fit in
-     * memory. Every back shares one finish (the name's cartouche is matte like the rest), [back]'s.
+     * memory. Every back shares one finish, [back]'s.
      */
-    fun backArt(name: String, hue: Int, width: Int): Bitmap {
+    fun backArt(info: BackInfo, hue: Int, width: Int): Bitmap {
         val art = Bitmap.createBitmap(width, width * PX_H / PX_W, Bitmap.Config.ARGB_8888)
-        drawBack(Canvas(art).apply { scale(width / 768f, width / 768f) }, null, name, hue)
+        drawBack(Canvas(art).apply { scale(width / 768f, width / 768f) }, null, info, hue)
         return art
     }
 
     /** Draws a back on the art canvas [g] and, if given, the finish canvas [k], both in preview units. */
-    private fun drawBack(g: Canvas, k: Canvas?, name: String, hue: Int) {
+    private fun drawBack(g: Canvas, k: Canvas?, info: BackInfo, hue: Int) {
         g.drawRect(0f, 0f, 768f, 1072f, Paint().apply {
             shader = RadialGradient(384f, 536f, 750f, 0xFF1D1A22.toInt(), 0xFF0B0A0D.toInt(), Shader.TileMode.CLAMP)
         })
@@ -270,43 +288,106 @@ object CardPrint {
 
         g.save()
         g.clipPath(Path().apply { addRoundRect(RectF(60f, 60f, 708f, 1012f), 9f, 9f, Path.Direction.CW) })
-        val lattice = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.3f; color = withAlpha(hue, 0.30f) }
+        val lattice = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.3f; color = withAlpha(hue, 0.22f) }
         val s = 52f
         var y = 60f - s
         while (y < 1072f) { var x = 384f - s * 8; while (x < 768f) { g.drawCircle(x + s / 2, y + s / 2, s * 0.72f, lattice); x += s }; y += s }
+        // A dark field down the middle for the title, so the lattice never runs through the type.
+        g.drawRect(RectF(150f, 214f, 618f, 842f), Paint().apply {
+            shader = LinearGradient(150f, 0f, 618f, 0f, intArrayOf(0x000C0B0E, 0xF00C0B0E.toInt(), 0xF00C0B0E.toInt(), 0x000C0B0E), floatArrayOf(0f, 0.22f, 0.78f, 1f), Shader.TileMode.CLAMP)
+        })
         g.restore()
 
-        // Cartouche for the vertical name.
-        val chars = verticalName(name, 6)
-        val pitch = 74f
-        val boxH = chars.size * pitch + 70f
-        val box = RectF(384f - 70f, 536f - boxH / 2, 384f + 70f, 536f + boxH / 2)
-        g.drawRoundRect(box, 70f, 70f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF100E13.toInt() })
-        k?.drawRoundRect(box, 70f, 70f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = MATTE_BACK })
-
+        // Frames and rules: foil on the finish, gold on the art. The same on every back.
         for ((c, col) in listOfNotNull(g to GOLD, k?.let { it to FOIL })) {
             val st = stroke(col, 3.4f)
             c.drawRoundRect(RectF(30f, 30f, 738f, 1042f), 20f, 20f, st)
             st.strokeWidth = 1.2f; c.drawRoundRect(RectF(46f, 46f, 722f, 1026f), 12f, 12f, st)
             st.strokeWidth = 1f; c.drawRoundRect(RectF(60f, 60f, 708f, 1012f), 9f, 9f, st)
-            st.strokeWidth = 3f; c.drawRoundRect(box, 70f, 70f, st)
-            val inner = RectF(box.left + 12f, box.top + 12f, box.right - 12f, box.bottom - 12f)
-            st.strokeWidth = 1.1f; c.drawRoundRect(inner, 58f, 58f, st)
             val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = col }
-            for (sy in listOf(-1f, 1f)) {
-                val tip = 536f + sy * (boxH / 2 + 26f)
-                diamond(c, 384f, tip, 9f, fill)
-                st.strokeWidth = 1.2f
-                c.drawLine(384f, tip + sy * 14f, 384f, 536f + sy * (536f - 104f), st)
-                c.drawCircle(384f, 536f + sy * (536f - 104f), 9f, st)
+            // The head and foot rules, a diamond in the middle of each.
+            st.strokeWidth = 1.4f
+            for (ry in listOf(196f, 860f)) {
+                c.drawLine(120f, ry, 360f, ry, st); c.drawLine(408f, ry, 648f, ry, st)
+                diamond(c, 384f, ry, 7f, fill)
             }
-            val p = text(col, 60f, serifBold).apply { textAlign = Paint.Align.CENTER }
-            val top = 536f - (chars.size - 1) * pitch / 2
-            chars.forEachIndexed { i, ch ->
-                val fm = p.fontMetrics
-                c.drawText(ch, 384f, top + i * pitch - (fm.ascent + fm.descent) / 2, p)
-            }
+            for ((x, yy) in listOf(96f to 96f, 672f to 96f, 96f to 976f, 672f to 976f)) diamond(c, x, yy, 6f, fill)
         }
+
+        val ink = GOLD
+        // Above: whose deck.
+        info.over?.takeIf { it.isNotBlank() }?.let { over ->
+            val p = text(withAlpha(ink, 0.85f), 40f, serif).apply { textAlign = Paint.Align.CENTER; letterSpacing = 0.18f }
+            fitWidth(p, over, 520f)
+            g.drawText(ellipsize(p, over, 520f), 384f, 160f, p)
+        }
+
+        // A title mostly in Latin letters is set across, in lines: letters stood one above the other read badly.
+        val marks = info.title.codePoints().toArray().filter { !Character.isWhitespace(it) }
+        val cjk = marks.isNotEmpty() && marks.count { Character.UnicodeScript.of(it) in CJK_SCRIPTS } >= marks.size * 0.6f
+        if (!cjk && info.title.isNotBlank()) {
+            val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = ink; textSize = 58f; typeface = serifBold; letterSpacing = 0.04f }
+            val lay = StaticLayout.Builder.obtain(info.title, 0, info.title.length, tp, 440)
+                .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                .setLineSpacing(8f, 1f)
+                .setMaxLines(5)
+                .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                .build()
+            g.save()
+            g.translate(384f - 220f, 528f - lay.height / 2f)
+            lay.draw(g)
+            g.restore()
+        } else drawVerticalTitle(g, info.title, ink)
+
+        // The foot: small print, a line each.
+        val small = text(withAlpha(ink, 0.8f), 34f, serif).apply { textAlign = Paint.Align.CENTER; letterSpacing = 0.06f }
+        info.footer.filter { it.isNotBlank() }.take(2).forEachIndexed { i, line ->
+            if (i == 1) { small.textSize = 28f; small.color = withAlpha(ink, 0.6f) }
+            g.drawText(ellipsize(small, line, 540f), 384f, 916f + i * 44f, small)
+        }
+    }
+
+    private val CJK_SCRIPTS = setOf(Character.UnicodeScript.HAN, Character.UnicodeScript.HIRAGANA, Character.UnicodeScript.KATAKANA, Character.UnicodeScript.HANGUL)
+
+    /** [title] set vertically: one column, or two read right to left, between hairlines. */
+    private fun drawVerticalTitle(g: Canvas, title: String, ink: Int) {
+        val cps = title.codePoints().toArray().map { String(Character.toChars(it)) }.filter { it.isNotBlank() }
+        val perCol = 8
+        val cols = if (cps.size <= perCol) 1 else 2
+        val chars = if (cps.size <= perCol * cols) cps else cps.take(perCol * cols - 1) + "︙"
+        // A short title is set larger.
+        val size = when { cols == 2 -> 58f; chars.size <= 5 -> 84f; else -> 66f }
+        val pitch = when { cols == 2 -> 68f; chars.size <= 5 -> 94f; else -> 74f }
+        val colGap = 96f
+        val p = text(ink, size, serifBold).apply { textAlign = Paint.Align.CENTER }
+        val fm = p.fontMetrics
+        val columns = chars.chunked(if (cols == 1) perCol else (chars.size + 1) / 2)
+        val centreY = 528f
+        columns.forEachIndexed { ci, list ->
+            val x = if (columns.size == 1) 384f else 384f + colGap / 2 - ci * colGap
+            val top = centreY - (list.size - 1) * pitch / 2
+            list.forEachIndexed { i, ch -> g.drawText(ch, x, top + i * pitch - (fm.ascent + fm.descent) / 2, p) }
+        }
+        if (columns.isNotEmpty()) {
+            val span = (columns.maxOf { it.size } - 1) * pitch + size
+            val hair = stroke(withAlpha(ink, 0.55f), 1.2f)
+            val half = if (columns.size == 1) size * 0.5f + 38f else 70f + colGap / 2
+            for (sx in listOf(-1f, 1f)) g.drawLine(384f + sx * half, centreY - span / 2, 384f + sx * half, centreY + span / 2, hair)
+        }
+    }
+
+    /** Shrinks [p] until [s] fits [w], down to three quarters of its size. */
+    private fun fitWidth(p: Paint, s: String, w: Float) {
+        val m = p.measureText(s)
+        if (m > w) p.textSize *= maxOf(0.75f, w / m)
+    }
+
+    /** [s] cut with an ellipsis to fit [w] in [p]. */
+    private fun ellipsize(p: Paint, s: String, w: Float): String {
+        if (p.measureText(s) <= w) return s
+        var n = s.length
+        while (n > 1 && p.measureText(s, 0, n) + p.measureText("…") > w) n--
+        return s.take(n) + "…"
     }
 
     /** Floor tile of the home grid: dark slate, faint inset rule, gold corner ticks, and the card slot. */
@@ -382,11 +463,6 @@ object CardPrint {
         c.drawRect(0f, 0f, 768f, 1072f, Paint().apply {
             shader = RadialGradient(384f, 536f, 836f, intArrayOf(0x00000000, 0x00000000, 0x2B5A401E), floatArrayOf(0f, 0.28f, 1f), Shader.TileMode.CLAMP)
         })
-    }
-
-    private fun verticalName(name: String, max: Int): List<String> {
-        val cps = name.codePoints().toArray().map { String(Character.toChars(it)) }
-        return if (cps.size <= max) cps else cps.take(max - 1) + "︙"
     }
 
     private fun diamond(c: Canvas, x: Float, y: Float, r: Float, p: Paint) {

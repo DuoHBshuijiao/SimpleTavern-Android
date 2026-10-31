@@ -41,9 +41,9 @@ import kotlin.math.tan
  * how long it is, and a deck not played for a long while has dulled gilt.
  *
  * The finger slides the whole floor: up and down through the characters, sideways through one character's
- * sessions, column A sliding along. When it lets go the floor settles with a deck exactly under the crosshair
- * at the centre of the screen ([focus]); the camera never moves, the floor does, so the focused deck always lies
- * at the world origin, where a session rises from it (see [SessionScene]).
+ * sessions, column A sliding along. When it lets go the floor settles with a deck exactly at the centre of the
+ * screen ([focus]; the author asked for no crosshair, the header names it); the camera never moves, the floor
+ * does, so the focused deck always lies at the world origin, where a session rises from it (see [SessionScene]).
  *
  * It also owns what every scene shares: the card mesh and materials, the key light, the studio light and the
  * printed blank face ([kit]). The printing is painted and the studio light read on a background thread;
@@ -56,11 +56,13 @@ class TableScene(
     private val camera: Camera,
     private val onDressed: () -> Unit,
 ) {
-    /** A session deck: its chat, the name on its back, how many cards thick it lies, how dull its gilt is (0..1). */
-    class Deck(val id: String, val title: String, val cards: Int, val wear: Float)
+    /** A session deck: its chat, the name on its back, how many cards thick it lies, how dull its gilt is (0..1),
+     *  and the small print at the foot of its back. */
+    class Deck(val id: String, val title: String, val cards: Int, val wear: Float, val footer: List<String> = emptyList())
 
-    /** A row: the character, the name and hue of its deck, how dull that is, and its sessions newest first. */
-    class Row(val characterId: String, val name: String, val hue: Int, val wear: Float, val sessions: List<Deck>)
+    /** A row: the character, the name and hue of its deck, how dull that is, its sessions newest first, and the
+     *  small print at the foot of its deck's back. */
+    class Row(val characterId: String, val name: String, val hue: Int, val wear: Float, val sessions: List<Deck>, val footer: List<String> = emptyList())
 
     private val materials = mutableListOf<Material>()
     private val instances = mutableListOf<MaterialInstance>()
@@ -137,7 +139,8 @@ class TableScene(
             fun paint(assets: AssetManager) = Prints(
                 finish = CardPrint.faceFinish(),
                 blank = CardPrint.faceArt(null, null, null),
-                back = CardPrint.back("序章", hue = 0xFFB0526A.toInt()),
+                // Nameless: its finish is the one every floor back shares, so nothing on it may be a deck's own.
+                back = CardPrint.back(CardPrint.BackInfo(""), hue = 0xFFB0526A.toInt()),
                 tile = CardPrint.floorTile(),
                 sky = StudioLight.read(assets),
             )
@@ -193,11 +196,11 @@ class TableScene(
     data class Slot(val col: Int, val row: Int)
 
     private val _focus = MutableStateFlow<Slot?>(null)
-    /** The slot under the crosshair, once the floor is at rest near it (null while there is nothing). */
+    /** The slot at the centre, once the floor is at rest near it (null while there is nothing). */
     val focus: StateFlow<Slot?> = _focus
-    private val _focusAt = MutableStateFlow(floatArrayOf(-1f, -1f))
-    /** Where the near edge of the deck nearest the crosshair is on screen (px), for the indicator's leader line. */
-    val focusAt: StateFlow<FloatArray> = _focusAt
+    private val _nearest = MutableStateFlow<Slot?>(null)
+    /** The slot nearest the centre as the floor moves, for the header to follow the finger. */
+    val nearest: StateFlow<Slot?> = _nearest
 
     /** Takes the rows; the floor goes to [focusChat]'s deck the first time (or the newest session). */
     fun setRows(list: List<Row>, focusChat: String? = null) {
@@ -244,7 +247,7 @@ class TableScene(
             s.value = v; s.target = v; s.velocity = 0f
         }
         follow(row, -dy / pxPerRow(), (rows.size - 1).toFloat())
-        follow(col, -dx / pxPerCol(), columns(row.value.roundToInt().coerceIn(0, rows.size - 1)).toFloat())
+        follow(col, -dx / pxPerCol() * COL_GAIN, columns(row.value.roundToInt().coerceIn(0, rows.size - 1)).toFloat())
     }
 
     /** Let go moving (vx, vy) px a second: carries on and settles with a deck under the crosshair. */
@@ -252,7 +255,7 @@ class TableScene(
         dragging = false
         if (rows.isEmpty()) return
         val r = (row.value - vy / pxPerRow() * FLING).roundToInt().coerceIn(0, rows.size - 1)
-        val c = (col.value - vx / pxPerCol() * FLING).roundToInt().coerceIn(0, columns(r))
+        val c = (col.value - vx / pxPerCol() * COL_GAIN * FLING_COL).roundToInt().coerceIn(0, columns(r))
         row.target = r.toFloat(); col.target = c.toFloat()
     }
 
@@ -275,19 +278,6 @@ class TableScene(
         val c = (col.value + hx / TILE_W).roundToInt()
         if (r !in rows.indices || c !in 0..columns(r)) return null
         return Slot(c, r)
-    }
-
-    /** Projects the world point ([x], [y], [z]) to the screen (px); null behind the camera. */
-    private fun project(x: Float, y: Float, z: Float, out: FloatArray): Boolean {
-        val p = PITCH * DEG_RAD
-        val vx = x; val vy = y - DIST * sin(p); val vz = z - DIST * cos(p)
-        val depth = vy * -sin(p) + vz * -cos(p)
-        if (depth <= 0.01f) return false
-        val up = vy * cos(p) + vz * -sin(p)
-        val t = tanHalf()
-        out[0] = widthPx / 2 * (1 + vx / (depth * t * aspect))
-        out[1] = heightPx / 2 * (1 - up / (depth * t))
-        return true
     }
 
     // --- leaving and coming back --------------------------------------------------------------------------
@@ -407,20 +397,14 @@ class TableScene(
     /** Height of a landed deck [t] seconds after it touched down: one small, damped bounce. */
     private fun landBounce(t: Float): Float = if (t < 0f || t > 0.6f) 0f else 0.012f * kotlin.math.exp(-9f * t) * abs(sin(t * 18f))
 
-    private val at = FloatArray(2)
-
     private fun updateFocus() {
-        if (rows.isEmpty()) { _focus.value = null; return }
+        if (rows.isEmpty()) { _focus.value = null; _nearest.value = null; return }
         val r = row.value.roundToInt().coerceIn(0, rows.size - 1)
         val c = col.value.roundToInt().coerceIn(0, columns(r))
         val s = Slot(c, r)
+        if (_nearest.value != s) _nearest.value = s
         val resting = !dragging && abs(col.value - col.target) < 0.02f && abs(row.value - row.target) < 0.02f
         if (resting && _focus.value != s) _focus.value = s
-        // The leader ends at the deck's near edge.
-        if (project((c - col.value) * TILE_W, DECK_TOP, (r - row.value) * TILE_D + Card.H / 2, at)) {
-            val o = _focusAt.value
-            if (abs(o[0] - at[0]) > 0.5f || abs(o[1] - at[1]) > 0.5f) _focusAt.value = at.copyOf()
-        }
     }
 
     // --- backs --------------------------------------------------------------------------------------------
@@ -432,7 +416,15 @@ class TableScene(
 
     private fun backKey(s: Slot): String? {
         val r = rows.getOrNull(s.row) ?: return null
-        return if (s.col == 0) "c|${r.characterId}|${r.name}" else deckAt(s)?.let { "s|${it.id}|${it.title}" }
+        return if (s.col == 0) "c|${r.characterId}|${r.name}|${r.footer}" else deckAt(s)?.let { "s|${it.id}|${it.title}|${r.name}|${it.footer}" }
+    }
+
+    /** What the back of the deck at [s] says. */
+    fun backInfo(s: Slot): CardPrint.BackInfo? {
+        val r = rows.getOrNull(s.row) ?: return null
+        if (s.col == 0) return CardPrint.BackInfo(r.name.ifBlank { "无名" }, "角色牌组", r.footer)
+        val d = deckAt(s) ?: return null
+        return CardPrint.BackInfo(d.title.ifBlank { "无题" }, r.name, d.footer)
     }
 
     private fun backFor(s: Slot): CardSide? {
@@ -440,8 +432,8 @@ class TableScene(
         backs[key]?.let { return it }
         if (asked.add(key)) {
             val r = rows[s.row]
-            val name = if (s.col == 0) r.name else deckAt(s)?.title.orEmpty()
-            painter.execute { if (!destroyed) painted.add(key to CardPrint.backArt(name.ifBlank { "无题" }, r.hue, BACK_PX)) }
+            val info = backInfo(s) ?: return null
+            painter.execute { if (!destroyed) painted.add(key to CardPrint.backArt(info, r.hue, BACK_PX)) }
         }
         return null
     }
@@ -572,13 +564,17 @@ class TableScene(
         /** Thickest a deck lies (it sizes the culling box), and a character's deck. */
         const val MAX_DECK = 96
         const val CHARACTER_CARDS = 48
-        /** Floor backs: width in pixels, and how many are kept. */
-        const val BACK_PX = 320
-        const val MAX_BACKS = 64
+        /** Floor backs: width in pixels (their small print must read at the floor's distance), and how many are kept. */
+        const val BACK_PX = 400
+        const val MAX_BACKS = 48
         /** Height of a deck's top for picking. */
         const val DECK_TOP = 0.1f
-        /** Seconds a fling carries on for. */
+        /** Seconds a fling carries on for, down the rows and along a row. */
         const val FLING = 0.22f
+        const val FLING_COL = 0.4f
+        /** Columns go by this much faster than the finger: a deck is most of the screen's width, so one to one
+         *  needed half a screen's drag per session (too heavy, the author found). */
+        const val COL_GAIN = 1.7f
         /** The peek of a card drawn off a deck (see SessionScene.placeDrawn): how far its near edge bends. */
         const val PEEL_ANGLE = 1.5f
         private const val DEG_RAD = PI.toFloat() / 180f

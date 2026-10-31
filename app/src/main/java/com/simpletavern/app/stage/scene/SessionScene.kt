@@ -45,9 +45,15 @@ import kotlin.math.tan
  *
  * Arriving (scene-spec §6) and leaving (§18): [arrive] runs 0 → 1 as the session rises from its deck lying on
  * the floor at the origin, and back down to put it away. At 0 every card lies in that deck, back up, at its
- * place in it (oldest on top, blanks at the bottom, squeezed to the deck's thickness on the floor, [deckCards]);
- * the older stack flies up first, then the cards near the newest one by one, the newest turning to face the
- * camera last, at the same moment the camera, coming up from the floor's view, reaches eye level.
+ * place in it (oldest on top, blanks at the bottom, squeezed to the deck's thickness on the floor, [deckCards]).
+ * First the whole deck lifts off the floor into the air ([LIFT]), the camera following it; then it opens: the
+ * older stack flies up first, then the cards near the newest one by one, the newest turning to face the camera
+ * last, at the same moment the camera, coming up from the floor's view, reaches eye level. Put away, the same
+ * runs backwards: the column closes back into the deck in the air, newest first, and only then does the deck
+ * go down.
+ *
+ * Full-screen reading draws its text on the screen itself, through [overlay], once the camera has closed in:
+ * a texture, however fine, is resampled on its way to the screen. The card shows plain paper under it.
  */
 class SessionScene(
     private val engine: Engine,
@@ -169,13 +175,24 @@ class SessionScene(
         if (i == inputIndex && inputOn) return FaceOrder(nextNumber(), CardPrint.Suit.USER, null, 0f, INPUT_HINT)
         val c = cards.getOrNull(i) ?: return null
         val v = shownVersion(i)
-        return FaceOrder(c.number, c.suit, faceText(i, v), if (writtenNow(i, v)) Float.MAX_VALUE else readTo[i] ?: 0f)
+        return FaceOrder(c.number, c.suit, faceText(i, v), if (writtenNow(i, v)) Float.MAX_VALUE else readTo[i] ?: 0f, hintOf(i, v))
     }
+
+    /** Small print under a card's window: how long its reasoning is and where to read it, or that it is thinking. */
+    private fun hintOf(k: Int, v: Int): String? {
+        val c = cards.getOrNull(k) ?: return null
+        if (writtenNow(k, v)) return if (c.thinking) "思考中" else null
+        val r = reasoningOf(k, v)
+        return if (r.isBlank()) null else "思考 ${r.length} 字 · 双击全屏查看"
+    }
+
+    /** The reasoning of version [v] of card [k] (blank when there was none). */
+    private fun reasoningOf(k: Int, v: Int): String = cards.getOrNull(k)?.reasonings?.getOrNull(v).orEmpty()
 
     /** What version [v] of card [k] shows in its stack: from the top, or where a version being written has got to. */
     private fun fanOrder(k: Int, v: Int): FaceOrder? {
         val c = cards.getOrNull(k) ?: return null
-        return FaceOrder(c.number, c.suit, faceText(k, v), if (writtenNow(k, v)) Float.MAX_VALUE else 0f)
+        return FaceOrder(c.number, c.suit, faceText(k, v), if (writtenNow(k, v)) Float.MAX_VALUE else 0f, hintOf(k, v))
     }
 
     /** The version of card [i] on top of its stack: the one the session shows, unless a swipe has run ahead of it. */
@@ -245,7 +262,7 @@ class SessionScene(
     // The input card's draft is a strip too, so it shows the moment the text field leaves it.
     private val stripPainter = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "stage-strip") }
     private enum class Kind { NORMAL, FULL, DRAFT }
-    private class Painted(val index: Int, val stamp: Int, val kind: Kind, val strip: CardPrint.Strip)
+    private class Painted(val index: Int, val stamp: Int, val kind: Kind, val strip: CardPrint.Strip, val reasoning: Boolean = false)
     private val stripDone = java.util.concurrent.ConcurrentLinkedQueue<Painted>()
     @Volatile private var textCard = -1
     private var textStamp = 0
@@ -278,6 +295,26 @@ class SessionScene(
     private val _fullScreen = MutableStateFlow(false)
     /** Whether full-screen reading is on (or on its way), for the foreground to make way. */
     val fullScreen: StateFlow<Boolean> = _fullScreen
+    /** Full-screen text as the foreground draws it at the screen's own resolution. */
+    val overlay = FullOverlay()
+    /** Full-screen reading shows the card's reasoning instead of its text. */
+    private var reasoningOn = false
+    private val _reasoning = MutableStateFlow(false)
+    /** Whether full-screen reading shows the reasoning (for the foreground's switch). */
+    val reasoning: StateFlow<Boolean> = _reasoning
+    private val _hasReasoning = MutableStateFlow(false)
+    /** Whether the card being read has reasoning to show. */
+    val hasReasoning: StateFlow<Boolean> = _hasReasoning
+
+    /** Full screen: shows the card's reasoning ([on]) or its text again, from the top. */
+    fun showReasoning(on: Boolean) {
+        if (!wantFull || on == reasoningOn || textCard < 0) return
+        if (on && reasoningOf(textCard, shownVersion(textCard)).isBlank()) return
+        reasoningOn = on
+        _reasoning.value = on
+        scrollVelocity = 0f
+        paintStrip(textCard, Kind.FULL)
+    }
 
     // Writing: where the text field goes, and the keyboard.
     private val _writing = MutableStateFlow(false)
@@ -481,7 +518,9 @@ class SessionScene(
         _fullScreen.value = false
         scrollVelocity = 0f
         val f = fullText; val n = normal
-        if (f != null && n != null) n.scroll = n.strip.scrollLike(f.strip, f.scroll)
+        if (f != null && n != null && !reasoningOn) n.scroll = n.strip.scrollLike(f.strip, f.scroll)
+        reasoningOn = false
+        _reasoning.value = false
     }
 
     // --- versions --------------------------------------------------------------------------------------------
@@ -632,9 +671,10 @@ class SessionScene(
             val layer = TextLayer(uploadTexture(engine, p.strip.bitmap, srgb = true), p.strip.height, p.strip.window, p.strip)
             p.strip.bitmap.recycle()
             if (p.kind == Kind.FULL) {
-                fullText?.let { engine.destroyTexture(it.texture) }
+                if (p.reasoning != reasoningOn) { engine.destroyTexture(layer.texture); continue }
+                fullText?.let { old -> for (b in bodies) b.showText(null, null, 0f, blank, sampler); engine.destroyTexture(old.texture) }
                 fullText = layer
-                normal?.let { n -> layer.scroll = layer.strip.scrollLike(n.strip, n.scroll) }
+                if (!p.reasoning) normal?.let { n -> layer.scroll = layer.strip.scrollLike(n.strip, n.scroll) }
             } else {
                 normal = layer
                 layer.scroll = (readTo[p.index] ?: 0f).coerceIn(0f, layer.maxScroll)
@@ -678,9 +718,12 @@ class SessionScene(
         val window = if (kind == Kind.FULL) CardPrint.FULL else CardPrint.BODY
         // Full screen shows the card at about the screen's pixel density, so its strip is printed that fine.
         val px = if (kind == Kind.FULL) heightPx / 1072f * FULL_FILL else 1024f / 768f
-        val markdown = textOf(k, shownVersion(k)).orEmpty()
+        val thoughts = kind == Kind.FULL && reasoningOn
+        val markdown = if (thoughts) reasoningOf(k, shownVersion(k)) else textOf(k, shownVersion(k)).orEmpty()
         val stamp = textStamp
-        stripPainter.execute { if (!closed && textCard == k) stripDone.add(Painted(k, stamp, kind, CardPrint.bodyStrip(markdown, window, px, if (kind == Kind.FULL) CardPrint.FULL_LINE else CardPrint.BODY.w))) }
+        stripPainter.execute {
+            if (!closed && textCard == k) stripDone.add(Painted(k, stamp, kind, CardPrint.bodyStrip(markdown, window, px, if (kind == Kind.FULL) CardPrint.FULL_LINE else CardPrint.BODY.w), thoughts))
+        }
     }
 
     /** The column moved to card [k] (−1 for none to read): put the text of the previous one away (remembering where it was read to). */
@@ -703,6 +746,7 @@ class SessionScene(
         normal = null; fullText = null
         normalAsked = false; fullAsked = false
         if (same) { wantFull = false; _fullScreen.value = false }
+        reasoningOn = false; _reasoning.value = false
         textCard = k
         textStamp = textStampOf(k)
         scrollVelocity = 0f; scrolling = false
@@ -749,12 +793,14 @@ class SessionScene(
         lowered.advance(dt)
         dropNow = lowered.value * worldPerPx()
         val eyeY = HOLD_Y - dropNow
-        // Arriving, the camera comes up from the floor's view of the deck to eye level with the slot.
-        val c = Motion.smooth(0.08f, 1f, arrive)
+        // Arriving, the camera follows the deck up off the floor, then comes up from the floor's view of it to eye
+        // level with the slot as it opens.
+        val c = Motion.smooth(SPREAD_FROM * 0.6f, 1f, arrive)
+        val lift = lifted()
         val tp = TableScene.PITCH * PI.toFloat() / 180
-        val ey = Motion.mix(TableScene.DIST * kotlin.math.sin(tp), eyeY, c)
+        val ey = Motion.mix(TableScene.DIST * kotlin.math.sin(tp) + lift * 0.85f, eyeY, c)
         val ez = Motion.mix(TableScene.DIST * kotlin.math.cos(tp), dist, c)
-        val ty = Motion.mix(0f, eyeY, c)
+        val ty = Motion.mix(lift, eyeY, c)
         fovCam = Motion.mix(TableScene.FOV, fovNow, c)
         camera.setProjection(fovCam.toDouble(), aspect.toDouble(), 0.05, 60.0, Camera.Fov.VERTICAL)
         camera.lookAt(0.0, ey.toDouble(), ez.toDouble(), 0.0, ty.toDouble(), 0.0, 0.0, 1.0, 0.0)
@@ -771,7 +817,13 @@ class SessionScene(
             drawing >= 0 && s < drawing -> drawing
             else -> -1
         }
-        val mix = Motion.smooth(0.1f, 0.65f, f)
+        // Closed in and still: the foreground draws the text, the card shows paper under it.
+        val ft = fullText
+        val over = ft != null && wantFull && f > 0.995f && frozenFull == null
+        overlay.update(over, ft?.strip, sx(CardPrint.FULL.u0), sy(CardPrint.FULL.v0), sx(CardPrint.FULL.u1), sy(CardPrint.FULL.v1), cardPx() / 1072f, ft?.scroll ?: 0f, ft?.height ?: 0f)
+        val mix = if (over) 2f else Motion.smooth(0.1f, 0.65f, f)
+        val has = textCard >= 0 && reasoningOf(textCard, shownVersion(textCard)).isNotBlank()
+        if (_hasReasoning.value != has) _hasReasoning.value = has
         val lo = (k - WINDOW).coerceAtLeast(0)
         val hi = (k + WINDOW + 1).coerceAtMost(n - 1)
         arriveLo = lo; arriveHi = hi
@@ -876,8 +928,8 @@ class SessionScene(
         var jr = jitter(i, 3) * 0.028f * f
         val e = arrivalOf(i)
         if (e < 1f) {
-            // From its place in the deck on the floor, back up, rising a little above its path as it goes.
-            y = Motion.mix(inDeck(i), y, e) + sin(e * PI.toFloat()) * ARC
+            // From its place in the deck lifted into the air, back up, rising a little above its path as it goes.
+            y = Motion.mix(inDeck(i) + lifted(), y, e) + sin(e * PI.toFloat()) * ARC
             z = Motion.mix(0f, z, e)
             a = Motion.mix(PI.toFloat() / 2, a, e)
             jx *= e; jr *= e
@@ -905,12 +957,13 @@ class SessionScene(
 
     private fun placeDeck(s: Float, drawn: Int) {
         deckPlace(s, drawn)
-        // Arriving, the blanks come up from the bottom of the deck on the floor.
-        val e = if (arrive >= 1f) 1f else Motion.smooth(0f, 0.5f, arrive)
+        // Arriving, the blanks come down from the bottom of the deck in the air, first of all as it opens (and
+        // last as it closes again).
+        val e = if (arrive >= 1f) 1f else Motion.smooth(0f, 0.4f, opening())
         deck.cards = if (e < 1f) squeezed(DECK_CARDS, e) else DECK_CARDS
         val thick = deck.thickness
         Matrix.setIdentityM(m, 0)
-        Matrix.translateM(m, 0, 0f, Motion.mix(thick / 2, HOLD_Y + deckAt[0] - thick / 2, e), Motion.mix(0f, deckAt[1], e))
+        Matrix.translateM(m, 0, 0f, Motion.mix(thick / 2 + lifted(), HOLD_Y + deckAt[0] - thick / 2, e), Motion.mix(0f, deckAt[1], e))
         Matrix.rotateM(m, 0, 90f, 1f, 0f, 0f)
         engine.transformManager.let { it.setTransform(it.getInstance(deck.entity), m) }
         show(deck.entity)
@@ -1062,12 +1115,19 @@ class SessionScene(
      */
     private fun arrivalOf(i: Int): Float {
         if (arrive >= 1f) return 1f
-        if (i < arriveLo) return Motion.smooth(0.02f, 0.5f, arrive)
-        if (i > arriveHi) return Motion.smooth(0.5f, 1f, arrive)
+        val a = opening()
+        if (i < arriveLo) return Motion.smooth(0.02f, 0.5f, a)
+        if (i > arriveHi) return Motion.smooth(0.5f, 1f, a)
         val span = (arriveHi - arriveLo).coerceAtLeast(1)
         val start = 0.12f + 0.43f * (i - arriveLo) / span
-        return Motion.smooth(start, start + 0.45f, arrive)
+        return Motion.smooth(start, start + 0.45f, a)
     }
+
+    /** How high the deck has lifted off the floor: all the way up by the time it starts to open. */
+    private fun lifted(): Float = LIFT * Motion.smooth(0f, LIFT_END, arrive)
+
+    /** How far the deck in the air has opened into the column, 0..1. */
+    private fun opening(): Float = ((arrive - SPREAD_FROM) / (1f - SPREAD_FROM)).coerceIn(0f, 1f)
 
     /** Cards [from]..[to], all lying flat in a tight stack, as one block. */
     private fun block(body: CardBody, from: Int, to: Int, faceDown: Boolean) {
@@ -1079,7 +1139,7 @@ class SessionScene(
         val e = arrivalOf(from)
         body.cards = if (e < 1f) squeezed(n, e) else n
         if (e < 1f) {
-            y = Motion.mix((inDeck(from) + inDeck(to)) / 2, y, e) + sin(e * PI.toFloat()) * ARC
+            y = Motion.mix((inDeck(from) + inDeck(to)) / 2 + lifted(), y, e) + sin(e * PI.toFloat()) * ARC
             z = Motion.mix(0f, z, e)
             a = Motion.mix(90f, a, e)
         }
@@ -1156,6 +1216,11 @@ class SessionScene(
         const val HIDDEN = FAN_CARDS + 0.5f
         /** How high a card rises above its straight path out of the deck. */
         const val ARC = 0.12f
+        /** How high the deck lifts off the floor before it opens (about one and a half cards), by when (of
+         *  [arrive]), and when it starts to open. */
+        const val LIFT = 1.3f
+        const val LIFT_END = 0.32f
+        const val SPREAD_FROM = 0.26f
         /** How strongly the foil of a card being written glows. */
         const val GLOW = 0.55f
         /** The fill: off to the right and below the slot (z as a share of the camera distance), aimed where the

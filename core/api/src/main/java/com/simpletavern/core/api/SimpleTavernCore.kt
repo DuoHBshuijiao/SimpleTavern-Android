@@ -759,6 +759,10 @@ class SimpleTavernCore private constructor(
         writeData { credentials.putSecret(actualId, Jsonx.encode(credential)) }
         return actualId
     }
+    /** The stored key, for the settings field to show (masked until asked, as the desktop does); none for OAuth/AWS records. */
+    suspend fun getProviderCredential(credentialId: String): String? =
+        if (credentialId.startsWith(CredentialStore.OAUTH_PREFIX) || credentialId.startsWith(CredentialStore.AWS_PREFIX)) null
+        else credentials.getSecret(credentialId)
     suspend fun hasProviderCredential(credentialId: String) =
         if (credentialId.startsWith(CredentialStore.AWS_PREFIX)) !credentials.getSecrets(setOf(credentialId), allowAws = true)[credentialId].isNullOrBlank()
         else credentials.hasSecret(credentialId)

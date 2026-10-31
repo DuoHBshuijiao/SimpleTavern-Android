@@ -30,7 +30,6 @@ import com.simpletavern.app.stage.scene.CardPrint
 import com.simpletavern.app.stage.session.InputField
 import com.simpletavern.app.stage.session.LiveSession
 import com.simpletavern.app.stage.session.Notice
-import com.simpletavern.app.stage.session.SessionHeader
 import com.simpletavern.app.stage.session.sessionDrags
 import com.simpletavern.app.stage.scene.SessionScene
 import androidx.compose.foundation.layout.WindowInsets
@@ -42,8 +41,17 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.TextFieldValue
 import com.simpletavern.app.stage.session.SessionSource
 import com.simpletavern.app.stage.scene.TableScene
-import com.simpletavern.app.stage.table.FloorIndicator
 import com.simpletavern.app.stage.table.floorDrags
+import com.simpletavern.app.stage.session.FullText
+import com.simpletavern.app.stage.session.ModelChip
+import com.simpletavern.app.stage.session.ModelChoice
+import com.simpletavern.app.stage.session.ModelPanel
+import com.simpletavern.app.stage.session.ModelSettings
+import com.simpletavern.app.stage.session.PresetInfo
+import com.simpletavern.app.stage.session.StageHeader
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.border
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -243,19 +251,34 @@ private fun StageScreen(
     var floor by remember { mutableStateOf<SessionSource.Table?>(null) }
     /** The session is going back down into its deck. */
     var leaving by remember { mutableStateOf(false) }
+    /** The app has a connection of its own for sessions that name no preset. */
+    var hasDefault by remember { mutableStateOf(false) }
     var session by remember { mutableStateOf<SessionSource.Entry?>(null) }
     var playing by remember { mutableStateOf<LiveSession?>(null) }
     var scene by remember { mutableStateOf<SessionScene?>(null) }
     val inSession = session != null
     var draft by remember { mutableStateOf(TextFieldValue(play.draft.orEmpty())) }
     var notice by remember { mutableStateOf<String?>(null) }
+    // The model panel (ModelPanel.kt): this session's choice, every preset, whether the panel is open.
+    var choice by remember { mutableStateOf<ModelChoice?>(null) }
+    var presets by remember { mutableStateOf<List<PresetInfo>>(emptyList()) }
+    var panel by remember { mutableStateOf(false) }
+    val prefs = LocalContext.current.getSharedPreferences("stage", android.content.Context.MODE_PRIVATE)
+    /** The choice made last, which new sessions (and ones that name no model) start on. */
+    fun lastChoice(): ModelChoice? = prefs.getString("model_preset", null)?.let {
+        ModelChoice(it, prefs.getString("model_name", null), prefs.getString("model_effort", null))
+    }
+    fun keepChoice(c: ModelChoice) {
+        prefs.edit().putString("model_preset", c.presetId).putString("model_name", c.model).putString("model_effort", c.effort).apply()
+    }
     val focus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
 
     /** Reads the floor again (a session played or dealt); [then] runs with it. */
     suspend fun reload(then: (SessionSource.Table) -> Unit = {}) {
-        val t = withContext(Dispatchers.IO) { SessionSource.list(core) }
+        val order = floor?.rows?.map { it.characterId }
+        val t = withContext(Dispatchers.IO) { SessionSource.list(core, order) }
         floor = t
         renderer.table.setRows(t.rows)
         then(t)
@@ -270,7 +293,7 @@ private fun StageScreen(
         renderer.leave {
             leaving = false
             p?.close()
-            if (playing === p) { playing = null; scene = null; session = null }
+            if (playing === p) { playing = null; scene = null; session = null; choice = null; panel = false }
             scope.launch { reload() }
         }
     }
@@ -279,6 +302,10 @@ private fun StageScreen(
         val p = playing ?: return
         val sc = scene ?: return
         if (draft.text.isBlank()) return
+        // Nothing to play on: the panel opens instead (the draft stays).
+        if (presets.none { it.id == choice?.presetId } && !play.fake && !hasDefault) {
+            panel = true; notice = "先选一个模型"; return
+        }
         if (!p.send(draft.text)) { notice = "上一张牌还没落定"; return }
         sc.sent()
         sc.setCards(p.cards.value)
@@ -294,13 +321,21 @@ private fun StageScreen(
         runCatching { p.load() }.onFailure { e -> notice = e.message; p.close(); return }
         if (p.cards.value.isEmpty()) { p.close(); return }
         val hue = floor?.rows?.firstOrNull { it.characterId == entry.characterId }?.hue ?: 0xFFB0526A.toInt()
+        val info = from?.let { renderer.table.backInfo(it) } ?: CardPrint.BackInfo(entry.title, entry.character, SessionSource.footerOf(entry))
         val (back, hands) = withContext(Dispatchers.Default) {
-            CardPrint.back(entry.title, hue = hue) to listOf(CardPrint.handFace("收牌"), CardPrint.handFace("停止"))
+            CardPrint.back(info, hue = hue) to listOf(CardPrint.handFace("收牌"), CardPrint.handFace("停止"))
+        }
+        // Its model: its own, else (nothing to play on otherwise) the one chosen last.
+        choice = runCatching { ModelSettings.choiceOf(core, entry.id) }.getOrNull()?.let { c ->
+            val last = lastChoice()
+            if (presets.none { it.id == c.presetId } && last != null && presets.any { it.id == last.presetId } && !hasDefault && !play.fake) {
+                runCatching { ModelSettings.apply(core, entry.id, last) }.map { last }.getOrDefault(c)
+            } else c
         }
         // Wait for the table: the session borrows its mesh, materials and lighting.
         while (renderer.table.kit == null) withFrameNanos { }
         val sc = renderer.openSession(back, hands, start, from)
-        if (sc == null) { back.recycle(); hands.forEach { it.recycle() }; p.close(); return }
+        if (sc == null) { back.recycle(); hands.forEach { it.recycle() }; p.close(); choice = null; return }
         sc.setCards(p.cards.value)
         sc.draft = draft.text
         sc.onSend = { send() }
@@ -333,6 +368,8 @@ private fun StageScreen(
         scope.launch {
             val created = runCatching { withContext(Dispatchers.IO) { core.createChat(row.characterId) } }
                 .onFailure { e -> notice = e.message ?: e.javaClass.simpleName }.getOrNull() ?: return@launch
+            // A new session plays on the model chosen last.
+            lastChoice()?.let { c -> runCatching { ModelSettings.apply(core, created.id, c) } }
             reload { fresh ->
                 val at = slotOf(created.id)
                 if (at == null) { notice = "新的一局没有开场白，牌桌上还开不了"; return@reload }
@@ -370,6 +407,8 @@ private fun StageScreen(
     LaunchedEffect(inputOut) { if (!inputOut) { focusManager.clearFocus(); keyboard?.hide() } }
 
     LaunchedEffect(Unit) {
+        hasDefault = runCatching { ModelSettings.hasDefaultConnection(core) }.getOrDefault(false)
+        presets = runCatching { ModelSettings.presets(core) }.getOrDefault(emptyList())
         reload { t ->
             t.entries.forEachIndexed { i, e -> Log.i("Stage", "session $i: ${e.messages} messages, ${e.character} / ${e.title}") }
             val first = openChat?.let { t.entries.getOrNull(it) }
@@ -422,38 +461,81 @@ private fun StageScreen(
     ) {
         AndroidView(factory = { surfaceView }, modifier = Modifier.fillMaxSize())
         EdgeGlowLayer(sweep, StagePalette.Default)
-        session?.let { entry ->
-            // The header makes way for full-screen reading, and for the input card raised over the keyboard.
-            val full by (scene?.fullScreen ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
-            // It comes in as the session finishes rising from its deck.
-            var risen by remember(entry) { mutableStateOf(false) }
-            LaunchedEffect(entry) { while (!renderer.standing) withFrameNanos { }; risen = true }
-            val alpha by androidx.compose.animation.core.animateFloatAsState(if (!risen || leaving || full || inputOut && imePx > 0) 0f else 1f, label = "header")
-            Box(Modifier.graphicsLayer { this.alpha = alpha }) { SessionHeader(entry) }
+        val full by (scene?.fullScreen ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+        // One header from the floor into the session: on the floor it names the deck at the centre, in the session
+        // the same words. It makes way for full-screen reading, and for the input card raised over the keyboard.
+        run {
+            val near by renderer.table.nearest.collectAsState()
+            val t = floor
+            val entry = session
+            val head: Pair<String, String>? = when {
+                entry != null -> entry.character.ifBlank { entry.title } to listOf(entry.title, choice?.model ?: presets.firstOrNull { it.id == choice?.presetId }?.models?.firstOrNull() ?: entry.model).filter { it.isNotBlank() }.joinToString("  ·  ")
+                t != null && near != null -> {
+                    val f = near!!
+                    val row = t.rows.getOrNull(f.row)
+                    val e = t.rowEntries.getOrNull(f.row)?.getOrNull(f.col - 1)
+                    when {
+                        row == null -> null
+                        e == null -> row.name to if (row.sessions.isEmpty()) "角色牌组  ·  点一下开第一局" else "角色牌组  ·  点一下开新的一局"
+                        else -> row.name to listOf(e.title, e.model).filter { it.isNotBlank() }.joinToString("  ·  ")
+                    }
+                }
+                else -> null
+            }
+            val alpha by androidx.compose.animation.core.animateFloatAsState(if (head == null || full || inputOut && imePx > 0) 0f else 1f, label = "header")
+            if (head != null) Box(Modifier.graphicsLayer { this.alpha = alpha }) { StageHeader(head.first, head.second) }
         }
         scene?.let { sc ->
             val writing by sc.writing.collectAsState()
             if (writing) InputField(sc, draft, { draft = it; sc.draft = it.text }, focus)
+            // Full-screen reading's text, at the screen's own resolution; and the switch to the card's reasoning.
+            FullText(sc.overlay)
+            val hasReasoning by sc.hasReasoning.collectAsState()
+            val reasoning by sc.reasoning.collectAsState()
+            if (full && hasReasoning) {
+                Row(
+                    Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for ((label, on) in listOf("正文" to false, "思考" to true)) {
+                        val picked = reasoning == on
+                        BasicText(
+                            label,
+                            style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 14.sp, color = if (picked) Color(0xFF15120F) else Color(0xFFE9E1CF)),
+                            modifier = Modifier
+                                .background(if (picked) Color(0xFFC9A354) else Color(0xCC15120F), RoundedCornerShape(18.dp))
+                                .border(1.dp, Color(0x88C9A354), RoundedCornerShape(18.dp))
+                                .clickable { sc.showReasoning(on) }
+                                .padding(horizontal = 18.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
+            // The model, at the thumb, once the session stands; hidden while reading full screen or writing over the keyboard.
+            var risen by remember(sc) { mutableStateOf(false) }
+            LaunchedEffect(sc) { while (!renderer.standing) withFrameNanos { }; risen = true }
+            if (risen && !full && !(inputOut && imePx > 0) && !panel && !leaving) {
+                ModelChip(choice, presets, onClick = { panel = true },
+                    // Right, above the hand card's top, which holds the bottom middle.
+                    modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 14.dp, bottom = 150.dp))
+            }
         }
-        notice?.let { Notice(it) }
         if (hud) {
             var quality by remember { mutableStateOf(renderer.quality) }
-            // In a session the header has the top left, so the development HUD moves to the bottom.
-            FrameHud(stats, quality, onQuality = { quality = it; renderer.apply(it) }, refresh.label, onRefresh, atBottom = inSession)
+            // The header has the top left, so the development HUD keeps to the bottom.
+            FrameHud(stats, quality, onQuality = { quality = it; renderer.apply(it) }, refresh.label, onRefresh, atBottom = true)
         }
+        val chatId = session?.id
+        if (panel && chatId != null) {
+            ModelPanel(core, chatId, choice,
+                onChoice = { c -> choice = c; keepChoice(c) },
+                onPresets = { presets = it },
+                onDismiss = { panel = false })
+        }
+        notice?.let { Notice(it) }
         if (!inSession) {
-            val focus by renderer.table.focus.collectAsState()
             val t = floor
-            val f = focus
-            if (t != null && f != null) {
-                val row = t.rows.getOrNull(f.row)
-                val entry = t.rowEntries.getOrNull(f.row)?.getOrNull(f.col - 1)
-                when {
-                    row == null -> {}
-                    entry == null -> FloorIndicator(renderer.table, row.name, if (row.sessions.isEmpty()) "角色牌组 · 点一下开第一局" else "角色牌组 · 点一下开新的一局")
-                    else -> FloorIndicator(renderer.table, row.name, listOf(entry.title, "${entry.messages} 张").joinToString("  ·  "))
-                }
-            } else if (t != null && t.rows.isEmpty()) {
+            if (t != null && t.rows.isEmpty()) {
                 BasicText(
                     "牌桌上还没有角色",
                     style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 14.sp, color = Color(0xCCE9E1CF), letterSpacing = 4.sp),

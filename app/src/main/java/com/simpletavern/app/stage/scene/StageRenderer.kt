@@ -399,9 +399,10 @@ class StageRenderer(
         // Loads the native libraries; must run before anything touches EntityManager.
         init { Utils.init() }
 
-        /** Rising from the deck takes this long (scene-spec §6), going back down this long (§18). */
-        const val ENTER_SECONDS = 1.2f
-        const val LEAVE_SECONDS = 0.6f
+        /** Rising from the deck takes this long (scene-spec §6, about 1.2 s, plus the lift into the air the author
+         *  asked to see), going back down this long (§18). */
+        const val ENTER_SECONDS = 1.5f
+        const val LEAVE_SECONDS = 0.9f
         /** How far down the session follows the back gesture before it is let go. */
         const val FOLLOW = 0.35f
     }

@@ -41,6 +41,8 @@ class StageCard(
     val thinking: Boolean,
     /** The text of every version, in order (the one showing is [markdown]). */
     val texts: List<String> = listOf(markdown),
+    /** The reasoning (thinking) of every version, in order; blank where there was none. */
+    val reasonings: List<String> = emptyList(),
 ) {
     val stamp: Int = listOf(markdown, versions, version, live, thinking, number, suit).hashCode()
     val role get() = when (suit) { Suit.USER -> ChatRole.user; Suit.CHARACTER -> ChatRole.assistant; Suit.SYSTEM -> ChatRole.system }
@@ -211,22 +213,25 @@ class LiveSession(
             val m = node.selected ?: continue
             val suit = suitOf(m.role) ?: continue
             val texts = node.candidates.map { it.content }
+            val reasonings = node.candidates.map { it.reasoningContent.orEmpty() }
             if (l != null && l.target == node.id) {
-                out += StageCard(node.id, node.id, ++number, suit, l.markdown, node.candidates.size + 1, node.candidates.size, live = true, thinking = l.thinking, texts = texts + l.markdown)
+                out += StageCard(node.id, node.id, ++number, suit, l.markdown, node.candidates.size + 1, node.candidates.size, live = true, thinking = l.thinking, texts = texts + l.markdown, reasonings = reasonings + l.reasoning)
                 continue
             }
             // The new reply's node, saved empty when it starts and filled in as it ends: the live card holds its place.
             if (l != null && node.id == slot) {
-                out += StageCard(node.id, node.id, ++number, suit, l.markdown, 1, 0, live = true, thinking = l.thinking)
+                out += StageCard(node.id, node.id, ++number, suit, l.markdown, 1, 0, live = true, thinking = l.thinking, reasonings = listOf(l.reasoning))
                 continue
             }
             if (m.content.isBlank() && m.images.isEmpty() && m.attachments.isEmpty()) continue
-            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts)
+            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts, reasonings = reasonings)
         }
-        fakeSaved.forEachIndexed { i, (suit, text) -> out += StageCard("fake-$i", null, ++number, suit, text, 1, 0, live = false, thinking = false) }
+        fakeSaved.forEachIndexed { i, (suit, text) ->
+            out += StageCard("fake-$i", null, ++number, suit, text, 1, 0, live = false, thinking = false, reasonings = listOf(if (suit == Suit.CHARACTER) FAKE_REASONING.repeat(6) else ""))
+        }
         pending?.let { (text, _) -> out += StageCard("pending", null, ++number, Suit.USER, text, 1, 0, live = false, thinking = false) }
         if (l != null && l.target == null && slot == null) {
-            out += StageCard("live", null, ++number, Suit.CHARACTER, l.markdown, 1, 0, live = true, thinking = l.thinking)
+            out += StageCard("live", null, ++number, Suit.CHARACTER, l.markdown, 1, 0, live = true, thinking = l.thinking, reasonings = listOf(l.reasoning))
         }
         _cards.value = out
     }
@@ -298,11 +303,12 @@ class LiveSession(
         fakeJob = scope.launch {
             delay(500)
             // Some reasoning first, as a thinking model streams it.
-            for (piece in FAKE_REASONING.chunked(4)) {
+            // A long chain, to see it scroll on the card as it grows.
+            for (piece in FAKE_REASONING.repeat(6).chunked(6)) {
                 val l = live ?: return@launch
                 live = l.with(reasoning = l.reasoning + piece)
                 publish()
-                delay(110)
+                delay(60)
             }
             for (piece in FAKE_REPLY.chunked(3)) {
                 val l = live ?: return@launch
