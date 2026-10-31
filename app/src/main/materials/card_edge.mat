@@ -14,7 +14,12 @@ material {
         { type : float, name : layers },
         { type : float, name : thickness },
         { type : float4, name : curl },
-        { type : float, name : curlRadius }
+        { type : float, name : curlRadius },
+        // The faint gold light of a card being written (scene-spec §16).
+        { type : float, name : glow },
+        // Oxidised with disuse (scene-spec §3), and faded into the dark, as card.mat.
+        { type : float, name : wear },
+        { type : float, name : dim }
     ]
 }
 
@@ -36,8 +41,11 @@ fragment {
         float fine = smoothstep(0.35, 0.7, fwidth(layer));
         seam = mix(seam, 0.12, fine) * step(1.5, materialParams.layers);
         float grain = fract(sin(dot(floor(uv * vec2(900.0, 1.0)), vec2(12.9898, 78.233))) * 43758.5453);
-        material.baseColor = vec4(materialParams.gold * (1.0 - 0.55 * seam) * (0.94 + 0.06 * grain), 1.0);
+        vec3 gold = mix(materialParams.gold, materialParams.gold * vec3(0.55, 0.45, 0.35), materialParams.wear);
+        float keep = 1.0 - materialParams.dim;
+        material.baseColor = vec4(gold * (1.0 - 0.55 * seam) * (0.94 + 0.06 * grain) * keep, 1.0);
         material.metallic = 1.0 - 0.6 * seam;
-        material.roughness = materialParams.roughness + 0.08 * grain;
+        material.roughness = min(1.0, materialParams.roughness + 0.08 * grain + 0.25 * materialParams.wear);
+        material.emissive = vec4(gold * (1.0 - 0.55 * seam) * materialParams.glow * keep, 0.0);
     }
 }

@@ -78,9 +78,11 @@ object CardPrint {
      * The window for full-screen reading (scene-spec §12): the card then fills the screen's height and runs off
      * both sides, so the text goes in the middle of the card that shows (the corners and their indices are off
      * screen), from just under the top frame (over where the head rule was; see card.mat) down to just above
-     * the bottom rule. It is set smaller than on the card, in the same lines (see [bodyStrip]).
+     * the bottom rule. It is set smaller than on the card, in lines [FULL_LINE] wide (see [bodyStrip]).
      */
     val FULL = Window(180f, 80f, 408, 926f)
+    /** Full-screen lines run this much wider than the card's (in card type), so their type is a size smaller. */
+    val FULL_LINE = (588 * 1.15f).toInt()
 
     private val BODY_X = BODY.x
     private val BODY_W = BODY.w
@@ -117,8 +119,9 @@ object CardPrint {
      * The art of a face, its body scrolled down [scroll] preview units (where it was last read to); without an
      * [index] it is a blank face, paper and frame only, without the head rule: the paper that card.mat lays
      * under scrolling text (the rule's foil still shows from the finish wherever there is no text window).
+     * [hint] is a line of small print under the window (how to use the card).
      */
-    fun faceArt(index: Int?, suit: Suit?, markdown: String?, scroll: Float = 0f): Bitmap {
+    fun faceArt(index: Int?, suit: Suit?, markdown: String?, scroll: Float = 0f, hint: String? = null): Bitmap {
         val (art, _, cs) = pair(finish = false)
         val g = cs.first
         paper(art)
@@ -136,6 +139,10 @@ object CardPrint {
             p.textSize = 34f; p.typeface = serif
             g.drawText(suit.glyph, 80f, 154f, p)
             g.restore()
+        }
+        if (hint != null) {
+            val p = text(ART_INK.of(CardMarkdown.Role.MUTED), 22f, serif).apply { textAlign = Paint.Align.CENTER; letterSpacing = 0.4f }
+            g.drawText(hint, 384f, 960f, p)
         }
         if (markdown.isNullOrEmpty()) return art
 
@@ -173,27 +180,40 @@ object CardPrint {
      * The whole body of a message for [window] on a transparent strip, [height] tall in preview units, for
      * scrolling: laid out as on the card and set [size] times as large.
      */
-    class Strip(val bitmap: Bitmap, val height: Float, val window: Window, private val size: Float) {
+    class Strip(val bitmap: Bitmap, val height: Float, val window: Window, private val size: Float, private val layout: StaticLayout) {
         val overflows get() = height > window.h
+        private val maxScroll get() = (height - window.h).coerceAtLeast(0f)
 
-        /** The scroll here that puts at the top of the window what [other] (the same body) has there scrolled down [scroll]. */
-        fun scrollLike(other: Strip, scroll: Float): Float = (scroll / other.size * size).coerceIn(0f, (height - window.h).coerceAtLeast(0f))
+        /**
+         * The scroll here that puts at the top of the window what [other] (the same body, maybe in other lines)
+         * has there scrolled down [scroll]: the same character, as far into its line.
+         */
+        fun scrollLike(other: Strip, scroll: Float): Float {
+            if (scroll >= other.maxScroll - 0.5f && other.maxScroll > 0f) return maxScroll
+            val o = other.layout
+            val y = scroll / other.size
+            val line = o.getLineForVertical(y.toInt())
+            val frac = ((y - o.getLineTop(line)) / (o.getLineBottom(line) - o.getLineTop(line)).coerceAtLeast(1)).coerceIn(0f, 1f)
+            val mine = layout.getLineForOffset(o.getLineStart(line))
+            val top = layout.getLineTop(mine) + frac * (layout.getLineBottom(mine) - layout.getLineTop(mine))
+            return (top * size).coerceIn(0f, maxScroll)
+        }
     }
 
     /**
-     * The body for [window] as a [Strip], printed at [pxPerUnit] (less if it would be too tall). It keeps the
-     * card's lines whatever the window, scaled to the window's width, so a narrower window (full screen) shows
-     * as many characters a line as the card, only smaller.
+     * The body for [window] as a [Strip], printed at [pxPerUnit] (less if it would be too tall). It is laid out
+     * in card type in lines [line] wide and scaled to the window's width, so a narrower window (full screen)
+     * still shows at least as many characters a line as the card, only smaller.
      */
-    fun bodyStrip(markdown: String, window: Window = BODY, pxPerUnit: Float = S): Strip {
-        val layout = bodyLayout(markdown, BODY_W)
-        val size = window.w.toFloat() / BODY_W
+    fun bodyStrip(markdown: String, window: Window = BODY, pxPerUnit: Float = S, line: Int = BODY_W): Strip {
+        val layout = bodyLayout(markdown, line)
+        val size = window.w.toFloat() / line
         val height = (layout.height * size).coerceAtLeast(1f)
         val scale = minOf(pxPerUnit, MAX_STRIP_PX / height)
         val bitmap = Bitmap.createBitmap((window.w * scale).toInt(), (height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
         val c = Canvas(bitmap).apply { scale(scale * size, scale * size) }
         CardMarkdown.Ink.with(ART_INK) { layout.draw(c) }
-        return Strip(bitmap, height, window, size)
+        return Strip(bitmap, height, window, size, layout)
     }
 
     private fun bodyLayout(markdown: String, width: Int): StaticLayout {
@@ -227,11 +247,26 @@ object CardPrint {
     /** Matte back: hue lattice, gold frames, and the deck's name set vertically in a cartouche. */
     fun back(name: String, hue: Int): Side {
         val (art, finish, cs) = pair()
-        val (g, k) = cs
+        drawBack(cs.first, cs.second, name, hue)
+        return Side(art, finish)
+    }
+
+    /**
+     * The art of a back only, [width] pixels wide: for decks lying on the floor, which show small, so many fit in
+     * memory. Every back shares one finish (the name's cartouche is matte like the rest), [back]'s.
+     */
+    fun backArt(name: String, hue: Int, width: Int): Bitmap {
+        val art = Bitmap.createBitmap(width, width * PX_H / PX_W, Bitmap.Config.ARGB_8888)
+        drawBack(Canvas(art).apply { scale(width / 768f, width / 768f) }, null, name, hue)
+        return art
+    }
+
+    /** Draws a back on the art canvas [g] and, if given, the finish canvas [k], both in preview units. */
+    private fun drawBack(g: Canvas, k: Canvas?, name: String, hue: Int) {
         g.drawRect(0f, 0f, 768f, 1072f, Paint().apply {
             shader = RadialGradient(384f, 536f, 750f, 0xFF1D1A22.toInt(), 0xFF0B0A0D.toInt(), Shader.TileMode.CLAMP)
         })
-        k.drawColor(MATTE_BACK)
+        k?.drawColor(MATTE_BACK)
 
         g.save()
         g.clipPath(Path().apply { addRoundRect(RectF(60f, 60f, 708f, 1012f), 9f, 9f, Path.Direction.CW) })
@@ -247,9 +282,9 @@ object CardPrint {
         val boxH = chars.size * pitch + 70f
         val box = RectF(384f - 70f, 536f - boxH / 2, 384f + 70f, 536f + boxH / 2)
         g.drawRoundRect(box, 70f, 70f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF100E13.toInt() })
-        k.drawRoundRect(box, 70f, 70f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = MATTE_BACK })
+        k?.drawRoundRect(box, 70f, 70f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = MATTE_BACK })
 
-        for ((c, col) in listOf(g to GOLD, k to FOIL)) {
+        for ((c, col) in listOfNotNull(g to GOLD, k?.let { it to FOIL })) {
             val st = stroke(col, 3.4f)
             c.drawRoundRect(RectF(30f, 30f, 738f, 1042f), 20f, 20f, st)
             st.strokeWidth = 1.2f; c.drawRoundRect(RectF(46f, 46f, 722f, 1026f), 12f, 12f, st)
@@ -272,7 +307,6 @@ object CardPrint {
                 c.drawText(ch, 384f, top + i * pitch - (fm.ascent + fm.descent) / 2, p)
             }
         }
-        return Side(art, finish)
     }
 
     /** Floor tile of the home grid: dark slate, faint inset rule, gold corner ticks, and the card slot. */

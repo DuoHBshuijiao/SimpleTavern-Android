@@ -91,6 +91,8 @@ class CardBody(
         }
         edge.setParameter("gold", Card.GOLD_F0[0] * 0.92f, Card.GOLD_F0[1] * 0.9f, Card.GOLD_F0[2] * 0.85f)
         edge.setParameter("roughness", 0.3f)
+        all.forEach { it.setParameter("glow", 0f); it.setParameter("dim", 0f) }
+        edge.setParameter("wear", 0f)
         this.cards = cards
         curl = Curl.FLAT
 
@@ -111,13 +113,22 @@ class CardBody(
     /** Must be called before the body is added to a scene. */
     fun print(faceSide: CardSide, backSide: CardSide, sampler: TextureSampler) {
         printFace(faceSide, sampler)
-        back.setParameter("art", backSide.art, sampler)
-        back.setParameter("finish", backSide.finish, sampler)
+        printedBack = null
+        printBack(backSide, sampler)
         // Every sampler must be bound; the scrolling-text ones only matter while showText is on.
-        for ((mi, side) in listOf(face to faceSide, back to backSide)) {
-            for (name in listOf("blank", "text", "text2")) mi.setParameter(name, side.art, sampler)
-        }
+        for (name in listOf("blank", "text", "text2")) face.setParameter(name, faceSide.art, sampler)
     }
+
+    /** Changes only the back (a deck on the floor given another session's). */
+    fun printBack(side: CardSide, sampler: TextureSampler) {
+        if (side === printedBack) return
+        printedBack = side
+        back.setParameter("art", side.art, sampler)
+        back.setParameter("finish", side.finish, sampler)
+        for (name in listOf("blank", "text", "text2")) back.setParameter(name, side.art, sampler)
+    }
+
+    private var printedBack: CardSide? = null
 
     /**
      * Shows scrolling text on the face (see card.mat): [first] in its window, crossfading by [mix] to [second];
@@ -168,6 +179,30 @@ class CardBody(
     }
 
     private var printedFace: CardSide? = null
+
+    /** How strongly the foil and the gilt edge glow (a card being written); 0 for none. */
+    var glow = 0f
+        set(value) {
+            if (field == value) return
+            field = value
+            all.forEach { it.setParameter("glow", value) }
+        }
+
+    /** How oxidised its gilt is (scene-spec §3: a deck not played for a long while), 0 bright to 1. */
+    var wear = 0f
+        set(value) {
+            if (field == value) return
+            field = value
+            all.forEach { it.setParameter("wear", value) }
+        }
+
+    /** How far it has faded into the dark, 0 lit to 1 black. */
+    var dim = 0f
+        set(value) {
+            if (field == value) return
+            field = value
+            all.forEach { it.setParameter("dim", value) }
+        }
 
     /** Whether it throws a shadow on what is behind it. */
     var castsShadow = true

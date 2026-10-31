@@ -9,10 +9,9 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,7 +20,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -29,13 +27,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.simpletavern.app.StApplication
 import com.simpletavern.app.stage.scene.CardPrint
+import com.simpletavern.app.stage.session.InputField
+import com.simpletavern.app.stage.session.LiveSession
+import com.simpletavern.app.stage.session.Notice
 import com.simpletavern.app.stage.session.SessionHeader
-import com.simpletavern.app.stage.session.SessionPicker
+import com.simpletavern.app.stage.session.sessionDrags
+import com.simpletavern.app.stage.scene.SessionScene
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.TextFieldValue
 import com.simpletavern.app.stage.session.SessionSource
+import com.simpletavern.app.stage.scene.TableScene
+import com.simpletavern.app.stage.table.FloorIndicator
+import com.simpletavern.app.stage.table.floorDrags
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -68,9 +79,12 @@ import com.simpletavern.app.stage.scene.StageRenderer
  *
  * Intent extras, for reproducible screenshots: `time` (float, freezes the scene clock), `energy`
  * (float 0..1, the generating mood), `sweep` (float, seconds since the edge sweep started), `hud` (boolean),
- * `shadows` (a [Quality.Shadows] name), `face` (a [FaceSamples] name for the top card), `chat` and `pos`
- * (open a session and freeze its reading position; with `live` true it opens there and stays movable, for
- * driving it with `adb shell input`).
+ * `shadows` (a [Quality.Shadows] name), `chat` (raise the n-th session, newest first, from its deck; `enterAt`
+ * freezes how far it has risen, 0..1), `pos` (with `chat`: open it standing, its reading position frozen
+ * there; with `live` true it opens there and stays movable, for
+ * driving it with `adb shell input`; past the newest card it shows the input card being drawn), `draft` (text on
+ * the input card), `fakeReply` (boolean: sending streams a canned reply and saves nothing, for the emulator,
+ * which has no API key), `swing` (a version swipe frozen that far through, 0..1; negative swipes right).
  */
 class StageActivity : ComponentActivity() {
     private lateinit var renderer: StageRenderer
@@ -87,12 +101,17 @@ class StageActivity : ComponentActivity() {
         val openChat = if (intent.hasExtra(EXTRA_CHAT)) intent.getIntExtra(EXTRA_CHAT, 0) else null
         val openPos = if (intent.hasExtra(EXTRA_POS)) intent.getFloatExtra(EXTRA_POS, 0f) else null
         val live = intent.getBooleanExtra(EXTRA_LIVE, false)
+        val play = Play(
+            intent.getStringExtra(EXTRA_DRAFT), intent.getBooleanExtra(EXTRA_FAKE, false),
+            if (intent.hasExtra(EXTRA_SWING)) intent.getFloatExtra(EXTRA_SWING, 0f) else null,
+        )
         val openScroll = if (intent.hasExtra(EXTRA_SCROLL)) intent.getFloatExtra(EXTRA_SCROLL, 0f) else null
         val openFull = if (intent.hasExtra(EXTRA_FULL)) intent.getFloatExtra(EXTRA_FULL, 1f) else null
         val hud = intent.getBooleanExtra(EXTRA_HUD, BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "profile")
 
         surfaceView = SurfaceView(this)
-        renderer = StageRenderer(this, surfaceView, clock, fixedEnergy, FaceSamples.named(intent.getStringExtra(EXTRA_FACE)))
+        renderer = StageRenderer(this, surfaceView, clock, fixedEnergy)
+        if (intent.hasExtra(EXTRA_ENTER)) renderer.fixedArrive = intent.getFloatExtra(EXTRA_ENTER, 1f)
         renderer.backdrop.setPalette(StagePalette.Default.toRgb())
         if (BuildConfig.DEBUG && intent.hasExtra(EXTRA_LOOK)) {
             renderer.showEnvironment()
@@ -106,7 +125,7 @@ class StageActivity : ComponentActivity() {
         var refresh = RefreshRequest.entries.firstOrNull { it.name == prefs.getString(KEY_REFRESH, null) } ?: RefreshRequest.MODE
         setContent {
             var shown by remember { mutableStateOf(refresh) }
-            StageScreen(surfaceView, renderer, fixedSweep, hud, shown, openChat, openPos, live, openScroll, openFull) {
+            StageScreen(surfaceView, renderer, fixedSweep, hud, shown, openChat, openPos, live, play, openScroll, openFull) {
                 refresh = RefreshRequest.entries[(refresh.ordinal + 1) % RefreshRequest.entries.size]
                 prefs.edit().putString(KEY_REFRESH, refresh.name).apply()
                 requestRefreshRate(refresh)
@@ -154,17 +173,26 @@ class StageActivity : ComponentActivity() {
         /** Debug: float[2] yaw, pitch; shows the environment as the sky and points the camera there. */
         const val EXTRA_LOOK = "look"
         const val EXTRA_SHADOWS = "shadows"
-        const val EXTRA_FACE = "face"
+        const val EXTRA_ENTER = "enterAt"
         /** Screenshots: open the n-th session of the list (int), and freeze its reading position (float). */
         const val EXTRA_CHAT = "chat"
         const val EXTRA_POS = "pos"
         const val EXTRA_LIVE = "live"
+        const val EXTRA_DRAFT = "draft"
+        const val EXTRA_FAKE = "fakeReply"
+        const val EXTRA_SWING = "swing"
         const val EXTRA_SCROLL = "scroll"
         const val EXTRA_FULL = "fullAt"
         private const val PREFS = "stage"
         private const val KEY_REFRESH = "refresh_request"
     }
 }
+
+/**
+ * Screenshot and emulator switches for playing: a [draft] on the input card, a [fake] reply, and a version
+ * swipe frozen [swing] of the way through (negative: to the right).
+ */
+private class Play(val draft: String?, val fake: Boolean, val swing: Float?)
 
 /** How the stage asks for a high refresh rate; see [StageActivity.requestRefreshRate]. */
 enum class RefreshRequest(val label: String) {
@@ -187,6 +215,7 @@ private fun StageScreen(
     openChat: Int?,
     pos: Float?,
     live: Boolean,
+    play: Play,
     /** Screenshots: the text scroll of the card being read, in preview units, and how far full screen has closed in. */
     scroll: Float?,
     fullAt: Float?,
@@ -211,43 +240,158 @@ private fun StageScreen(
 
     val core = (LocalContext.current.applicationContext as StApplication).core
     val scope = rememberCoroutineScope()
-    var entries by remember { mutableStateOf<List<SessionSource.Entry>?>(null) }
-    var picking by remember { mutableStateOf(false) }
+    var floor by remember { mutableStateOf<SessionSource.Table?>(null) }
+    /** The session is going back down into its deck. */
+    var leaving by remember { mutableStateOf(false) }
     var session by remember { mutableStateOf<SessionSource.Entry?>(null) }
+    var playing by remember { mutableStateOf<LiveSession?>(null) }
+    var scene by remember { mutableStateOf<SessionScene?>(null) }
     val inSession = session != null
-    fun collect() { renderer.closeSession(); session = null; picking = true }
+    var draft by remember { mutableStateOf(TextFieldValue(play.draft.orEmpty())) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    val focus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
 
-    suspend fun open(entry: SessionSource.Entry, start: Float?) {
-        val messages = withContext(Dispatchers.IO) { SessionSource.messages(core, entry.id) }
-        if (messages.isEmpty()) return
-        val (back, hand) = withContext(Dispatchers.Default) { CardPrint.back(entry.title, hue = 0xFFB0526A.toInt()) to CardPrint.handFace("收牌") }
+    /** Reads the floor again (a session played or dealt); [then] runs with it. */
+    suspend fun reload(then: (SessionSource.Table) -> Unit = {}) {
+        val t = withContext(Dispatchers.IO) { SessionSource.list(core) }
+        floor = t
+        renderer.table.setRows(t.rows)
+        then(t)
+    }
+
+    /** Puts the session away: it goes back down into its deck, then the floor is read again. */
+    fun collect() {
+        focusManager.clearFocus()
+        val p = playing
+        renderer.generating = false
+        leaving = true
+        renderer.leave {
+            leaving = false
+            p?.close()
+            if (playing === p) { playing = null; scene = null; session = null }
+            scope.launch { reload() }
+        }
+    }
+
+    fun send() {
+        val p = playing ?: return
+        val sc = scene ?: return
+        if (draft.text.isBlank()) return
+        if (!p.send(draft.text)) { notice = "上一张牌还没落定"; return }
+        sc.sent()
+        sc.setCards(p.cards.value)
+        draft = TextFieldValue("")
+        focusManager.clearFocus()
+        keyboard?.hide()
+    }
+
+    /** Opens [entry]: risen from its deck at [from] on the floor, or (none) standing at once. */
+    suspend fun open(entry: SessionSource.Entry, start: Float?, from: TableScene.Slot?) {
+        if (session != null) return
+        val p = LiveSession(core, entry.id, fake = play.fake)
+        runCatching { p.load() }.onFailure { e -> notice = e.message; p.close(); return }
+        if (p.cards.value.isEmpty()) { p.close(); return }
+        val hue = floor?.rows?.firstOrNull { it.characterId == entry.characterId }?.hue ?: 0xFFB0526A.toInt()
+        val (back, hands) = withContext(Dispatchers.Default) {
+            CardPrint.back(entry.title, hue = hue) to listOf(CardPrint.handFace("收牌"), CardPrint.handFace("停止"))
+        }
         // Wait for the table: the session borrows its mesh, materials and lighting.
         while (renderer.table.kit == null) withFrameNanos { }
-        val opened = renderer.openSession(
-            messages.size, back, hand, start,
-            paint = { i, scroll -> messages[i].let { CardPrint.faceArt(it.number, it.suit, it.markdown, scroll) } },
-            strip = { i, window, px -> CardPrint.bodyStrip(messages[i].markdown, window, px) },
-        )
-        if (!opened) { back.recycle(); hand.recycle(); return }
-        if (start != null && pos != null && !live) renderer.session?.frozen = pos
-        if (start != null) renderer.session?.frozenScroll = scroll
-        if (start != null && fullAt != null) renderer.session?.let { it.frozenFull = fullAt; it.toggleFull() }
+        val sc = renderer.openSession(back, hands, start, from)
+        if (sc == null) { back.recycle(); hands.forEach { it.recycle() }; p.close(); return }
+        sc.setCards(p.cards.value)
+        sc.draft = draft.text
+        sc.onSend = { send() }
+        if (start != null && pos != null && !live) sc.frozen = pos
+        if (start != null) sc.frozenScroll = scroll
+        if (start != null && fullAt != null) { sc.frozenFull = fullAt; sc.toggleFull() }
+        sc.frozenSwing = play.swing
+        playing = p; scene = sc
         session = entry
-        picking = false
     }
+
+    /** The slot of session [id] on the floor. */
+    fun slotOf(id: String): TableScene.Slot? {
+        val t = floor ?: return null
+        t.rowEntries.forEachIndexed { r, list -> list.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { return TableScene.Slot(it + 1, r) } }
+        return null
+    }
+
+    /** A tap on the deck at [slot]: a session opens, the character's deck deals a new one; any other slides over. */
+    fun tapDeck(slot: TableScene.Slot) {
+        val t = floor ?: return
+        if (session != null) return
+        if (renderer.table.focus.value != slot) { renderer.table.slideTo(slot); return }
+        if (slot.col >= 1) {
+            t.rowEntries.getOrNull(slot.row)?.getOrNull(slot.col - 1)?.let { e -> scope.launch { open(e, null, slot) } }
+            return
+        }
+        // The character's deck: a new session, pushed into column B, then raised from there.
+        val row = t.rows.getOrNull(slot.row) ?: return
+        scope.launch {
+            val created = runCatching { withContext(Dispatchers.IO) { core.createChat(row.characterId) } }
+                .onFailure { e -> notice = e.message ?: e.javaClass.simpleName }.getOrNull() ?: return@launch
+            reload { fresh ->
+                val at = slotOf(created.id)
+                if (at == null) { notice = "新的一局没有开场白，牌桌上还开不了"; return@reload }
+                renderer.table.pushed(at.row)
+                renderer.table.slideTo(at)
+                scope.launch {
+                    while (!renderer.table.pushDone || renderer.table.focus.value != at) withFrameNanos { }
+                    fresh.rowEntries[at.row].getOrNull(at.col - 1)?.let { open(it, null, at) }
+                }
+            }
+        }
+    }
+
+    // The session as it plays: its cards, whether a reply is being written, and what went wrong.
+    LaunchedEffect(playing, scene) {
+        val p = playing ?: return@LaunchedEffect
+        val sc = scene ?: return@LaunchedEffect
+        launch { p.cards.collect { sc.setCards(it) } }
+        launch {
+            var was = false
+            p.generating.collect { g ->
+                sc.generating = g
+                renderer.generating = g
+                if (g && !was) sweeps++
+                was = g
+            }
+        }
+        p.notices.collect { notice = it }
+    }
+    LaunchedEffect(notice) { if (notice != null) { kotlinx.coroutines.delay(5000); notice = null } }
+    // The keyboard: the camera lowers for it while the input card is out, and it goes when the card does.
+    val imePx = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(imePx, scene) { scene?.keyboard(imePx.toFloat()) }
+    val inputOut by (scene?.inputOut ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+    LaunchedEffect(inputOut) { if (!inputOut) { focusManager.clearFocus(); keyboard?.hide() } }
 
     LaunchedEffect(Unit) {
-        val list = withContext(Dispatchers.IO) { SessionSource.list(core) }
-        entries = list
-        list.forEachIndexed { i, e -> Log.i("Stage", "session $i: ${e.messages} messages, ${e.character} / ${e.title}") }
-        openChat?.let { n -> list.getOrNull(n)?.let { open(it, pos) } }
+        reload { t ->
+            t.entries.forEachIndexed { i, e -> Log.i("Stage", "session $i: ${e.messages} messages, ${e.character} / ${e.title}") }
+            val first = openChat?.let { t.entries.getOrNull(it) }
+            first?.let { e -> slotOf(e.id)?.let(renderer.table::jump) }
+            if (first != null) scope.launch { open(first, pos, if (pos != null) null else slotOf(first.id)) }
+        }
     }
 
-    BackHandler(enabled = inSession || picking) {
-        when {
-            renderer.session?.backFromFull() == true -> {}
-            inSession -> collect()
-            else -> picking = false
+    // Back: out of full-screen reading, then the input card back on the deck, then the session put away; that
+    // last one follows the finger (predictive back), and goes back down only once it is let go.
+    PredictiveBackHandler(enabled = inSession) { progress ->
+        val sc = scene
+        val putsAway = sc != null && !sc.backPending
+        try {
+            progress.collect { e -> if (putsAway && renderer.standing) renderer.leaveFollow(e.progress) }
+            when {
+                sc?.back() == true -> {}
+                else -> collect()
+            }
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            if (putsAway) renderer.leaveCancel()
+            throw c
         }
     }
 
@@ -256,84 +400,66 @@ private fun StageScreen(
             .fillMaxSize()
             .pointerInput(inSession) {
                 if (inSession) {
-                    // The hand card 「收牌」 puts the session away, like the back gesture; a double tap on the card being
-                    // read opens it full screen, and closes it again.
+                    // The hand card puts the session away like the back gesture (「收牌」), or stops the reply being
+                    // written (「停止」); a double tap on the card being read opens it full screen, and closes it again.
                     detectTapGestures(
-                        onTap = { p -> if (renderer.session?.handHit(p.x, p.y) == true) collect() },
-                        onDoubleTap = { p -> renderer.session?.let { if (it.cardHit(p.x, p.y)) it.toggleFull() } },
+                        onTap = { p ->
+                            if (renderer.standing && scene?.handHit(p.x, p.y) == true) {
+                                if (playing?.generating?.value == true) playing?.stop() else collect()
+                            }
+                        },
+                        onDoubleTap = { p -> scene?.let { if (renderer.standing && it.cardHit(p.x, p.y)) it.toggleFull() } },
                     )
-                    return@pointerInput
                 }
-                detectTapGestures(
-                    onTap = {
-                        generating = !generating
-                        renderer.generating = generating
-                        if (generating) sweeps++
-                    },
-                    onDoubleTap = { renderer.table.flipOver() },
-                    onLongPress = { renderer.replay() },
-                )
             }
             .pointerInput(inSession) {
                 if (inSession) {
-                    // On the body of the card being read, the finger scrolls its text; anywhere else it moves the
-                    // column, which follows the finger and is flung on release.
-                    val velocity = VelocityTracker()
-                    var text = false
-                    detectVerticalDragGestures(
-                        onDragStart = { p ->
-                            velocity.resetTracking()
-                            val s = renderer.session
-                            text = s?.textHit(p.x, p.y) == true
-                            if (text) s?.textDragStart() else s?.dragStart()
-                        },
-                        onDragEnd = {
-                            val vy = velocity.calculateVelocity().y
-                            if (text) renderer.session?.textRelease(vy) else renderer.session?.release(vy)
-                        },
-                        onDragCancel = { if (text) renderer.session?.textRelease(0f) else renderer.session?.release(0f) },
-                    ) { change, dy ->
-                        change.consume()
-                        velocity.addPosition(change.uptimeMillis, change.position)
-                        if (text) renderer.session?.textDragBy(dy) else renderer.session?.dragBy(dy)
-                    }
+                    sessionDrags({ scene }) { index, to -> playing?.swipe(index, to) == true }
                 } else {
-                    detectDragGestures(
-                        onDragEnd = { renderer.table.release() },
-                        onDragCancel = { renderer.table.release() },
-                    ) { change, amount ->
-                        change.consume()
-                        renderer.table.dragBy(amount.x, amount.y, size.width.toFloat())
-                    }
+                    floorDrags({ renderer.table }) { slot -> tapDeck(slot) }
                 }
             },
     ) {
         AndroidView(factory = { surfaceView }, modifier = Modifier.fillMaxSize())
         EdgeGlowLayer(sweep, StagePalette.Default)
         session?.let { entry ->
-            // The header makes way for full-screen reading.
-            val full by (renderer.session?.fullScreen ?: kotlinx.coroutines.flow.MutableStateFlow(false)).collectAsState()
-            val alpha by androidx.compose.animation.core.animateFloatAsState(if (full) 0f else 1f, label = "header")
+            // The header makes way for full-screen reading, and for the input card raised over the keyboard.
+            val full by (scene?.fullScreen ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+            // It comes in as the session finishes rising from its deck.
+            var risen by remember(entry) { mutableStateOf(false) }
+            LaunchedEffect(entry) { while (!renderer.standing) withFrameNanos { }; risen = true }
+            val alpha by androidx.compose.animation.core.animateFloatAsState(if (!risen || leaving || full || inputOut && imePx > 0) 0f else 1f, label = "header")
             Box(Modifier.graphicsLayer { this.alpha = alpha }) { SessionHeader(entry) }
         }
+        scene?.let { sc ->
+            val writing by sc.writing.collectAsState()
+            if (writing) InputField(sc, draft, { draft = it; sc.draft = it.text }, focus)
+        }
+        notice?.let { Notice(it) }
         if (hud) {
             var quality by remember { mutableStateOf(renderer.quality) }
             // In a session the header has the top left, so the development HUD moves to the bottom.
             FrameHud(stats, quality, onQuality = { quality = it; renderer.apply(it) }, refresh.label, onRefresh, atBottom = inSession)
         }
-        if (!inSession && !picking) {
-            BasicText(
-                "牌局",
-                style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 14.sp, color = Color(0xCCE9E1CF), letterSpacing = 4.sp),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 28.dp)
-                    .background(Color(0x55000000), RoundedCornerShape(16.dp))
-                    .clickable { picking = true }
-                    .padding(horizontal = 22.dp, vertical = 8.dp),
-            )
+        if (!inSession) {
+            val focus by renderer.table.focus.collectAsState()
+            val t = floor
+            val f = focus
+            if (t != null && f != null) {
+                val row = t.rows.getOrNull(f.row)
+                val entry = t.rowEntries.getOrNull(f.row)?.getOrNull(f.col - 1)
+                when {
+                    row == null -> {}
+                    entry == null -> FloorIndicator(renderer.table, row.name, if (row.sessions.isEmpty()) "角色牌组 · 点一下开第一局" else "角色牌组 · 点一下开新的一局")
+                    else -> FloorIndicator(renderer.table, row.name, listOf(entry.title, "${entry.messages} 张").joinToString("  ·  "))
+                }
+            } else if (t != null && t.rows.isEmpty()) {
+                BasicText(
+                    "牌桌上还没有角色",
+                    style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 14.sp, color = Color(0xCCE9E1CF), letterSpacing = 4.sp),
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
         }
-        if (picking) SessionPicker(entries, onPick = { e -> scope.launch { open(e, null) } }, onDismiss = { picking = false })
     }
 }

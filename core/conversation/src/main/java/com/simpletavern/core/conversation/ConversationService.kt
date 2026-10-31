@@ -858,6 +858,8 @@ class ConversationService(
     }
 
     private fun safeError(e: Throwable, provider: ProviderConfig?): String {
+        // The player only sees the exception's class; the log keeps where it came from.
+        if (e !is StError) android.util.Log.w("Conversation", "generation failed", e)
         val message = if (e is StError) e.message else "generation failed (${e.javaClass.simpleName})"
         return provider?.redact(message) ?: message
     }

@@ -95,7 +95,12 @@ fun FrameHud(
                 ),
                 style = style,
             )
-            Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            // In a session the hand card holds the bottom middle, so the switches stack up at the left.
+            val switches: @Composable (@Composable () -> Unit) -> Unit = { content ->
+                if (atBottom) Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
+                else Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) { content() }
+            }
+            switches {
                 val q = quality
                 Switch("MSAA " + if (q.msaa) "开" else "关", style) { onQuality(q.copy(msaa = !q.msaa)) }
                 Switch("辉光 " + if (q.bloom) "开" else "关", style) { onQuality(q.copy(bloom = !q.bloom)) }

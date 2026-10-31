@@ -74,7 +74,7 @@ internal object ProviderCatalog {
         var specificity = -1
         for (entry in data.providers) for (template in listOfNotNull(entry.baseUrlTemplate) + entry.protocolPaths.values) {
             if (matches(template, target)) {
-                val score = URI(template.replace(Regex("\\{[A-Za-z0-9_]+}"), "zzplaceholderzz")).path.length
+                val score = URI(template.replace(Regex("\\{[A-Za-z0-9_]+\\}"), "zzplaceholderzz")).path.length
                 if (score > specificity) { best = entry; specificity = score }
             }
         }
@@ -82,7 +82,7 @@ internal object ProviderCatalog {
     }
 
     private fun matches(template: String, target: URI): Boolean {
-        val marked = template.replace(Regex("\\{[A-Za-z0-9_]+}"), "zzplaceholderzz")
+        val marked = template.replace(Regex("\\{[A-Za-z0-9_]+\\}"), "zzplaceholderzz")
         val uri = runCatching { URI(marked) }.getOrNull() ?: return false
         fun port(value: URI) = if (value.port != -1) value.port else if (value.scheme == "https") 443 else 80
         if (uri.scheme != target.scheme || port(uri) != port(target)) return false

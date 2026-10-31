@@ -1,0 +1,352 @@
+package com.simpletavern.app.stage.session
+
+import android.os.SystemClock
+import com.simpletavern.app.stage.scene.CardPrint.Suit
+import com.simpletavern.core.api.SimpleTavernCore
+import com.simpletavern.core.model.ChatRole
+import com.simpletavern.core.model.MessageNode
+import com.simpletavern.core.model.StError
+import com.simpletavern.core.model.StreamEvent
+import com.simpletavern.core.model.TaskKind
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * One card of the column as the scene prints it: a message, or the reply being written.
+ * [stamp] changes whenever anything printed on it does.
+ */
+class StageCard(
+    /** The message node, or "pending" (sent, not saved yet) or "live" (a new reply being written). */
+    val key: String,
+    val nodeId: String?,
+    /** Its number among the cards, from 1. */
+    val number: Int,
+    val suit: Suit,
+    val markdown: String,
+    /** Versions of this message (a reply being redrawn counts its new one) and which one shows. */
+    val versions: Int,
+    val version: Int,
+    /** The model is writing it now. */
+    val live: Boolean,
+    /** Live and still thinking: no answer written yet ([markdown] is then the reasoning so far, if any). */
+    val thinking: Boolean,
+    /** The text of every version, in order (the one showing is [markdown]). */
+    val texts: List<String> = listOf(markdown),
+) {
+    val stamp: Int = listOf(markdown, versions, version, live, thinking, number, suit).hashCode()
+    val role get() = when (suit) { Suit.USER -> ChatRole.user; Suit.CHARACTER -> ChatRole.assistant; Suit.SYSTEM -> ChatRole.system }
+}
+
+/**
+ * A session being played on the stage (dev-plan stage 3): every message, oldest first, kept current while the
+ * player writes and the model replies, plus the reply being streamed. All of the session is read once
+ * (`pageMessages` pages oldest first); after that only its newest end changes, so `observeMessages` watches the
+ * newest [TAIL] nodes and they are merged in by node id.
+ *
+ * With [fake] (screenshots on the emulator, which has no API key) nothing is sent: a canned reply is streamed
+ * locally and nothing is written to the database.
+ */
+class LiveSession(
+    private val core: SimpleTavernCore,
+    val chatId: String,
+    private val fake: Boolean = false,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var nodes: List<MessageNode> = emptyList()
+    private var isGroup = false
+
+    private val _cards = MutableStateFlow<List<StageCard>>(emptyList())
+    val cards: StateFlow<List<StageCard>> = _cards
+    private val _generating = MutableStateFlow(false)
+    /** A reply is being written (from sending until it is saved, stopped or failed). */
+    val generating: StateFlow<Boolean> = _generating
+    private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    /** Things to tell the player: errors, mostly. */
+    val notices: SharedFlow<String> = _notices
+
+    /**
+     * The reply being written: its text so far, its reasoning so far, and the node it is a new version of (null
+     * for a new message). [after] is the newest node when it was asked for: the backend saves a new reply's node
+     * (empty) as it starts, and the first assistant node after that is the one this card stands for, so the
+     * card holds that node's place in the column and the saved reply takes over the same place. [savedAs] is
+     * the candidate the backend saved it as, once done: the live card stays until that candidate shows up with
+     * its text, so the card never blinks out in between.
+     */
+    private class Live(
+        val text: String,
+        val reasoning: String,
+        val target: String?,
+        val after: String?,
+        val savedAs: String? = null,
+        val doneAt: Long = 0L,
+    ) {
+        val thinking get() = text.isEmpty()
+        /** What the card shows: the answer, or while there is none the reasoning, set as a quote. */
+        val markdown get() = text.ifEmpty {
+            if (reasoning.isBlank()) "" else "*思考中*\n\n" + reasoning.trim().lines().joinToString("\n") { if (it.isBlank()) ">" else "> $it" }
+        }
+        fun with(text: String = this.text, reasoning: String = this.reasoning) = Live(text, reasoning, target, after, savedAs, doneAt)
+    }
+    private var live: Live? = null
+    /** Sent and not yet saved: the text, and the newest node when it was sent. */
+    private var pending: Pair<String, String?>? = null
+    private var taskId: String? = null
+    /** The last generation task seen, to ask why it failed when it ends without saying. */
+    private var lastTask: String? = null
+    private var errorShown = false
+    /** Candidates saved by replies finished in this visit (a group turn's earlier speakers), never a live slot. */
+    private val finished = HashSet<String>()
+
+    suspend fun load() {
+        isGroup = runCatching { core.getChat(chatId).isGroup }.getOrDefault(false)
+        nodes = buildList {
+            var offset = 0
+            while (true) {
+                val page = core.pageMessages(chatId, PAGE, offset)
+                addAll(page)
+                if (page.size < PAGE) break
+                offset += PAGE
+            }
+        }
+        publish()
+        if (fake) return
+        scope.launch {
+            // Newest first; merged at the newest end.
+            core.observeMessages(chatId, limit = TAIL).collect { tail -> merge(tail.asReversed()) }
+        }
+        scope.launch { core.observeActiveTasks().collect { tasks ->
+            val task = tasks.firstOrNull { it.chatId == chatId && (it.kind == TaskKind.CHAT_GENERATION || it.kind == TaskKind.GROUP_GENERATION) }
+            taskId = task?.id
+            if (task != null) lastTask = task.id
+            refreshGenerating()
+        } }
+        listen()
+    }
+
+    /** Streams deltas into the live card. Events replayed right after subscribing are history, so their errors stay quiet. */
+    private fun listen() {
+        val subscribedAt = SystemClock.elapsedRealtime()
+        scope.launch {
+            core.observeGeneration(chatId).collect { ev ->
+                val history = SystemClock.elapsedRealtime() - subscribedAt < 400
+                if (!history) android.util.Log.i("Stage", "generation event ${ev::class.simpleName}" + if (ev is StreamEvent.Done) " ok=${ev.ok}" else "")
+                when (ev) {
+                    is StreamEvent.Delta -> {
+                        // Joined mid-reply (the session opened while it was written): it stands for the newest node.
+                        val base = live ?: Live("", "", null, null)
+                        live = when {
+                            !ev.reasoning -> base.with(text = base.text + ev.text)
+                            base.text.isEmpty() -> base.with(reasoning = base.reasoning + ev.text)
+                            else -> base
+                        }
+                    }
+                    is StreamEvent.Done -> {
+                        ev.assistantMessageId?.let { finished += it }
+                        live = when {
+                            // The next speaker of a group turn: a new card after the one just saved.
+                            ev.continuation -> live?.let { Live("", "", null, nodes.lastOrNull()?.id) }
+                            live == null -> null
+                            ev.ok || live!!.text.isNotEmpty() -> live!!.let { Live(it.text, it.reasoning, it.target, it.after, ev.assistantMessageId, SystemClock.elapsedRealtime()) }
+                            else -> null
+                        }
+                        // Failed without an error event (stopped, interrupted): say why if the task knows.
+                        if (!ev.ok && !ev.continuation && !history && !errorShown) lastTask?.let { id ->
+                            launch { runCatching { core.getTask(id) }.getOrNull()?.errorMessage?.let { _notices.tryEmit(it) } }
+                        }
+                        errorShown = false
+                    }
+                    is StreamEvent.Error -> {
+                        live = null
+                        if (!history) { _notices.tryEmit(ev.message); errorShown = true }
+                    }
+                    else -> return@collect
+                }
+                refreshGenerating()
+                publish()
+            }
+        }
+    }
+
+    private fun merge(tail: List<MessageNode>) {
+        if (tail.isEmpty()) return
+        val at = nodes.indexOfFirst { it.id == tail.first().id }
+        nodes = when {
+            at >= 0 -> nodes.subList(0, at) + tail
+            // More new nodes than the tail holds, or the session was rewritten: read it all again.
+            nodes.size > tail.size -> { scope.launch { load() }; return }
+            else -> tail
+        }
+        publish()
+    }
+
+    private fun refreshGenerating() {
+        _generating.value = taskId != null || live?.let { it.savedAs == null } == true || (fake && live != null)
+    }
+
+    private fun publish() {
+        val lv = live
+        // The live reply is saved: drop it once its candidate has its text (or after a while, whatever happened).
+        if (lv?.savedAs != null) {
+            val saved = nodes.any { n -> n.candidates.any { it.id == lv.savedAs && it.content.isNotBlank() } }
+            if (saved || SystemClock.elapsedRealtime() - lv.doneAt > 3000) live = null
+        }
+        pending?.let { (_, before) ->
+            val start = nodes.indexOfFirst { it.id == before } + 1
+            if (nodes.drop(start).any { it.selected?.role == ChatRole.user }) pending = null
+        }
+        val out = ArrayList<StageCard>(nodes.size + 2)
+        var number = 0
+        val l = live
+        val slot = l?.takeIf { it.target == null }?.let { slotOf(it) }
+        for (node in nodes) {
+            val m = node.selected ?: continue
+            val suit = suitOf(m.role) ?: continue
+            val texts = node.candidates.map { it.content }
+            if (l != null && l.target == node.id) {
+                out += StageCard(node.id, node.id, ++number, suit, l.markdown, node.candidates.size + 1, node.candidates.size, live = true, thinking = l.thinking, texts = texts + l.markdown)
+                continue
+            }
+            // The new reply's node, saved empty when it starts and filled in as it ends: the live card holds its place.
+            if (l != null && node.id == slot) {
+                out += StageCard(node.id, node.id, ++number, suit, l.markdown, 1, 0, live = true, thinking = l.thinking)
+                continue
+            }
+            if (m.content.isBlank() && m.images.isEmpty() && m.attachments.isEmpty()) continue
+            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts)
+        }
+        fakeSaved.forEachIndexed { i, (suit, text) -> out += StageCard("fake-$i", null, ++number, suit, text, 1, 0, live = false, thinking = false) }
+        pending?.let { (text, _) -> out += StageCard("pending", null, ++number, Suit.USER, text, 1, 0, live = false, thinking = false) }
+        if (l != null && l.target == null && slot == null) {
+            out += StageCard("live", null, ++number, Suit.CHARACTER, l.markdown, 1, 0, live = true, thinking = l.thinking)
+        }
+        _cards.value = out
+    }
+
+    /**
+     * The node a new reply [l] stands for: the newest node, if it is an assistant's that came after [Live.after]
+     * and is not a reply already finished. Without [Live.after] (joined mid-reply) only an empty one will do.
+     */
+    private fun slotOf(l: Live): String? {
+        val node = nodes.lastOrNull() ?: return null
+        val m = node.selected ?: return null
+        if (m.role != ChatRole.assistant || node.id == l.after || node.candidates.any { it.id in finished }) return null
+        if (l.after == null || nodes.none { it.id == l.after }) return node.id.takeIf { m.content.isBlank() }
+        return node.id
+    }
+
+    /** Sends [text] as the player's message and starts the reply; false when it cannot be sent now. */
+    fun send(text: String): Boolean {
+        val body = text.trim()
+        if (body.isEmpty() || _generating.value) return false
+        if (fake) fakeSaved += Suit.USER to body else pending = body to nodes.lastOrNull()?.id
+        live = Live("", "", null, nodes.lastOrNull()?.id)
+        refreshGenerating()
+        publish()
+        if (fake) { fakeReply(); return true }
+        scope.launch {
+            runCatching { if (isGroup) core.startGroupGeneration(chatId, body) else core.startGeneration(chatId, body) }
+                .onFailure { e -> pending = null; live = null; refreshGenerating(); publish(); _notices.tryEmit(e.readable()) }
+        }
+        return true
+    }
+
+    fun stop() {
+        if (fake) { fakeJob?.cancel(); live?.let { if (it.text.isNotEmpty()) fakeSaved += Suit.CHARACTER to it.text }; live = null; refreshGenerating(); publish(); return }
+        val t = taskId ?: run { live = null; refreshGenerating(); publish(); return }
+        scope.launch { runCatching { core.stopTask(t) }.onFailure { e -> _notices.tryEmit(e.readable()) } }
+    }
+
+    /**
+     * Shows version [to] of card [index]; one past its last (only on the newest reply) writes a new one. False
+     * when there is no such version.
+     */
+    fun swipe(index: Int, to: Int): Boolean {
+        val card = _cards.value.getOrNull(index) ?: return false
+        val nodeId = card.nodeId ?: return false
+        if (card.live || _generating.value) return false
+        val newest = index == _cards.value.lastIndex
+        return when {
+            to == card.version -> true
+            to in 0 until card.versions -> { scope.launch { runCatching { core.selectCandidate(nodeId, to) }.onFailure { e -> _notices.tryEmit(e.readable()) } }; true }
+            to == card.versions && newest && card.suit == Suit.CHARACTER -> {
+                live = Live("", "", nodeId, null)
+                refreshGenerating()
+                publish()
+                if (fake) { fakeReply(); return true }
+                scope.launch {
+                    runCatching { core.startRegeneration(chatId, nodeId) }
+                        .onFailure { e -> live = null; refreshGenerating(); publish(); _notices.tryEmit(e.readable()) }
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
+    private var fakeJob: Job? = null
+
+    private fun fakeReply() {
+        fakeJob = scope.launch {
+            delay(500)
+            // Some reasoning first, as a thinking model streams it.
+            for (piece in FAKE_REASONING.chunked(4)) {
+                val l = live ?: return@launch
+                live = l.with(reasoning = l.reasoning + piece)
+                publish()
+                delay(110)
+            }
+            for (piece in FAKE_REPLY.chunked(3)) {
+                val l = live ?: return@launch
+                live = l.with(text = l.text + piece)
+                publish()
+                delay(45)
+            }
+            // Nothing is saved: the reply stays as a card of this visit only.
+            if (live?.target == null) fakeSaved += Suit.CHARACTER to FAKE_REPLY
+            live = null
+            refreshGenerating()
+            publish()
+        }
+    }
+
+    /** Fake mode: what was sent and replied, in order, kept only here. */
+    private val fakeSaved = mutableListOf<Pair<Suit, String>>()
+
+    fun close() { scope.cancel() }
+
+    private fun suitOf(role: ChatRole) = when (role) {
+        ChatRole.user -> Suit.USER
+        ChatRole.assistant -> Suit.CHARACTER
+        ChatRole.system -> Suit.SYSTEM
+        else -> null
+    }
+
+    private fun Throwable.readable(): String = (this as? StError)?.message ?: message ?: javaClass.simpleName
+
+    companion object {
+        private const val PAGE = 500
+        /** Newest nodes watched for changes: well over what one turn adds. */
+        private const val TAIL = 40
+        private const val FAKE_REASONING = "老陈刚从雨里回来，情绪比昨天平稳。他会先招呼对方坐下，再提粥和豆芽——日常的小事最能说明他在慢慢好起来。手背上的红痕要轻描淡写地带过，不点破。"
+        private val FAKE_REPLY = """
+            雨还在下。老陈把伞斜过来一点，替你挡住檐角滴下的水。
+
+            “你来得正好，”他说，“锅里的粥刚熬好，豆芽也是今早才发的。”
+
+            他转身去拿碗，脚步比昨天轻快了些。灶台上那盏小灯晃了一下，**光落在他的手背上**，那道红痕已经淡得快看不见了。
+
+            > 有些事，不必问得太清楚。
+
+            你在桌边坐下，听见窗外的雨声一阵紧过一阵。
+        """.trimIndent()
+    }
+}

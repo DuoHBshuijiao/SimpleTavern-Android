@@ -231,7 +231,7 @@ internal object ProviderConnectionSettings {
 
     private fun render(template: String, params: Map<String, String>): String {
         if (template.length > 8192) invalid()
-        val expression = Regex("\\{([A-Za-z0-9_]+)}")
+        val expression = Regex("\\{([A-Za-z0-9_]+)\\}")
         if (expression.findAll(template).take(65).count() > 64) invalid()
         return expression.replace(template) { match ->
             val key = match.groupValues[1]

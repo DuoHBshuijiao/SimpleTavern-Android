@@ -6,7 +6,6 @@ import android.opengl.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import com.simpletavern.app.stage.FaceSamples
 import com.google.android.filament.Camera
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
@@ -19,42 +18,56 @@ import com.google.android.filament.Skybox
 import com.google.android.filament.Texture
 import com.google.android.filament.TextureSampler
 import com.google.android.filament.android.TextureHelper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
- * Stage 1 content: a deck lying in its floor slot under the studio key light, and its top card.
+ * The home table (scene-spec §1, §3, dev-plan stage 4): the studio floor of card slots seen from about 45°
+ * above. A row is a character: column A holds the character's own deck, and the sessions with it follow to the
+ * right, newest first. Every deck lies back up with its name down the middle of the back; its thickness says
+ * how long it is, and a deck not played for a long while has dulled gilt.
  *
- * Opening shot (pure function of time, so it can be frozen): the camera looks down at about 50° on the deck;
- * the top card's whole near edge is pinched and bent up like peeking a hole card, far enough to show the face,
- * then the card lifts away hinged on its far edge while the camera lowers to eye level, and the bend springs
- * out as it settles upright. After that it idles, and the finger can tilt it (spring back on release) or flip
- * it over.
+ * The finger slides the whole floor: up and down through the characters, sideways through one character's
+ * sessions, column A sliding along. When it lets go the floor settles with a deck exactly under the crosshair
+ * at the centre of the screen ([focus]); the camera never moves, the floor does, so the focused deck always lies
+ * at the world origin, where a session rises from it (see [SessionScene]).
  *
- * Once dressed it also hands out [kit], what a [SessionScene] shares with it.
- *
- * The printing is painted and the studio light read on a background thread; nothing is added to the scene until
- * they are uploaded, then [onDressed] runs (the renderer starts the scene clock there).
+ * It also owns what every scene shares: the card mesh and materials, the key light, the studio light and the
+ * printed blank face ([kit]). The printing is painted and the studio light read on a background thread;
+ * nothing is added to the scene until they are uploaded, then [onDressed] runs.
  */
 class TableScene(
     private val engine: Engine,
     assets: AssetManager,
     private val scene: Scene,
     private val camera: Camera,
-    /** What the top card's face shows until real sessions are read. */
-    face: FaceSamples.Sample,
     private val onDressed: () -> Unit,
 ) {
+    /** A session deck: its chat, the name on its back, how many cards thick it lies, how dull its gilt is (0..1). */
+    class Deck(val id: String, val title: String, val cards: Int, val wear: Float)
+
+    /** A row: the character, the name and hue of its deck, how dull that is, and its sessions newest first. */
+    class Row(val characterId: String, val name: String, val hue: Int, val wear: Float, val sessions: List<Deck>)
+
     private val materials = mutableListOf<Material>()
     private val instances = mutableListOf<MaterialInstance>()
     private val textures = mutableListOf<Texture>()
 
     private val cardMesh = CardMesh.build(engine)
-    private val floorMesh = FloorMesh.build(engine, 6f * TILE_W, 6f * TILE_D, TILE_W, TILE_D)
+    private val floorMesh = FloorMesh.build(engine, FLOOR_TILES * TILE_W, FLOOR_TILES * TILE_D, TILE_W, TILE_D)
     private val cardMat = material(assets, "card")
     private val edgeMat = material(assets, "card_edge")
     private val floorMat = material(assets, "floor")
@@ -71,24 +84,25 @@ class TableScene(
     /** Debug only: overrides the camera's direction (yaw, pitch in degrees) to inspect the environment. */
     var debugLook: FloatArray? = null
 
-    val card = CardBody(engine, cardMesh, cardMat, edgeMat, bends = true)
-    private val deck = CardBody(engine, cardMesh, cardMat, edgeMat, cards = DECK_CARDS)
     private val floor: Int = EntityManager.get().create()
     private val key: Int = EntityManager.get().create()
     private val floorMi = floorMat.createInstance().also { instances += it }
 
-    private val drag = floatArrayOf(0f, 0f)
-    private val tiltYaw = Spring(omega = 7f, zeta = 0.55f)
-    private val tiltPitch = Spring(omega = 7f, zeta = 0.55f)
-    private val flip = Spring(omega = 8f, zeta = 0.72f)
+    /** The decks drawn, reassigned to the slots nearest the crosshair as the floor slides. */
+    private val bodies = List(POOL) { CardBody(engine, cardMesh, cardMat, edgeMat, cards = 40, maxCards = MAX_DECK) }
+    private val shown = HashSet<Int>()
+    private var sampler: TextureSampler? = null
+    private var backFinish: Texture? = null
 
     private var aspect = 0.45f
+    private var widthPx = 1080f
+    private var heightPx = 2400f
     private val m = FloatArray(16)
 
     init {
         floorMi.setParameter("repeat", 1f, 1f)
-        floorMi.setParameter("center", 0f, -0.1f)
-        floorMi.setParameter("radius", 1.7f)
+        floorMi.setParameter("center", 0f, 0f)
+        floorMi.setParameter("radius", FLOOR_RADIUS)
         RenderableManager.Builder(1)
             .boundingBox(floorMesh.bounds)
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, floorMesh.vertexBuffer, floorMesh.indexBuffer)
@@ -97,19 +111,13 @@ class TableScene(
             .receiveShadows(true)
             .build(engine, floor)
 
-        // The deck lies back up in the slot: a quarter turn about X puts the face on the floor.
-        Matrix.setIdentityM(m, 0)
-        Matrix.translateM(m, 0, 0f, deck.thickness / 2, 0f)
-        Matrix.rotateM(m, 0, 90f, 1f, 0f, 0f)
-        engine.transformManager.let { it.setTransform(it.getInstance(deck.entity), m) }
-
         buildKeyLight(blurred = false)
         scene.addEntity(key)
 
         val main = Handler(Looper.getMainLooper())
         val started = System.nanoTime()
         thread(name = "stage-print") {
-            val prints = Prints.paint(assets, face)
+            val prints = Prints.paint(assets)
             val painted = System.nanoTime()
             main.post {
                 val picked = System.nanoTime()
@@ -121,13 +129,13 @@ class TableScene(
         }
     }
 
-    /** What is drawn or read before it can be uploaded: card printing, the floor tile and the studio light. */
-    private class Prints(val face: CardPrint.Side, val blank: Bitmap, val back: CardPrint.Side, val tile: Bitmap, val sky: ByteBuffer) {
-        fun recycle() { face.recycle(); blank.recycle(); back.recycle(); tile.recycle() }
+    /** What is drawn or read before it can be uploaded: the shared printing, the floor tile and the studio light. */
+    private class Prints(val finish: Bitmap, val blank: Bitmap, val back: CardPrint.Side, val tile: Bitmap, val sky: ByteBuffer) {
+        fun recycle() { finish.recycle(); blank.recycle(); back.recycle(); tile.recycle() }
 
         companion object {
-            fun paint(assets: AssetManager, sample: FaceSamples.Sample) = Prints(
-                face = CardPrint.face(sample.index, sample.suit, sample.markdown),
+            fun paint(assets: AssetManager) = Prints(
+                finish = CardPrint.faceFinish(),
                 blank = CardPrint.faceArt(null, null, null),
                 back = CardPrint.back("序章", hue = 0xFFB0526A.toInt()),
                 tile = CardPrint.floorTile(),
@@ -139,12 +147,12 @@ class TableScene(
     private fun dress(prints: Prints) {
         val sampler = TextureSampler(TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR, TextureSampler.MagFilter.LINEAR, TextureSampler.WrapMode.CLAMP_TO_EDGE)
             .apply { anisotropy = 8f }
-        val finish = texture(prints.face.finish, srgb = false)
-        val face = CardSide(texture(prints.face.art, srgb = true), finish)
+        this.sampler = sampler
+        val finish = texture(prints.finish, srgb = false)
         val back = CardSide(texture(prints.back.art, srgb = true), texture(prints.back.finish, srgb = false))
-        card.print(face, back, sampler)
-        deck.print(face, back, sampler)
+        backFinish = back.finish
         kit = CardKit(cardMesh, cardMat, edgeMat, sampler, finish, CardSide(texture(prints.blank, srgb = true), finish), back)
+        bodies.forEach { it.print(kit!!.blank, back, sampler) }
         floorMi.setParameter("tile", texture(prints.tile, srgb = true), TextureSampler(TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR, TextureSampler.MagFilter.LINEAR, TextureSampler.WrapMode.REPEAT).apply { anisotropy = 8f })
         prints.recycle()
 
@@ -152,11 +160,7 @@ class TableScene(
         scene.indirectLight = studio.indirect
         studio.indirect.intensity = 0.42f
         if (showSky) skybox = Skybox.Builder().environment(studio.reflections).build(engine).also { scene.skybox = it }
-        if (visible) {
-            scene.addEntity(floor)
-            scene.addEntity(deck.entity)
-            scene.addEntity(card.entity)
-        }
+        if (visible) scene.addEntity(floor)
         dressed = true
         onDressed()
     }
@@ -168,17 +172,303 @@ class TableScene(
     var kit: CardKit? = null
         private set
 
-    /** Takes the floor, deck and card out of the scene while a session is shown, and puts them back. */
+    /** Takes the floor and its decks out of the scene while a session is shown, and puts them back. */
     var visible = true
         set(value) {
-            if (field == value || !dressed) { field = value; return }
+            if (field == value) return
             field = value
-            for (e in listOf(floor, deck.entity, card.entity)) if (value) scene.addEntity(e) else scene.remove(e)
+            if (!dressed) return
+            if (value) scene.addEntity(floor) else { scene.remove(floor); for (e in shown.toList()) hide(e) }
         }
 
+    // --- the grid ------------------------------------------------------------------------------------------
+    private var rows: List<Row> = emptyList()
+    /** Where the floor is slid to, in slots: the column and row under the crosshair (fractional while moving). */
+    private val col = Spring(0f, omega = 10f, zeta = 0.92f)
+    private val row = Spring(0f, omega = 10f, zeta = 0.92f)
+    private var dragging = false
+    private var placed = false
+
+    /** Column 0 is the character's deck; column c ≥ 1 its session c − 1. */
+    data class Slot(val col: Int, val row: Int)
+
+    private val _focus = MutableStateFlow<Slot?>(null)
+    /** The slot under the crosshair, once the floor is at rest near it (null while there is nothing). */
+    val focus: StateFlow<Slot?> = _focus
+    private val _focusAt = MutableStateFlow(floatArrayOf(-1f, -1f))
+    /** Where the near edge of the deck nearest the crosshair is on screen (px), for the indicator's leader line. */
+    val focusAt: StateFlow<FloatArray> = _focusAt
+
+    /** Takes the rows; the floor goes to [focusChat]'s deck the first time (or the newest session). */
+    fun setRows(list: List<Row>, focusChat: String? = null) {
+        rows = list
+        if (!placed && list.isNotEmpty()) {
+            placed = true
+            val r = list.indexOfFirst { r -> r.sessions.any { it.id == focusChat } }.coerceAtLeast(0)
+            val c = list[r].sessions.indexOfFirst { it.id == focusChat }.let { if (it >= 0) it + 1 else if (list[r].sessions.isEmpty()) 0 else 1 }
+            jump(Slot(c, r))
+        } else if (rows.isNotEmpty()) {
+            row.target = row.target.coerceIn(0f, (rows.size - 1).toFloat())
+            col.target = col.target.coerceIn(0f, columns(row.target.roundToInt()).toFloat())
+        }
+    }
+
+    /** Puts the floor at [slot] at once. */
+    fun jump(slot: Slot) {
+        col.value = slot.col.toFloat(); col.target = col.value; col.velocity = 0f
+        row.value = slot.row.toFloat(); row.target = row.value; row.velocity = 0f
+    }
+
+    /** Slides the floor to [slot]. */
+    fun slideTo(slot: Slot) { col.target = slot.col.toFloat(); row.target = slot.row.toFloat() }
+
+    fun rowAt(r: Int): Row? = rows.getOrNull(r)
+    fun deckAt(slot: Slot): Deck? = rows.getOrNull(slot.row)?.sessions?.getOrNull(slot.col - 1)
+
+    /** The last column of row [r]. */
+    private fun columns(r: Int) = rows.getOrNull(r)?.sessions?.size ?: 0
+
+    /** Screen pixels the finger moves for one column, and for one row (rows are foreshortened by the tilt). */
+    private fun pxPerCol() = widthPx * TILE_W / (2 * DIST * tanHalf() * aspect)
+    private fun pxPerRow() = heightPx * TILE_D * sin(PITCH * DEG_RAD) / (2 * DIST * tanHalf())
+
+    fun dragStart() { dragging = true }
+
+    /** The finger moved ([dx], [dy]) px: the floor follows it, stretching a little past the ends. */
+    fun dragBy(dx: Float, dy: Float) {
+        if (rows.isEmpty()) return
+        fun follow(s: Spring, d: Float, max: Float) {
+            var v = s.value + d
+            if (v < 0f) v = s.value + d * if (s.value < 0f) 0.3f else 1f
+            if (v > max) v = s.value + d * if (s.value > max) 0.3f else 1f
+            s.value = v; s.target = v; s.velocity = 0f
+        }
+        follow(row, -dy / pxPerRow(), (rows.size - 1).toFloat())
+        follow(col, -dx / pxPerCol(), columns(row.value.roundToInt().coerceIn(0, rows.size - 1)).toFloat())
+    }
+
+    /** Let go moving (vx, vy) px a second: carries on and settles with a deck under the crosshair. */
+    fun release(vx: Float, vy: Float) {
+        dragging = false
+        if (rows.isEmpty()) return
+        val r = (row.value - vy / pxPerRow() * FLING).roundToInt().coerceIn(0, rows.size - 1)
+        val c = (col.value - vx / pxPerCol() * FLING).roundToInt().coerceIn(0, columns(r))
+        row.target = r.toFloat(); col.target = c.toFloat()
+    }
+
+    /** The slot under ([x], [y]) on screen, if a deck lies there. */
+    fun pick(x: Float, y: Float): Slot? {
+        if (rows.isEmpty()) return null
+        val t = tanHalf()
+        val nx = (2 * x / widthPx - 1) * t * aspect
+        val ny = (1 - 2 * y / heightPx) * t
+        val p = PITCH * DEG_RAD
+        // Camera basis: forward looks down the pitch towards the origin, right is +X, up is forward × right.
+        val fy = -sin(p); val fz = -cos(p)
+        val uy = cos(p); val uz = -sin(p)
+        val dx = nx; val dy = fy + uy * ny; val dz = fz + uz * ny
+        val ey = DIST * sin(p); val ez = DIST * cos(p)
+        if (dy >= 0f) return null
+        val k = (DECK_TOP - ey) / dy
+        val hx = dx * k; val hz = ez + dz * k
+        val r = (row.value + hz / TILE_D).roundToInt()
+        val c = (col.value + hx / TILE_W).roundToInt()
+        if (r !in rows.indices || c !in 0..columns(r)) return null
+        return Slot(c, r)
+    }
+
+    /** Projects the world point ([x], [y], [z]) to the screen (px); null behind the camera. */
+    private fun project(x: Float, y: Float, z: Float, out: FloatArray): Boolean {
+        val p = PITCH * DEG_RAD
+        val vx = x; val vy = y - DIST * sin(p); val vz = z - DIST * cos(p)
+        val depth = vy * -sin(p) + vz * -cos(p)
+        if (depth <= 0.01f) return false
+        val up = vy * cos(p) + vz * -sin(p)
+        val t = tanHalf()
+        out[0] = widthPx / 2 * (1 + vx / (depth * t * aspect))
+        out[1] = heightPx / 2 * (1 - up / (depth * t))
+        return true
+    }
+
+    // --- leaving and coming back --------------------------------------------------------------------------
+    /** The focused deck is a session now, risen from the floor (its cards are the session's): not drawn here. */
+    var lifted = false
+
+    /** The mist as the camera leaves the floor (scene-spec §8), 0 none to 1 all gone: the lit patch of floor
+     *  closes in on the focused deck, and the other decks fade into the dark. */
+    var mist = 0f
+
+    /** Thickness, in cards, of the deck at [slot]: as it lies on the floor. */
+    fun cardsAt(slot: Slot): Int = if (slot.col == 0) CHARACTER_CARDS else deckAt(slot)?.cards ?: CHARACTER_CARDS
+
+    /** The deck at [slot] lands back in its slot (a session put away): it is knocked square, with a little bounce. */
+    fun land(slot: Slot) { landed = slot; landAt = time }
+    private var landed: Slot? = null
+    private var landAt = -10f
+    private var time = 0f
+
     /**
-     * Key light: a warm spot overhead, up and to the left in front of the card. It pools on the floor around
-     * the slot, falls off across the card face, and throws the shadow back and to the right.
+     * A new session was dealt in row [r] (scene-spec §6, the push): its deck rises off the character's deck and
+     * moves into column B as the row's other sessions shift one column right. Call right after [setRows].
+     */
+    fun pushed(r: Int) { pushRow = r; push.value = 1f; push.target = 0f; push.velocity = 0f }
+    private val push = Spring(0f, omega = 8f, zeta = 0.9f)
+    private var pushRow = -1
+
+    /** Whether the push has settled. */
+    val pushDone get() = push.value < 0.01f
+
+    /** Whether the table sets the camera (not while a session rises from it or comes back down). */
+    var ownsCamera = true
+
+    // --- frame --------------------------------------------------------------------------------------------
+    /** [dt] is 0 on a frozen clock. */
+    fun update(dt: Float) {
+        time += dt
+        if (!dragging) { col.advance(dt); row.advance(dt) }
+        push.advance(dt)
+        if (ownsCamera) placeCamera()
+        if (!dressed || !visible) return
+
+        // The floor slides with the decks, by whole tiles at most (its pattern repeats), so its fade stays centred.
+        val fx = (col.value - floor(col.value)) * TILE_W
+        val fz = (row.value - floor(row.value)) * TILE_D
+        Matrix.setIdentityM(m, 0)
+        Matrix.translateM(m, 0, -fx, 0f, -fz)
+        engine.transformManager.let { it.setTransform(it.getInstance(floor), m) }
+        floorMi.setParameter("center", fx, fz)
+        floorMi.setParameter("radius", FLOOR_RADIUS * Motion.mix(1f, 0.18f, Motion.smooth(0f, 1f, mist)))
+
+        placeDecks()
+        updateFocus()
+        uploadBacks()
+    }
+
+    private fun placeCamera() {
+        val p = PITCH * DEG_RAD
+        val eye = floatArrayOf(0f, DIST * sin(p), DIST * cos(p))
+        val at = floatArrayOf(0f, 0f, 0f)
+        debugLook?.let { (yaw, pitch) ->
+            val y = Math.toRadians(yaw.toDouble()); val q = Math.toRadians(pitch.toDouble())
+            at[0] = eye[0] + (Math.sin(y) * Math.cos(q)).toFloat(); at[1] = eye[1] + Math.sin(q).toFloat(); at[2] = eye[2] - (Math.cos(y) * Math.cos(q)).toFloat()
+        }
+        camera.setProjection(FOV.toDouble(), aspect.toDouble(), 0.05, 60.0, Camera.Fov.VERTICAL)
+        camera.lookAt(eye[0].toDouble(), eye[1].toDouble(), eye[2].toDouble(), at[0].toDouble(), at[1].toDouble(), at[2].toDouble(), 0.0, 1.0, 0.0)
+        camera.setExposure(1f)
+    }
+
+    private fun placeDecks() {
+        val cv = col.value; val rv = row.value
+        // The slots nearest the crosshair, as many as there are bodies.
+        val slots = ArrayList<Slot>(64)
+        val r0 = floor(rv).toInt()
+        for (r in r0 - ROWS_FAR..r0 + ROWS_NEAR + 1) {
+            if (r !in rows.indices) continue
+            val c0 = floor(cv).toInt()
+            for (c in c0 - 2..c0 + 3) if (c in 0..columns(r)) slots += Slot(c, r)
+        }
+        slots.sortBy { hypot((it.col - cv) * TILE_W, (it.row - rv) * TILE_D) }
+        val fade = Motion.smooth(0f, 1f, mist)
+        var used = 0
+        for (s in slots) {
+            // The push: the new deck comes from column A on an arc, the older ones from one column left.
+            var at = s.col.toFloat()
+            var rise = 0f
+            if (s.row == pushRow && s.col >= 1 && push.value > 0.001f) {
+                at = s.col - push.value
+                if (s.col == 1) rise = sin(PI.toFloat() * (1f - push.value).coerceIn(0f, 1f)) * 0.3f
+            }
+            val x = (at - cv) * TILE_W
+            val z = (s.row - rv) * TILE_D
+            val d = hypot(x, z)
+            // Far decks fade into the dark beyond the lit patch; all but the focused one fade with the mist.
+            val focused = s.col == cv.roundToInt() && s.row == rv.roundToInt()
+            if (focused && lifted) continue
+            val dim = maxOf(Motion.smooth(FADE_FROM, FADE_TO, d), if (focused) 0f else fade)
+            if (dim > 0.985f) continue
+            val body = bodies.getOrNull(used++) ?: break
+            val n = cardsAt(s)
+            body.cards = n
+            body.dim = dim
+            body.wear = if (s.col == 0) rows[s.row].wear else deckAt(s)?.wear ?: 0f
+            body.printBack(backFor(s) ?: kit!!.back, sampler!!)
+            // Knocked square on landing: a small drop and bounce for the deck put back.
+            val bounce = if (s == landed) landBounce(time - landAt) else 0f
+            Matrix.setIdentityM(m, 0)
+            Matrix.translateM(m, 0, x, body.thickness / 2 + bounce + rise, z)
+            Matrix.rotateM(m, 0, jitter(s, 1) * 2.4f, 0f, 1f, 0f)
+            Matrix.rotateM(m, 0, 90f, 1f, 0f, 0f)
+            engine.transformManager.let { it.setTransform(it.getInstance(body.entity), m) }
+            show(body.entity)
+        }
+        for (j in used until bodies.size) hide(bodies[j].entity)
+    }
+
+    /** Height of a landed deck [t] seconds after it touched down: one small, damped bounce. */
+    private fun landBounce(t: Float): Float = if (t < 0f || t > 0.6f) 0f else 0.012f * kotlin.math.exp(-9f * t) * abs(sin(t * 18f))
+
+    private val at = FloatArray(2)
+
+    private fun updateFocus() {
+        if (rows.isEmpty()) { _focus.value = null; return }
+        val r = row.value.roundToInt().coerceIn(0, rows.size - 1)
+        val c = col.value.roundToInt().coerceIn(0, columns(r))
+        val s = Slot(c, r)
+        val resting = !dragging && abs(col.value - col.target) < 0.02f && abs(row.value - row.target) < 0.02f
+        if (resting && _focus.value != s) _focus.value = s
+        // The leader ends at the deck's near edge.
+        if (project((c - col.value) * TILE_W, DECK_TOP, (r - row.value) * TILE_D + Card.H / 2, at)) {
+            val o = _focusAt.value
+            if (abs(o[0] - at[0]) > 0.5f || abs(o[1] - at[1]) > 0.5f) _focusAt.value = at.copyOf()
+        }
+    }
+
+    // --- backs --------------------------------------------------------------------------------------------
+    // Every deck's back is printed small on a background thread, nearest first, and kept while there is room.
+    private val backs = LinkedHashMap<String, CardSide>(64, 0.75f, true)
+    private val asked = HashSet<String>()
+    private val painter = Executors.newSingleThreadExecutor { Thread(it, "stage-backs").apply { priority = Thread.NORM_PRIORITY - 1 } }
+    private val painted = ConcurrentLinkedQueue<Pair<String, Bitmap>>()
+
+    private fun backKey(s: Slot): String? {
+        val r = rows.getOrNull(s.row) ?: return null
+        return if (s.col == 0) "c|${r.characterId}|${r.name}" else deckAt(s)?.let { "s|${it.id}|${it.title}" }
+    }
+
+    private fun backFor(s: Slot): CardSide? {
+        val key = backKey(s) ?: return null
+        backs[key]?.let { return it }
+        if (asked.add(key)) {
+            val r = rows[s.row]
+            val name = if (s.col == 0) r.name else deckAt(s)?.title.orEmpty()
+            painter.execute { if (!destroyed) painted.add(key to CardPrint.backArt(name.ifBlank { "无题" }, r.hue, BACK_PX)) }
+        }
+        return null
+    }
+
+    private fun uploadBacks() {
+        val (key, bitmap) = painted.poll() ?: return
+        val finish = backFinish ?: run { bitmap.recycle(); return }
+        val art = uploadTexture(engine, bitmap, srgb = true)
+        bitmap.recycle()
+        backs[key] = CardSide(art, finish)
+        while (backs.size > MAX_BACKS) {
+            val oldest = backs.keys.first()
+            backs.remove(oldest)?.let { side ->
+                // A body may still show it: those go back to the default back first (and to theirs next frame).
+                bodies.forEach { b -> kit?.let { b.printBack(it.back, sampler!!) } }
+                engine.destroyTexture(side.art)
+            }
+            asked.remove(oldest)
+        }
+    }
+
+    /** The back of the deck at [slot] if printed: what the session rising from it starts with. */
+    fun backAt(slot: Slot): CardSide? = backKey(slot)?.let { backs[it] }
+
+    /**
+     * Key light: a warm spot overhead, up and to the left in front of the focused deck. It pools on the floor
+     * around the slot and throws the shadows back and to the right; in a session it lights the column.
      *
      * [blurred] sets it up for VSM shadows (the view's shadow type must match): a smaller map blurred once,
      * soft everywhere at a fixed cost, instead of the full-size map that PCF and DPCF sample per pixel.
@@ -207,91 +497,22 @@ class TableScene(
 
     fun resize(width: Int, height: Int) {
         aspect = width.toFloat() / height.coerceAtLeast(1)
-        camera.setProjection(FOV.toDouble(), aspect.toDouble(), 0.05, 40.0, Camera.Fov.VERTICAL)
+        widthPx = width.toFloat(); heightPx = height.toFloat()
+        if (ownsCamera) camera.setProjection(FOV.toDouble(), aspect.toDouble(), 0.05, 60.0, Camera.Fov.VERTICAL)
     }
 
-    fun dragBy(dxPx: Float, dyPx: Float, widthPx: Float) {
-        drag[0] += dxPx / widthPx * 110f
-        drag[1] += dyPx / widthPx * 110f
-        tiltYaw.target = drag[0].coerceIn(-70f, 70f)
-        tiltPitch.target = drag[1].coerceIn(-55f, 55f)
-    }
-
-    fun release() {
-        drag[0] = 0f; drag[1] = 0f
-        tiltYaw.target = 0f; tiltPitch.target = 0f
-    }
-
-    fun flipOver() { flip.target += 180f }
-
-    /** Puts the card back on the deck face down, for replaying the opening shot. */
-    fun reset() {
-        for (s in listOf(tiltYaw, tiltPitch, flip)) { s.value = 0f; s.target = 0f; s.velocity = 0f }
-        drag[0] = 0f; drag[1] = 0f
-    }
-
-    /** [t] is the scene clock in seconds; [dt] is only used by the finger-driven springs. */
-    fun update(t: Float, dt: Float) {
-        tiltYaw.advance(dt); tiltPitch.advance(dt); flip.advance(dt)
-
-        val peel = Motion.step(t - 0.3f, 6.5f, 0.85f)
-        val cam = Motion.step(t - 0.6f, 3.6f, 1f)
-        val lift = Motion.step(t - 1.0f, 5.2f, 0.62f)
-        val idle = Motion.smooth(1.9f, 3.5f, t)
-
-        // Camera: from looking down on the slot to eye level with the held card.
-        val dist = framingDistance()
-        val eye = floatArrayOf(0f, Motion.mix(3.1f, 0.72f, cam), Motion.mix(2.3f, dist, cam))
-        val at = floatArrayOf(0f, Motion.mix(0f, HOLD_Y - 0.05f, cam), 0f)
-        debugLook?.let { (yaw, pitch) ->
-            val y = Math.toRadians(yaw.toDouble()); val p = Math.toRadians(pitch.toDouble())
-            at[0] = eye[0] + (Math.sin(y) * Math.cos(p)).toFloat(); at[1] = eye[1] + Math.sin(p).toFloat(); at[2] = eye[2] - (Math.cos(y) * Math.cos(p)).toFloat()
-        }
-        camera.lookAt(eye[0].toDouble(), eye[1].toDouble(), eye[2].toDouble(), at[0].toDouble(), at[1].toDouble(), at[2].toDouble(), 0.0, 1.0, 0.0)
-        camera.setExposure(1f)
-
-        // The whole near edge (card +Y while it lies face down) is pinched and bent up towards the back, like
-        // peeking a hole card, past the camera's elevation so the face shows; it springs flat as the card is
-        // lifted, and the overshoot of the lift makes it flutter once the other way. The bend is spread evenly
-        // over the near part of the card (the radius grows as the angle shrinks), so it reads as stiff card
-        // stock flexing rather than paper folding: no tight curl to suggest a crease.
-        val bend = -PEEL_ANGLE * peel * (1f - lift)
-        card.curl = Curl(0f, 1f, PEEL_START, angle = bend, radius = (PEEL_LENGTH / abs(bend).coerceAtLeast(1e-3f)).coerceAtMost(100f))
-
-        val sway = idle * 13f * sin(0.42f * t)
-        val nod = idle * 3f * sin(0.37f * t + 1.1f)
-        val roll = idle * 1.6f * sin(0.31f * t + 0.4f)
-        val bob = idle * 0.012f * sin(0.9f * t)
-
-        // Lying face down is +90° about X (the face looks at the floor); lifting brings it to 0°. It turns about
-        // its far edge while that still rests on the deck, and about its centre once held.
-        val pitch = Motion.mix(90f, 0f, lift) + nod + tiltPitch.value + flip.value
-        val yaw = sway + tiltYaw.value
-        val hinge = -Card.H / 2 * (1f - lift)
-        val rest = deck.thickness + Card.THICK / 2
-
-        Matrix.setIdentityM(m, 0)
-        Matrix.translateM(m, 0, 0f, Motion.mix(rest, HOLD_Y, lift) + bob, Motion.mix(-Card.H / 2, 0f, lift))
-        Matrix.rotateM(m, 0, yaw, 0f, 1f, 0f)
-        Matrix.rotateM(m, 0, pitch, 1f, 0f, 0f)
-        Matrix.rotateM(m, 0, roll, 0f, 0f, 1f)
-        Matrix.translateM(m, 0, 0f, -hinge, 0f)
-        val tm = engine.transformManager
-        tm.setTransform(tm.getInstance(card.entity), m)
-    }
-
-    /** Distance at which the upright card fills [CARD_FILL] of the screen width. */
-    private fun framingDistance(): Float {
-        val halfFov = (FOV / 2f) * PI.toFloat() / 180f
-        val visibleHalfW = Card.W / 2f / CARD_FILL
-        return visibleHalfW / (tan(halfFov) * aspect)
-    }
+    private fun show(e: Int) { if (shown.add(e)) scene.addEntity(e) }
+    private fun hide(e: Int) { if (shown.remove(e)) scene.remove(e) }
 
     fun destroy() {
         destroyed = true
-        scene.remove(card.entity); scene.remove(deck.entity); scene.remove(floor); scene.remove(key)
+        painter.shutdownNow()
+        while (true) painted.poll()?.second?.recycle() ?: break
+        for (e in shown.toList()) hide(e)
+        scene.remove(floor); scene.remove(key)
         skybox?.let { scene.skybox = null; engine.destroySkybox(it) }
-        card.destroy(); deck.destroy()
+        bodies.forEach { it.destroy() }
+        backs.values.forEach { engine.destroyTexture(it.art) }
         engine.destroyEntity(floor); engine.destroyEntity(key)
         EntityManager.get().destroy(floor); EntityManager.get().destroy(key)
         cardMesh.destroy(engine); floorMesh.destroy(engine)
@@ -329,18 +550,48 @@ class TableScene(
     }
 
     companion object {
-        const val FOV = 30f
-        const val CARD_FILL = 0.66f
+        /** The floor camera: lens, distance from the crosshair, and how far it looks down (°). */
+        const val FOV = 40f
+        const val DIST = 5.4f
+        const val PITCH = 48f
+        /** Where a session's reading slot stands above the focused deck, under the key light. */
         const val HOLD_Y = 0.6f
         val KEY_POS = floatArrayOf(-1.3f, 4.4f, 1.7f)
         const val KEY_CANDELA = 85f
         const val TILE_W = 0.94f
         const val TILE_D = 1.24f
-        /** Cards left in the deck under the one being held. */
-        const val DECK_CARDS = 36
-        /** The peek: where the bend starts (card +Y is the near edge), how much of the card bends, how far. */
-        private const val PEEL_START = -0.3f
-        private const val PEEL_LENGTH = Card.H / 2 - PEEL_START
+        /** Half the floor's size in tiles; the lit patch's radius, and where decks fade out from the crosshair. */
+        const val FLOOR_TILES = 7f
+        const val FLOOR_RADIUS = 4.2f
+        const val FADE_FROM = 2.4f
+        const val FADE_TO = 4.4f
+        /** Decks drawn; rows drawn beyond the crosshair and before it. */
+        const val POOL = 26
+        const val ROWS_FAR = 3
+        const val ROWS_NEAR = 2
+        /** Thickest a deck lies (it sizes the culling box), and a character's deck. */
+        const val MAX_DECK = 96
+        const val CHARACTER_CARDS = 48
+        /** Floor backs: width in pixels, and how many are kept. */
+        const val BACK_PX = 320
+        const val MAX_BACKS = 64
+        /** Height of a deck's top for picking. */
+        const val DECK_TOP = 0.1f
+        /** Seconds a fling carries on for. */
+        const val FLING = 0.22f
+        /** The peek of a card drawn off a deck (see SessionScene.placeDrawn): how far its near edge bends. */
         const val PEEL_ANGLE = 1.5f
+        private const val DEG_RAD = PI.toFloat() / 180f
+        private fun tanHalf() = tan(FOV / 2 * DEG_RAD)
+
+        /** A deck's thickness in cards for a session of [messages]: blanks under them, never thinner than a pinch. */
+        fun cardsFor(messages: Long): Int = (messages + 12).toInt().coerceIn(14, MAX_DECK)
+
+        /** A steady pseudo-random value in -0.5..0.5 for [s]. */
+        private fun jitter(s: Slot, salt: Int): Float {
+            var h = s.col * 374761393 + s.row * 668265263 + salt * 1274126177
+            h = (h xor (h ushr 13)) * 1274126177
+            return ((h xor (h ushr 16)) and 0xFFFF) / 65535f - 0.5f
+        }
     }
 }

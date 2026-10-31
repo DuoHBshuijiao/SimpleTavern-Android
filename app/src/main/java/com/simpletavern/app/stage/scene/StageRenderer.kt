@@ -18,7 +18,6 @@ import com.google.android.filament.android.UiHelper
 import com.google.android.filament.utils.Utils
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import com.simpletavern.app.stage.FaceSamples
 
 /** What the corner HUD shows, refreshed twice a second. */
 data class FrameStats(
@@ -63,7 +62,11 @@ data class Quality(
  * per frame and tied every Filament frame to a UI toolkit frame; the likeliest reason the Xiaomi 13 Ultra
  * sat at ~89 fps at 120 Hz whatever the scene cost.
  *
- * The scene is a function of [clock]; the only state here is the generating mood, set by [generating].
+ * The table is always there under a session: [openSession] raises the session from the focused deck while the
+ * camera comes up off the floor (scene-spec §6, §8), and [leave] lays it back down (§18). Only once the session
+ * stands does the floor leave the scene, and it comes back before the session starts down.
+ *
+ * The backdrop's flow and the generating mood (set by [generating]) are the only other state here.
  */
 class StageRenderer(
     context: Context,
@@ -71,7 +74,6 @@ class StageRenderer(
     private val clock: StageClock,
     /** Freezes the generating mood for screenshots. */
     private val fixedEnergy: Float? = null,
-    face: FaceSamples.Sample = FaceSamples.all[0],
 ) : Choreographer.FrameCallback {
     private val engine: Engine
     private val renderer: Renderer
@@ -82,9 +84,18 @@ class StageRenderer(
     private val colorGrading: ColorGrading
     val table: TableScene
     val backdrop: BackdropPass
-    /** The session being read, shown instead of the table; null on the table. */
+    /** The session being read (or rising, or going back down); null on the table. */
     var session: SessionScene? = null
         private set
+    /** How far the session has risen from its deck (see [SessionScene.arrive]), where it is heading, and the
+     *  deck it rose from; [fixedArrive] freezes it for screenshots. */
+    private var arrive = 1f
+    private var arriveTarget = 1f
+    var fixedArrive: Float? = null
+    private var risenFrom: TableScene.Slot? = null
+    private var onLeft: (() -> Unit)? = null
+    /** Whether the session stands (not rising, not going back): the finger may play it. */
+    val standing get() = session != null && arrive >= 1f && arriveTarget >= 1f
     private var sessionBack: List<com.google.android.filament.Texture> = emptyList()
     private var width = 0
     private var height = 0
@@ -129,8 +140,7 @@ class StageRenderer(
         view.colorGrading = colorGrading
         view.dithering = View.Dithering.TEMPORAL
 
-        // The opening shot starts once the table is on screen, not while its printing is still being painted.
-        table = TableScene(engine, context.assets, filamentScene, camera, face) { clock.restart() }
+        table = TableScene(engine, context.assets, filamentScene, camera) { clock.restart() }
         backdrop = BackdropPass(engine, context.assets, camera)
         apply(Quality())
 
@@ -213,45 +223,84 @@ class StageRenderer(
     fun showEnvironment() = table.showEnvironment()
 
     /**
-     * Shows a session of [cards] message cards instead of the table. On a background thread, [paint] prints card
-     * i's face and [strip] its body laid out for a text window at a given pixels per unit; [back] (the session's own back) and [hand] (the 「收牌」 card's
-     * art) are painted already. Needs the table dressed.
+     * Raises a session from the deck at [from] (the focused one, at the origin): [back] is the session's own back,
+     * [hands] the faces of the card held in the hand (「收牌」, then 「停止」), painted already; its cards come
+     * through [SessionScene.setCards]. With no [from] it stands at once. Needs the table dressed.
      */
-    fun openSession(
-        cards: Int, back: CardPrint.Side, hand: android.graphics.Bitmap, start: Float?,
-        paint: (Int, Float) -> android.graphics.Bitmap, strip: (Int, CardPrint.Window, Float) -> CardPrint.Strip,
-    ): Boolean {
-        val kit = table.kit ?: return false
+    fun openSession(back: CardPrint.Side, hands: List<android.graphics.Bitmap>, start: Float?, from: TableScene.Slot?): SessionScene? {
+        val kit = table.kit ?: return null
         closeSession()
         val art = uploadTexture(engine, back.art, srgb = true)
         val finish = uploadTexture(engine, back.finish, srgb = false)
-        val handArt = uploadTexture(engine, hand, srgb = true)
-        back.recycle(); hand.recycle()
-        sessionBack = listOf(art, finish, handArt)
-        val faces = FacePool(engine, kit.finish, kit.blank, slots = FACE_SLOTS, paint = paint)
-        session = SessionScene(
-            engine, filamentScene, camera, kit.copy(back = CardSide(art, finish)), cards, faces, strip, CardSide(handArt, kit.finish), start,
+        val handArts = hands.map { uploadTexture(engine, it, srgb = true) }
+        back.recycle(); hands.forEach { it.recycle() }
+        sessionBack = listOf(art, finish) + handArts
+        val s = SessionScene(
+            engine, filamentScene, camera, kit.copy(back = CardSide(art, finish)), handArts.map { CardSide(it, kit.finish) }, start,
         ).also { it.resize(width, height); it.fillOn = quality.fill }
-        table.visible = false
-        return true
+        session = s
+        risenFrom = from
+        arrive = if (from == null) 1f else 0f
+        arriveTarget = 1f
+        if (from != null) s.deckCards = table.cardsAt(from)
+        s.arrive = fixedArrive ?: arrive
+        table.lifted = from != null
+        table.ownsCamera = false
+        table.visible = from != null
+        return s
     }
 
-    /** Back to the table. */
+    /** Lays the session back down into its deck, then [done] (the session is gone by then). */
+    fun leave(done: () -> Unit) {
+        if (session == null) { done(); return }
+        onLeft = done
+        arriveTarget = 0f
+        table.visible = true
+        if (risenFrom == null) finishLeaving()
+    }
+
+    /** The back gesture is being dragged [progress] (0..1) of the way: the session starts down with the finger. */
+    fun leaveFollow(progress: Float) {
+        if (session == null || arriveTarget < 1f) return
+        table.visible = true
+        arrive = 1f - progress.coerceIn(0f, 1f) * FOLLOW
+    }
+
+    /** The back gesture was let go without going back: the session stands up again. */
+    fun leaveCancel() { arriveTarget = 1f }
+
+    private fun finishLeaving() {
+        closeSession()
+        risenFrom?.let { table.land(it) }
+        risenFrom = null
+        onLeft?.invoke(); onLeft = null
+    }
+
+    /** Takes the session away at once. */
     fun closeSession() {
         val s = session ?: return
         s.destroy()
         session = null
         sessionBack.forEach(engine::destroyTexture)
         sessionBack = emptyList()
+        table.lifted = false
+        table.mist = 0f
         table.visible = true
+        table.ownsCamera = true
         table.resize(width, height)
+        arrive = 1f; arriveTarget = 1f
     }
 
-    /** Plays the opening shot again: the card goes back on the deck and is peeled off. */
-    fun replay() {
-        if (!table.dressed || clock.frozen || session != null) return
-        table.reset()
-        clock.restart()
+    private fun advanceArrival(dt: Float) {
+        val s = session ?: return
+        if (arrive < arriveTarget) arrive = minOf(arriveTarget, arrive + dt / ENTER_SECONDS)
+        else if (arrive > arriveTarget) arrive = maxOf(arriveTarget, arrive - dt / LEAVE_SECONDS)
+        val a = fixedArrive ?: arrive
+        s.arrive = a
+        table.mist = Motion.smooth(0.2f, 0.8f, a)
+        // The floor goes once the session stands, and comes back as soon as it starts down.
+        table.visible = a < 1f
+        if (arriveTarget <= 0f && arrive <= 0f && fixedArrive == null) finishLeaving()
     }
 
     fun resume() {
@@ -291,7 +340,9 @@ class StageRenderer(
         lastFrame = frameTimeNanos
 
         val t = clock.seconds(frameTimeNanos)
-        session?.update(dt) ?: table.update(t, if (clock.frozen) 0f else dt)
+        advanceArrival(dt)
+        table.update(if (clock.frozen && session == null) 0f else dt)
+        session?.update(dt)
         energy.target = if (generating) 1f else 0f
         energy.advance(if (fixedEnergy != null) 0f else dt)
         glow = if (clock.frozen) t else glow + dt
@@ -348,8 +399,11 @@ class StageRenderer(
         // Loads the native libraries; must run before anything touches EntityManager.
         init { Utils.init() }
 
-        /** Full-resolution faces kept around the reading position. */
-        const val FACE_SLOTS = 9
+        /** Rising from the deck takes this long (scene-spec §6), going back down this long (§18). */
+        const val ENTER_SECONDS = 1.2f
+        const val LEAVE_SECONDS = 0.6f
+        /** How far down the session follows the back gesture before it is let go. */
+        const val FOLLOW = 0.35f
     }
 
     fun destroy() {
