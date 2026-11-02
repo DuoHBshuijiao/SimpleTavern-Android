@@ -78,6 +78,7 @@ M2 会按 `docs/design/feature-matrix.md`（待建）重新整理，以作者标
 | 2 | 会话牌列（只读）：真实会话翻牌、牌内滚动与滚动记忆、全屏阅读（推拉镜头 + 两层正文） | 验收 | 3b1bf20、c48749d |
 | 3 | 写牌与生成：抽输入牌、键盘时镜头下压、上甩发送、流式出字与金光、停止、换版本与重新生成、思考内容 | 验收 | 2f96951 |
 | 4 | 牌桌首页与转场：地面网格（行 = 角色，A 列 = 角色牌组，其后是会话）、升起与收牌转场、新会话、预测性返回；提前做了本局模型面板（`ModelPanel`） | 验收 | 2f96951、734f1fc，stage4c 修正见下 |
+| M0 | 测试底座：测试台（存档与读档、测试数据重置）、应用内假模型、门面层与会话层自动测试（`gradlew unitTests`）、全屏斜体变淡修好 | 待真机验收（`build/SimpleTavern-stage-m0-profile.apk`，说明 [builds/stage-m0.md](builds/stage-m0.md)） | 未提交 |
 
 stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的修正：
 - 牌组升到离地 55 cm，会话就站在那里。进场 3.4 秒，收牌 2.6 秒。
@@ -91,13 +92,12 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
 
 ### 已知问题
 
-1. **进入全屏阅读时，斜体文字颜色突然变淡一截**（2026-11-02 真机发现，未修）。
-   - 初步判断：牌上的正文是贴图，和纸面一起经过场景光照与色调映射，被整体压暗。进入全屏后，正文改由 `session/FullText.kt` 直接画在屏幕上，用的是原始墨色，不经过光照。
-   - 斜体是 `CardPrint.ART_INK` 的 `muted`（0x6E5B47）。近黑的正文看不出差别，中间调的斜体就显得浅了。
-   - 修法方向：全屏文字按纸面在场景里实际被压暗的比例调整墨色，让交接前后同色。可以在交接那一刻量出纸面的屏幕颜色来换算。
+1. **进入全屏阅读时，斜体文字颜色突然变淡一截**：M0 已修，待真机确认。
+   - 原因：牌上的正文 = 墨色 × 场景光照，再经过色调映射；全屏后 `session/FullText.kt` 直接用原始墨色画。
+   - 修法：全屏改用 `CardPrint.FULL_INK`，是按量出来的光照（`FULL_LIGHT`）和 PBR Neutral 算出来的墨色。光照或全屏姿态变了，用 `tools/stage-shots/lit-ink.py` 重新量。
 2. **帧率**：会话里约 90 fps，牌桌约 110 fps（13 Ultra，目标 120）。作者打算在真机上集中优化。HUD 有「补光」开关做对比。
 3. **群聊没测**：后端支持，牌桌暂无入口。`LiveSession` 已按 `startGroupGeneration` 写好，但没跑过。
-4. **测试数据**：Abelard 新建会话的开场白显示成 "None"，是测试数据的问题，还没查。
+4. **测试数据**：Abelard 新建会话的开场白显示 "None"。原因是桌面端 JanitorAI 导入的 bug，已修（问题报告 16）。数据里已经存进去的 "None" 要在角色编辑里清掉。
 5. **模拟器测不了**的：转场掉帧，只能拿到头尾两帧；系统返回手势触发不了。这两项每次都要在手机上看。
 
 ### 新前端的文件（`app/src/main/java/com/simpletavern/app/stage/`）
@@ -120,24 +120,23 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
 | `layers/ForegroundLayer.kt` | 屏幕边缘光（生成开始时自下而上扫一次，之后只留顶部极光） |
 | `table/TableOverlay.kt` | 牌桌上的文字叠层 |
 | `src/main/materials/*.mat` | Filament 材质（`card.mat` 里有正文窗口和 sRGB 混合） |
+| `stage/ledger/LedgerPage.kt` | 账簿纸页面框架（页面、分节、行、按钮、说明），M1 的普通页面都用它 |
+| `app/.../dev/`（不在 stage 下） | 测试台：`DevTools`（假模型、预设「假模型」）、`DevSnapshots`（存档与读档）、`DevTestData`（测试数据）、`DevRestart`（重启进程）、`TestBench`（页面，长按帧率 HUD 进入，只在 debug、profile 包里有） |
+| `testing/fakes`（独立模块） | `FakeLlmServer`（应用和测试共用的假模型）、`FakeAndroidKeyStore`（给 Robolectric 用的 Keystore 替身） |
 
 ## 6. 下一步
 
 按 dev-plan「阶段 4 之后」：
 
-1. **M0 测试底座**（下一个阶段）：
-   - 数据库快照的存档和读档。
-   - 手机上能从应用里导入测试数据，或一键重置。
-   - 应用内假模型：可以模拟慢、中断和报错。
-   - 用假模型驱动的自动测试。
-2. **M1 能日常用的 MVP**：
+1. **M0 测试底座**：做完了，等真机验收（手测清单见 [builds/stage-m0.md](builds/stage-m0.md)）。
+2. **M1 能日常用的 MVP**（下一个阶段）。范围以 [design/feature-matrix.md](design/feature-matrix.md) 里作者标为「高」的功能为准；对照表的草稿已写好，等作者标频率：
    - 账簿纸风格的普通页面，接上角色、会话、消息的增删改，消息的编辑、删除、分叉、截断都在这里。
    - Persona、世界书、搜索、图片、预设、导入导出。
    - 完成后删除旧前端。
 3. **M2 功能补齐**：对照桌面端和 `E:\Rikkahub` 整理功能对照表，按作者标的频率成批接入。
 4. **M3 起**：按使用频率把入口逐个换成 scene-spec 里的演出。
 
-全屏斜体变淡可以在 M0 期间顺手修。
+M1 的新页面都用 `stage/ledger/LedgerPage.kt`。每加一种行为，就在 `FakeModelConversationTest` 或 `LiveSessionTest` 里补一个用例。
 
 ## 7. 工作约定
 
@@ -147,6 +146,7 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
   - 不为一两处修改单独发包。攒够 10–20 个需要手测的点再发一版。
   - 每版附一份说明：版本号、改了什么、五分钟以内的手测项、自动测试覆盖了什么。
   - 发给作者的是 profile 包：和 debug 同包名、同签名，但不可调试，测得出真实帧率。复制到 `build/SimpleTavern-<tag>-profile.apk`。
+  - 发包前先跑 `gradlew unitTests`，全部通过才发。说明放在 `docs/builds/<tag>.md`。
   - versionCode 是 2026-01-01 起的分钟数。HyperOS 安装器对同版本号只给「打开」，所以不要发旧包。
 - **动画自己先测**：
   - 录屏后逐帧看，模拟器上用冻结进度截图（`--ef enterAt`、`--ef pos` 等，见 `tools/stage-shots/`）。
@@ -159,6 +159,9 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
 - `E:\SimpleTavern\.tools\testdata\desktop-export.zip` 里有 10 个明文 API key。不要分享、发布，也不要推到手机上。
 - 手机上的 `com.simpletavern.app.debug` 有真实聊天数据。**不要卸载、不要清数据**；connected test 已配置为保留安装。
 - `TestDataImport` 会写应用数据。只在模拟器上、显式传 `importTestData=true` 时运行，不要对手机运行。
+- 能放到手机上的测试数据只有 `desktop-export-test.zip`：它由 `tools/testdata/strip-keys.py` 去掉了 key，脚本也扫描确认过。测试台同样会拒绝带 key 字段的数据包。
+- 测试台的「重置为测试数据」会清空数据，虽然之前会自动存档，手测清单里仍然要求先手动存一份，最后读回来。
+- `core:api` 的 `connectedDebugAndroidTest` 跑在自己的测试包 `com.simpletavern.core.api.test` 里，有独立数据，对手机也安全。
 - 不要往应用里输入任何真实 API key，聊天里贴过的也不行，也不要写进文件。模拟器上导入的预设（DeepSeek、Google AI Studio、Minimax、OpenRouter）带真实 key，不要打开它们的编辑页。
 
 ## 9. 构建与工具
@@ -177,9 +180,13 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
   - `rec.sh`：录屏并切帧。模拟器会降到 720×1280。
   - `grid.py`、`sheet.py`：拼图。
   - Git Bash 下 adb 的 `/sdcard` 路径要加 `MSYS_NO_PATHCONV=1`。
+- 测试：
+  - `gradlew unitTests`：全部 JVM 测试，包括用假模型驱动的门面层和会话层测试。
+  - `gradlew :core:api:connectedDebugAndroidTest`：在设备上完成一次真实生成。
+  - Robolectric 里跑整套后端的做法见 `FakeModelConversationTest` 的注释：Keystore 替身、扮演前台服务、`nativeLibraryDir`。
 - 会话调试参数：
   - `--ei chat N`：打开第 N 个会话，按最近游玩排序，logcat 里是 `session N:`。
-  - `--ef pos P`、`--ez live true`、`--es draft X`、`--ef enterAt a`、`--ef swing p`、`--ef fullAt`。
+  - `--ef pos P`、`--ez live true`、`--es draft X`、`--ef enterAt a`、`--ef swing p`、`--ef fullAt`（大于 1 时打开全屏但不冻结，用来截交接之后的画面）。
 - 模拟器上手势的坐标：从牌上正文起手的滑动会滚动正文。换版本和抽牌要从正文下方（y≈1880–1945）起手。
 
 ## 10. 已被作者否定的结论，不要再提

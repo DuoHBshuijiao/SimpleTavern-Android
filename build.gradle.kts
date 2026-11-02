@@ -24,3 +24,18 @@ tasks.register("assembleBackendRelease") {
         ":app:assembleRelease",
     )
 }
+
+// Every JVM test, the fake-model behaviour tests among them (M0). Run before each APK goes to the phone:
+//   gradlew unitTests        (one real generation on a device: gradlew :core:api:connectedDebugAndroidTest)
+tasks.register("unitTests") {
+    group = "verification"
+    description = "Runs the JVM tests of every module that has them."
+    dependsOn(
+        ":core:memory:testDebugUnitTest",
+        ":core:llm:testDebugUnitTest",
+        ":core:import:testDebugUnitTest",
+        ":core:conversation:testDebugUnitTest",
+        ":core:api:testDebugUnitTest",
+        ":app:testDebugUnitTest",
+    )
+}

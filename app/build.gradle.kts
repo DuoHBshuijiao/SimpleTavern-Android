@@ -86,6 +86,10 @@ androidComponents {
 dependencies {
     implementation(project(":core:api"))
     implementation(project(":runtime:host"))
+    // The test bench's fake model (dev/DevTools.kt); only debug and profile builds start it.
+    implementation(project(":testing:fakes"))
+    // Snapshots write the backend's open database with VACUUM INTO (dev/DevSnapshots.kt).
+    implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.runtime:runtime")

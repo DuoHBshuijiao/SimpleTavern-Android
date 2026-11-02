@@ -19,6 +19,8 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Printing for card faces and backs, on any thread (it only draws into bitmaps; uploading is the caller's).
@@ -94,7 +96,46 @@ object CardPrint {
     /** Tallest strip a texture may be; longer bodies are printed at a smaller scale. */
     private const val MAX_STRIP_PX = 16384
 
-    private val ART_INK = CardMarkdown.Ink(body = INK, muted = 0xFF6E5B47.toInt(), code = 0xFF4A3B2A.toInt(), foil = GOLD)
+    private const val MUTED = 0xFF6E5B47.toInt()
+    private const val CODE = 0xFF4A3B2A.toInt()
+    private val ART_INK = CardMarkdown.Ink(body = INK, muted = MUTED, code = CODE, foil = GOLD)
+
+    /**
+     * How the scene lights the card in full-screen reading, per channel (linear): what the ink printed on the strip
+     * is multiplied by before tone mapping. Measured on the emulator (2026-11-02) from the paper on screen,
+     * (120, 111, 94) for paper ECE4D2, and checked against the italic ink: predicted (47, 31, 5), measured
+     * (48, 31, 5). Re-measure if the full-screen pose or the lights change: tools/stage-shots/lit-ink.py.
+     */
+    private val FULL_LIGHT = floatArrayOf(0.271f, 0.256f, 0.235f)
+
+    /**
+     * The ink full-screen reading draws straight on the screen ([FullOverlay]): each colour as it comes out of the
+     * scene on the lit card, so the text keeps its colour when the screen takes over from the card's strip (it
+     * used to be the raw ink, and the mid-tone italic jumped lighter at the handoff).
+     */
+    val FULL_INK = CardMarkdown.Ink(body = lit(INK), muted = lit(MUTED), code = lit(CODE), foil = lit(GOLD))
+
+    /** [argb] lit by [FULL_LIGHT] and tone mapped as the scene's colour grading does (PBR Neutral). */
+    private fun lit(argb: Int): Int {
+        fun decode(c: Int): Float = (c / 255f).let { if (it <= 0.04045f) it / 12.92f else ((it + 0.055f) / 1.055f).pow(2.4f) }
+        fun encode(l: Float): Int = l.coerceIn(0f, 1f).let { if (it <= 0.0031308f) it * 12.92f else 1.055f * it.pow(1f / 2.4f) - 0.055f }
+            .let { (it * 255f).roundToInt() }
+        val c = floatArrayOf(decode(Color.red(argb)), decode(Color.green(argb)), decode(Color.blue(argb)))
+        for (i in 0..2) c[i] *= FULL_LIGHT[i]
+        // Khronos PBR Neutral, as Filament's PBRNeutralToneMapper.
+        val x = minOf(c[0], c[1], c[2])
+        val offset = if (x < 0.08f) x - 6.25f * x * x else 0.04f
+        for (i in 0..2) c[i] -= offset
+        val peak = maxOf(c[0], c[1], c[2])
+        val start = 0.8f - 0.04f
+        if (peak >= start) {
+            val d = 1f - start
+            val newPeak = 1f - d * d / (peak + d - start)
+            val g = 1f - 1f / (0.15f * (peak - newPeak) + 1f)
+            for (i in 0..2) c[i] = c[i] * newPeak / peak * (1f - g) + newPeak * g
+        }
+        return Color.argb(Color.alpha(argb), encode(c[0]), encode(c[1]), encode(c[2]))
+    }
 
     /**
      * A message card: [index] (the message's number) and [suit] in two corners, [markdown] in the window between.
@@ -184,11 +225,17 @@ object CardPrint {
         val overflows get() = height > window.h
         private val maxScroll get() = (height - window.h).coerceAtLeast(0f)
 
-        /** Draws the body on [c] (any thread) as the strip has it, at [pxPerUnit] screen pixels a preview unit. */
-        fun draw(c: Canvas, pxPerUnit: Float) {
+        /** Draws the body on [c] (any thread) as the strip has it, at [pxPerUnit] screen pixels a preview unit, in [ink]. */
+        fun draw(c: Canvas, pxPerUnit: Float, ink: CardMarkdown.Ink = ART_INK) {
             c.save()
             c.scale(pxPerUnit * size, pxPerUnit * size)
-            CardMarkdown.Ink.with(ART_INK) { layout.draw(c) }
+            // Plain runs print in the layout's own paint colour, not through a role: it changes with the ink.
+            synchronized(layout) {
+                val paint = layout.paint
+                val before = paint.color
+                paint.color = ink.of(CardMarkdown.Role.BODY)
+                try { CardMarkdown.Ink.with(ink) { layout.draw(c) } } finally { paint.color = before }
+            }
             c.restore()
         }
 

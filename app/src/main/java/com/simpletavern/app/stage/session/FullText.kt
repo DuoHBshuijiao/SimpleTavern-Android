@@ -18,7 +18,8 @@ import com.simpletavern.app.stage.scene.FullOverlay
 /**
  * Full-screen reading's text, drawn by Android straight onto the screen over the card's paper (see
  * [FullOverlay]): the same layout the card's strip has, in the same place, so it takes over from the strip
- * without a jump, only sharper. It fades at the window's ends as card.mat fades the strip.
+ * without a jump, only sharper, in the ink as the lit card shows it ([CardPrint.FULL_INK]). It fades at the
+ * window's ends as card.mat fades the strip.
  */
 @Composable
 fun FullText(overlay: FullOverlay) {
@@ -41,7 +42,7 @@ fun FullText(overlay: FullOverlay) {
             if (fades) n.saveLayer(l, t, r, b, null)
             n.save()
             n.translate(l, t - scroll * px)
-            strip.draw(n, px)
+            strip.draw(n, px, CardPrint.FULL_INK)
             n.restore()
             fun fadeOut(from: Float, to: Float, strength: Float) {
                 if (strength <= 0f) return

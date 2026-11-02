@@ -212,6 +212,44 @@
 - **应用内假模型**：测试包里内置一个假的模型服务，流式吐出带思考内容的固定回复，可以模拟慢、中断和报错。手机不连电脑也能测写牌、生成、重 roll 和报错。现有的 `tools/mock-llm/server.py` 要连电脑走 `adb reverse`，保留给开发时用。
 - **自动测试**：把发送、重 roll、换版本、编辑、删除、分叉等行为写成用假模型驱动的测试（会话层和后端门面层），每次构建都跑。
 
+**任务拆分（2026-11-02）**：
+
+1. 应用内假模型：独立小模块 `:testing:fakes`，本机 `127.0.0.1` 上的 OpenAI 兼容流式服务（从 `tools/mock-llm/server.py` 移植），应用（debug、profile）和测试共用。用模型名切换行为：带思考、快、慢、中途断开、500/401/429、迟迟不出第一个字。启动时自动建预设「假模型」，key 是假值。端口和开发用的 8765 分开。
+2. 存档与读档：快照 = 数据库（`VACUUM INTO`，运行中也是一致的一份）+ `files/st`。不含 `shared_prefs`，所以存的 key 不进快照，读档也不动 key。读档在下次进程启动、后端打开之前把文件换回去，然后重启进程。读档、重置、导入之前自动先存一份。
+3. 测试数据：脚本生成去掉全部 key 的测试包，扫描确认没有残留，只有这份可以放到手机上。应用里选一次文件，留一份在应用内部，以后一键重置（清空数据库和 `files/st` 再导入）。顺手查 Abelard 开场白显示 "None"。
+4. 测试台：第一张账簿纸页面，长按帧率 HUD 进入，只在测试包里有。页面框架留给 M1。
+5. 自动测试：门面层（Robolectric）和 `LiveSession` 层，用假模型驱动；外加一个模拟器上的冒烟测试（ICU 正则那类问题）。
+6. 修全屏斜体变淡。
+7. 发 stage-m0 包，附说明。
+
+**进度（2026-11-02，全部做完，包 `build/SimpleTavern-stage-m0-profile.apk`，说明见 [../builds/stage-m0.md](../builds/stage-m0.md)，待真机验收）**：
+
+- **假模型**：`testing/fakes/.../FakeLlmServer.kt`，自己用 ServerSocket 写的，不依赖其他库。应用启动时在 8770 端口起服务（`app/.../dev/DevTools.kt`），并补齐固定 id 为 `fake-llm` 的预设「假模型」，key 是 `sk-fake-local`。快照读档或清空之后预设会自动补回来。
+- **存档与读档**：`dev/DevSnapshots.kt`，快照放在 `app_dev_snapshots/<时间>/`。
+  - SQLite 3.27 以前没有 `VACUUM INTO`（Android 10 及更早、Robolectric），退路是先做 checkpoint 再复制，连 `-wal` 一起复制。
+  - 读档和清空写成待办，由 `dev/DevRestart.kt` 重启进程。DevRestart 跑在独立的 `:restart` 进程里，这个进程不打开后端。待办在 `StApplication.onCreate` 里、后端打开之前执行。
+  - 不碰 `files/st` 下的 `credentials`、`sandboxes`、`backups`、`logs`、`*_staging`、`*_inputs`，也不碰 `shared_prefs`。
+- **测试数据**：`dev/DevTestData.kt` 用文件选择器选一次，留在 `app_dev_testdata/` 里。带 key 字段的数据包会被拒绝。重置 = 清空，重启后再导入。导入期间牌桌顶部有提示，导完牌桌自动重读（`DevTools.changes`）。
+- **测试台页面**：`dev/TestBench.kt`。通用账簿纸框架在 `stage/ledger/LedgerPage.kt`，有页面、分节、行、按钮、说明几种组件，M1 直接用。入口是长按帧率 HUD 的读数，只在 debug 和 profile 包里有。
+- **自动测试**：根任务 `unitTests` 跑全部 80 个 JVM 测试。
+  - 门面层 `core/api/src/test/.../FakeModelConversationTest.kt`（10 个）。
+  - 会话层 `app/src/test/.../LiveSessionTest.kt`（4 个）。
+  - 测试台 `app/src/test/.../DevToolsTest.kt`（3 个）。
+  - 设备冒烟测试 `core/api/src/androidTest/.../FakeModelDeviceTest.kt`，在 core:api 自己的测试包里跑，有独立数据。
+  - Robolectric 能跑整套后端，是靠下面几处：
+    - `FakeAndroidKeyStore`：JVM 不认未签名的 javax.crypto provider，所以没法用它生成密钥，改成预先放好 security-crypto 的主密钥。
+    - `nativeLibraryDir` 在测试里手动给一个路径。
+    - 测试里扮演前台服务，收到拉起请求就回「就绪」。
+    - 后端 `StoragePaths` 在没有文件类型位时退回 NIO 判断，见问题报告 15。
+- **后端行为备忘**：生成失败或在出字前被停止时，后端会留下一条内容为空的 assistant 节点（元数据 status=failed/stopped），这是设计如此；牌桌跳过空节点。重试 `startGeneration(chatId, null)` 会在它之后补一条，空节点不会发给模型。
+- **全屏斜体变淡（已修）**：牌上的正文 = 墨色 × 场景光照，再经 PBR Neutral 色调映射。拿纸面在屏幕上的颜色反推出每个通道的光照（0.271, 0.256, 0.235），预测斜体 (47, 31, 5)，实测 (48, 31, 5)。全屏文字改用 `CardPrint.FULL_INK`，也就是这样算出来的墨色。正文不走角色颜色，用的是排版画笔本身的颜色，所以 `Strip.draw` 画的时候会临时换掉画笔颜色。光照或全屏姿态变了，用 `tools/stage-shots/lit-ink.py` 重新量。截图参数 `fullAt` 大于 1 时打开全屏但不冻结，用来截交接之后的画面。
+- **Abelard 的 "None"**：桌面端 JanitorAI 导入把 `first_messages: [null]` 用 `str()` 存成了 "None"。已在桌面端修复并加测试，见问题报告 16。
+- 模拟器上看过：
+  - 测试台。
+  - 存档、选文件、重置（121 项约 90 秒）、读档。
+  - 假模型在真实界面里重试、思考、出字、存好。
+  - 全屏交接前后的颜色。
+
 ### M1：能日常用的 MVP
 
 - **账簿纸页面**：一套通用的全屏页面框架，纸质背景、衬线字体，内容是传统的列表、表单和开关（scene-spec §15 里拓展管理界面的风格）。所有还没有牌桌演出的功能，都先做成这种页面。

@@ -28,4 +28,5 @@ include(
     ":core:api",
     ":runtime:sandbox",
     ":runtime:host",
+    ":testing:fakes",
 )

@@ -1,5 +1,8 @@
 package com.simpletavern.app.stage
 
+import com.simpletavern.app.dev.DevTools
+import com.simpletavern.app.dev.TestBench
+import kotlinx.coroutines.flow.drop
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -92,7 +95,9 @@ import com.simpletavern.app.stage.scene.StageRenderer
  * there; with `live` true it opens there and stays movable, for
  * driving it with `adb shell input`; past the newest card it shows the input card being drawn), `draft` (text on
  * the input card), `fakeReply` (boolean: sending streams a canned reply and saves nothing, for the emulator,
- * which has no API key), `swing` (a version swipe frozen that far through, 0..1; negative swipes right).
+ * which has no API key), `swing` (a version swipe frozen that far through, 0..1; negative swipes right),
+ * `scroll` and `fullAt` (with `pos`: the text scroll, and full-screen reading frozen that far closed in; above 1
+ * it opens full screen unfrozen, so the foreground draws the text).
  */
 class StageActivity : ComponentActivity() {
     private lateinit var renderer: StageRenderer
@@ -263,6 +268,8 @@ private fun StageScreen(
     var choice by remember { mutableStateOf<ModelChoice?>(null) }
     var presets by remember { mutableStateOf<List<PresetInfo>>(emptyList()) }
     var panel by remember { mutableStateOf(false) }
+    /** The test bench page (dev/TestBench.kt), from a long press on the frame HUD. */
+    var bench by remember { mutableStateOf(false) }
     val prefs = LocalContext.current.getSharedPreferences("stage", android.content.Context.MODE_PRIVATE)
     /** The choice made last, which new sessions (and ones that name no model) start on. */
     fun lastChoice(): ModelChoice? = prefs.getString("model_preset", null)?.let {
@@ -346,7 +353,8 @@ private fun StageScreen(
         }
         if (start != null && pos != null && !live) sc.frozen = pos
         if (start != null) sc.frozenScroll = scroll
-        if (start != null && fullAt != null) { sc.frozenFull = fullAt; sc.toggleFull() }
+        // Past 1 it is not frozen: full screen closes in and settles, and the foreground takes over the text.
+        if (start != null && fullAt != null) { if (fullAt <= 1f) sc.frozenFull = fullAt; sc.toggleFull() }
         sc.frozenSwing = play.swing
         playing = p; scene = sc
         session = entry
@@ -419,6 +427,15 @@ private fun StageScreen(
             val first = openChat?.let { t.entries.getOrNull(it) }
             first?.let { e -> slotOf(e.id)?.let(renderer.table::jump) }
             if (first != null) scope.launch { open(first, pos, if (pos != null) null else slotOf(first.id)) }
+        }
+    }
+
+    // The test bench changed the data under the stage (an import): the floor and presets are read again. A session
+    // being played is left alone; putting it away reads the floor anyway.
+    LaunchedEffect(Unit) {
+        DevTools.changes.drop(1).collect {
+            presets = runCatching { ModelSettings.presets(core) }.getOrDefault(emptyList())
+            if (session == null) reload()
         }
     }
 
@@ -529,7 +546,8 @@ private fun StageScreen(
         if (hud) {
             var quality by remember { mutableStateOf(renderer.quality) }
             // The header has the top left, so the development HUD keeps to the bottom.
-            FrameHud(stats, quality, onQuality = { quality = it; renderer.apply(it) }, refresh.label, onRefresh, atBottom = true)
+            FrameHud(stats, quality, onQuality = { quality = it; renderer.apply(it) }, refresh.label, onRefresh, atBottom = true,
+                onLongPress = if (DevTools.enabled) ({ bench = true }) else null)
         }
         val chatId = session?.id
         if (panel && chatId != null) {
@@ -539,6 +557,9 @@ private fun StageScreen(
                 onDismiss = { panel = false })
         }
         notice?.let { Notice(it) }
+        val devBusy by DevTools.busy.collectAsState()
+        devBusy?.let { Notice("$it…") }
+        if (bench) TestBench(core, onClose = { bench = false })
         if (!inSession) {
             val t = floor
             if (t != null && t.rows.isEmpty()) {

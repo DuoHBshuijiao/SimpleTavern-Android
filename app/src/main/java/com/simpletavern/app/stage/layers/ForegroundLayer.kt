@@ -1,5 +1,7 @@
 package com.simpletavern.app.stage.layers
 
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.compose.foundation.Canvas
@@ -80,6 +82,8 @@ fun FrameHud(
     onRefresh: () -> Unit,
     /** At the bottom of the screen instead of the top left (a session's header has the top). */
     atBottom: Boolean = false,
+    /** A long press on the readings: the test bench (dev/TestBench.kt). */
+    onLongPress: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val s by stats
@@ -94,6 +98,7 @@ fun FrameHud(
                     s.refreshHz, s.maxHz, s.fps, s.frameMs, s.worstMs, s.gpuMs, s.janksPerSecond, s.skipsPerSecond, CardType.description,
                 ),
                 style = style,
+                modifier = if (onLongPress == null) Modifier else Modifier.pointerInput(onLongPress) { detectTapGestures(onLongPress = { onLongPress() }) },
             )
             // In a session the hand card holds the bottom middle, so the switches stack up at the left.
             val switches: @Composable (@Composable () -> Unit) -> Unit = { content ->

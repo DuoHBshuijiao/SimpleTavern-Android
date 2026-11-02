@@ -50,6 +50,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Test bench (dev/DevRestart.kt): restarts the app's process after a snapshot load or a reset. -->
+        <activity
+            android:name=".dev.DevRestart"
+            android:exported="false"
+            android:process=":restart"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true" />
         <!-- Diagnostic host, reachable by component name (adb shell am start -n ...). -->
         <activity
             android:name=".DebugHostActivity"

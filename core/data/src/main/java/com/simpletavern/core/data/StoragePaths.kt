@@ -18,7 +18,7 @@ class StoragePaths(context: Context) {
     private val appFiles = context.filesDir.let { declared ->
         if (declared.parentFile?.canonicalFile != appData) throw StError.Validation("framework files directory is outside app data")
         val file = appData.resolve(declared.name)
-        if (!OsConstants.S_ISDIR(Os.lstat(file.path).st_mode)) throw StError.Validation("framework files directory is linked or unavailable")
+        if (!isPlainDirectory(file, Os.lstat(file.path).st_mode)) throw StError.Validation("framework files directory is linked or unavailable")
         file
     }
     val root: File = directory(appFiles, "st")
@@ -34,14 +34,21 @@ class StoragePaths(context: Context) {
 
     private fun directory(parent: File, name: String): File {
         val file = parent.resolve(name)
-        val existing = try { Os.lstat(file.path) }
+        // JVM tests (Robolectric) answer a missing path with an empty mode instead of ENOENT.
+        val existing = try { Os.lstat(file.path).takeUnless { it.st_mode and OsConstants.S_IFMT == 0 && !file.exists() } }
             catch (error: ErrnoException) { if (error.errno == OsConstants.ENOENT) null else throw StError.Validation("managed storage unavailable") }
         if (existing == null) {
             if (!file.mkdir()) throw StError.Validation("cannot create managed storage")
-        } else if (!OsConstants.S_ISDIR(existing.st_mode)) throw StError.Validation("managed storage root is linked or not a directory")
+        } else if (!isPlainDirectory(file, existing.st_mode)) throw StError.Validation("managed storage root is linked or not a directory")
         if (file.canonicalFile != file.absoluteFile) throw StError.Validation("managed storage root is redirected")
         return file
     }
+
+    /** A directory that is not a link. A device always reports the file type in [mode]; if a JVM test (Robolectric)
+     *  reports none, java.nio answers instead, without following links. */
+    private fun isPlainDirectory(file: File, mode: Int): Boolean =
+        if (mode and OsConstants.S_IFMT != 0) OsConstants.S_ISDIR(mode)
+        else java.nio.file.Files.isDirectory(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
 
     fun attachmentFile(relativePath: String): File = attachments.resolve(relativePath)
     fun sandboxRoot(sandboxId: String): File {
