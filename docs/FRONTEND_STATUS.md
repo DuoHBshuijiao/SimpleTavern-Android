@@ -1,6 +1,6 @@
 # 安卓前端现状（2026-10-29）
 
-> 新前端的场景设定和开发顺序已定，见 [design/scene-spec.md](design/scene-spec.md) 和 [design/dev-plan.md](design/dev-plan.md)。本文记录的是旧的 Compose 2.5D 前端，阶段 4 完成后整体删除。
+> 新前端的场景设定和开发顺序已定，见 [design/scene-spec.md](design/scene-spec.md) 和 [design/dev-plan.md](design/dev-plan.md)。本文记录的是旧的 Compose 2.5D 前端，M1 完成后整体删除（见 dev-plan「阶段 4 之后」）。
 
 写给下一位接手前端的人（包括云端会话）。代码停在 `main` 的 `214dc77`。后端（`core/*`、`runtime/*`）由 GPT/Codex 负责，前端不改后端，见 [HANDOFF.md](HANDOFF.md)。
 

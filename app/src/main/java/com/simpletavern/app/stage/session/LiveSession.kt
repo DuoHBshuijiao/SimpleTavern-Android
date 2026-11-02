@@ -197,8 +197,10 @@ class LiveSession(
     private fun publish() {
         val lv = live
         // The live reply is saved: drop it once its candidate has its text (or after a while, whatever happened).
+        // A new version must have landed in the node it is a version of, not just in the node it was written in.
         if (lv?.savedAs != null) {
-            val saved = nodes.any { n -> n.candidates.any { it.id == lv.savedAs && it.content.isNotBlank() } }
+            val home = if (lv.target != null) nodes.filter { it.id == lv.target } else nodes
+            val saved = home.any { n -> n.candidates.any { it.id == lv.savedAs && it.content.isNotBlank() } }
             if (saved || SystemClock.elapsedRealtime() - lv.doneAt > 3000) live = null
         }
         pending?.let { (_, before) ->
@@ -209,7 +211,11 @@ class LiveSession(
         var number = 0
         val l = live
         val slot = l?.takeIf { it.target == null }?.let { slotOf(it) }
-        for (node in nodes) {
+        // A new version is written into a node of its own at the end, moved into the node it is a version of only
+        // once it is done: until then everything after that node is the reply being written, not a new card.
+        val targetAt = l?.target?.let { t -> nodes.indexOfFirst { it.id == t } } ?: -1
+        for ((at, node) in nodes.withIndex()) {
+            if (targetAt >= 0 && at > targetAt) break
             val m = node.selected ?: continue
             val suit = suitOf(m.role) ?: continue
             val texts = node.candidates.map { it.content }
@@ -260,6 +266,24 @@ class LiveSession(
         scope.launch {
             runCatching { if (isGroup) core.startGroupGeneration(chatId, body) else core.startGeneration(chatId, body) }
                 .onFailure { e -> pending = null; live = null; refreshGenerating(); publish(); _notices.tryEmit(e.readable()) }
+        }
+        return true
+    }
+
+    /**
+     * Asks again for a reply to the player's message at the end, which got none (it failed, or was stopped before
+     * a word came); false when there is nothing to answer or a reply is being written.
+     */
+    fun retry(): Boolean {
+        val last = _cards.value.lastOrNull() ?: return false
+        if (_generating.value || last.suit != Suit.USER || last.live) return false
+        live = Live("", "", null, nodes.lastOrNull()?.id)
+        refreshGenerating()
+        publish()
+        if (fake) { fakeReply(); return true }
+        scope.launch {
+            runCatching { if (isGroup) core.startGroupGeneration(chatId, null) else core.startGeneration(chatId, null) }
+                .onFailure { e -> live = null; refreshGenerating(); publish(); _notices.tryEmit(e.readable()) }
         }
         return true
     }

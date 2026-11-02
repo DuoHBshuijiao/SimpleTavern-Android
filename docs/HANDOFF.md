@@ -1,124 +1,188 @@
 # SimpleTavern 交接文档
 
-写给接手本仓库的任何工具或人（Claude Code、Codex 等）。
+写给接手本仓库的任何工具或人（Claude Code、Codex 等）。更新于 2026-11-02。
 
-**分工：后端（`core/*`、`runtime/*`）由 GPT/Codex 负责；Claude 只做安卓前端（`app`）。** 前端工作中发现的后端问题只记录、交给后端，不在前端里顺手修。
+**分工**：
+- 安卓前端（`app`）由 Claude 做。
+- 后端（`core/*`、`runtime/*`）原由 GPT/Codex 编写。2026-10-31 起，前端工作中发现的后端问题由我们自己修，修法记进 `E:\SimpleTavern\问题报告.md`。桌面端的后端修复提交到 `SimpleTavern-Desktop` 自己的仓库。
 
 ## 1. 项目初衷
 
 - 作者 Milton 自用，角色和世界观基本都是原创，不依赖社区角色卡。
-- 原来用 JanitorAI，图的是多端云同步。离开的原因：旧 tokenizer 高估 token，实际七八万就按 128K 截断；滚动窗口截断让 API 缓存命中不了；每几十句就得手动总结、开新会话。
-- 没有转向 SillyTavern：设置拆得很碎、看不出是否已保存；添加 API 时参数繁多、"测试"总报错；世界书、正则对原创玩法是负担；安卓上要靠 termux。
+- 原来用 JanitorAI，图的是多端云同步。离开的原因：
+  - 旧 tokenizer 高估 token，实际七八万就按 128K 截断。
+  - 滚动窗口截断让 API 缓存命中不了。
+  - 每几十句就得手动总结、开新会话。
+- 没有转向 SillyTavern：
+  - 设置拆得很碎，看不出是否已保存。
+  - 添加 API 时参数繁多，"测试"总报错。
+  - 世界书、正则对原创玩法是负担。
+  - 安卓上要靠 termux。
 - 所以自己做：比纯 chatbot 多出角色管理和记忆，其他功能"好用就行"。先写了桌面端（`SimpleTavern-Desktop`：Vue 3 + FastAPI + JSON），边写边玩，前后四五个月。
 
 ## 2. 定位
 
-- **手机是主力**，桌面端退居二线。
+- **手机是主力**，桌面端退居二线。安卓端的目标是替代作者现在日常用的 rikkahub（作者定制过的 fork 在 `E:\Rikkahub`）。
 - **同步暂不做**：把桌面数据一次性完整迁移到手机，之后以手机为准。
-- 上下文由作者手动管理，从不开自动总结或自动上下文管理。支持滚动截断和手动锚点截断两种模式；手动锚点保留锚点之前 N 条（N 不含锚点本身，缺省或 0 时不保留），两端一致。
+- 上下文由作者手动管理，从不开自动总结或自动上下文管理。
+  - 支持滚动截断和手动锚点截断两种模式。
+  - 手动锚点保留锚点之前 N 条。N 不含锚点本身，缺省或 0 时不保留。两端一致。
 - 缓存命中率**有意**只做全会话汇总，不需要逐轮明细或导出。
 
 ## 3. 功能取舍（决定 UI 露出什么）
 
 | 级别 | 功能 |
 |---|---|
-| 第一期必须有 | 角色编辑（主流程，写卡要顺手）、聊天（流式、停止、重写、候选、编辑、分叉）、Persona、模型预设（**"测试连接"必须由用户手动点按钮发起**，会产生真实费用；只问必填项：协议、端点、key、模型）、记忆查看/编辑、从桌面 ZIP 导入、原生备份与恢复 |
+| 必须有 | 角色编辑（主流程，写卡要顺手）、聊天（流式、停止、重写、候选、编辑、分叉）、Persona、模型预设（**"测试连接"必须由用户手动点按钮发起**，会产生真实费用；只问必填项：协议、端点、key、模型）、记忆查看/编辑、从桌面 ZIP 导入、原生备份与恢复 |
 | 要有，但不打磨 | 世界书：导入、挂到角色或会话、做小改。导入后不自动启用，作者习惯进会话后按需手动挂载 |
 | 后端保留，UI 暂不露出 | 正则、MVU、KG、TTS、助手/沙箱/MCP、群聊、RikkaHub 导入、订阅登录 |
 | 不搬到安卓 | WebGPU 背景 |
 
+M2 会按 `docs/design/feature-matrix.md`（待建）重新整理，以作者标注的使用频率为准。
+
 ## 4. 工程现状
 
-- 仓库：`E:\SimpleTavern\SimpleTavern-Android`。compileSdk/targetSdk 35，minSdk 26，Kotlin 2.0.21，AGP 8.7.3，Gradle 8.11.1。Android SDK 在 `E:/SimpleTavern/.android-sdk`（见 `local.properties`）。
-- 后端：`core/*` 8 个模块、`runtime/*` 2 个模块。门面是单例 `SimpleTavernCore.get(context)`，没有 DI 框架。前端用到的接口集中写在 [`docs/android/FRONTEND_API.md`](android/FRONTEND_API.md)，更完整的说明在 `docs/android/CORE_API.md`。50 项 JVM 回归测试通过；真机和真实付费上游都还没验收。
-- 流式：`observeGeneration(chatId)` 是 SharedFlow，按会话重放最近 256 条事件（含 Done），新一轮生成会清空旧窗口。正文落库后以 `observeMessages` 为准。
-- 正在生成：`observeActiveTasks()` 按 `chatId` 和 `TaskKind.CHAT_GENERATION / GROUP_GENERATION` 过滤；停止用 `stopTask(taskId)`。
+- 仓库：`E:\SimpleTavern\SimpleTavern-Android`，本地 `main`，**从不推送**。
+  - compileSdk/targetSdk 35，minSdk 26。
+  - Kotlin 2.0.21，AGP 8.7.3，Gradle 8.11.1。
+  - Android SDK 在 `E:/SimpleTavern/.android-sdk`（见 `local.properties`）。
+- 后端：`core/*` 8 个模块、`runtime/*` 2 个模块。
+  - 门面是单例 `SimpleTavernCore.get(context)`，没有 DI 框架。
+  - 前端用到的接口在 [`docs/android/FRONTEND_API.md`](android/FRONTEND_API.md)，更完整的说明在 `docs/android/CORE_API.md`。
+- 流式：
+  - `observeGeneration(chatId)` 是 SharedFlow，按会话重放最近 256 条事件（含 Done）。新一轮生成会清空旧窗口。
+  - 正文落库后以 `observeMessages` 为准。
+- 正在生成：`observeActiveTasks()` 按 `chatId` 和 `TaskKind.CHAT_GENERATION / GROUP_GENERATION` 过滤。停止用 `stopTask(taskId)`。
+- 重新生成：后端先在会话末尾追加一条新节点边写边存（每 500 ms 落库一次），写完由 `commitRegeneration` 并进目标消息成为新候选。前端在这期间要忽略目标之后的节点（见 `LiveSession.publish`）。
+- `startGeneration(chatId, null)`：不加新的用户消息，直接要一次回复。前端的"重试"用它。
 
 ## 5. 前端现状
 
-> 2026-10-29 前端暂停，等三维场景技术选型定下来再继续。现状、作者反馈、已知问题和选型备选见 [FRONTEND_STATUS.md](FRONTEND_STATUS.md)。
+### 两套前端
 
-`app` 已接入 Compose（BOM 2024.09.00 + activity-compose + lifecycle-compose），`MainActivity` 是启动入口。原来的诊断宿主 `DebugHostActivity` 不再出现在桌面图标里，可用 `adb shell am start -n com.simpletavern.app.debug/com.simpletavern.app.DebugHostActivity` 打开。
+- **新前端（牌桌）**：Filament 三维场景，代码在 `app/src/main/java/com/simpletavern/app/stage/`，入口 `StageActivity`，桌面图标「牌桌」。这是现在开发的前端。
+- **旧前端**：Compose 2.5D，入口 `MainActivity`。2026-10-29 停止开发，记录在 [FRONTEND_STATUS.md](FRONTEND_STATUS.md)。M1 完成后整体删除，之前不要动它。
 
-首页牌架、牌组、设置的洗牌翻牌已能编译（2026-10-29 `:app:assembleDebug` 通过），还没在真机上验收。各场景和转场帧可以在 JVM 上截图检查，见下方"截图检查"。
+### 设计文档
 
-| 文件（`app/src/main/java/com/simpletavern/app/`） | 内容 |
+- [design/scene-spec.md](design/scene-spec.md)：场景设定，每个演出的样子。
+- [design/dev-plan.md](design/dev-plan.md)：开发顺序。每个阶段下面的「进度」和「真机反馈」块是流水账，记着改了哪些文件、为什么这样定、真机读数。**接手前先读它。**
+- `docs/design/deck-prototype.html`、`rack-prototype.html`、`sketch-*.png`：早期原型和草图，部分已被 scene-spec 取代。
+
+### 进度
+
+| 阶段 | 内容 | 状态 | 提交 |
+|---|---|---|---|
+| 0 | Filament 地基：不透明 SurfaceView、背景作为第一个 view、硬阴影（DPCF 在 13 Ultra 上太贵）、离线 IBL | 验收 | 79ba591 |
+| 1 | 牌与牌面：弯曲与厚度（`card_bend.inc`）、牌组、整边掀牌、衬线中文字体、牌面排版（点数 = 消息序号，花色 = 发言角色，Markdown） | 验收 | 79ba591、be24694、8dbed72 |
+| 2 | 会话牌列（只读）：真实会话翻牌、牌内滚动与滚动记忆、全屏阅读（推拉镜头 + 两层正文） | 验收 | 3b1bf20、c48749d |
+| 3 | 写牌与生成：抽输入牌、键盘时镜头下压、上甩发送、流式出字与金光、停止、换版本与重新生成、思考内容 | 验收 | 2f96951 |
+| 4 | 牌桌首页与转场：地面网格（行 = 角色，A 列 = 角色牌组，其后是会话）、升起与收牌转场、新会话、预测性返回；提前做了本局模型面板（`ModelPanel`） | 验收 | 2f96951、734f1fc，stage4c 修正见下 |
+
+stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的修正：
+- 牌组升到离地 55 cm，会话就站在那里。进场 3.4 秒，收牌 2.6 秒。
+- 空白牌留在空中牌组底部，最后才落下。
+- 收牌时输入牌一起合拢。
+- 预测性返回不再和到场弹簧抢进度。
+- 重新生成不再多出一张牌，换版本不再闪旧正文。
+- 最后一条是自己的消息且没有回复时，可以左滑重试。
+
+2026-11-02 真机复测通过，只剩下面"已知问题"第一条。
+
+### 已知问题
+
+1. **进入全屏阅读时，斜体文字颜色突然变淡一截**（2026-11-02 真机发现，未修）。
+   - 初步判断：牌上的正文是贴图，和纸面一起经过场景光照与色调映射，被整体压暗。进入全屏后，正文改由 `session/FullText.kt` 直接画在屏幕上，用的是原始墨色，不经过光照。
+   - 斜体是 `CardPrint.ART_INK` 的 `muted`（0x6E5B47）。近黑的正文看不出差别，中间调的斜体就显得浅了。
+   - 修法方向：全屏文字按纸面在场景里实际被压暗的比例调整墨色，让交接前后同色。可以在交接那一刻量出纸面的屏幕颜色来换算。
+2. **帧率**：会话里约 90 fps，牌桌约 110 fps（13 Ultra，目标 120）。作者打算在真机上集中优化。HUD 有「补光」开关做对比。
+3. **群聊没测**：后端支持，牌桌暂无入口。`LiveSession` 已按 `startGroupGeneration` 写好，但没跑过。
+4. **测试数据**：Abelard 新建会话的开场白显示成 "None"，是测试数据的问题，还没查。
+5. **模拟器测不了**的：转场掉帧，只能拿到头尾两帧；系统返回手势触发不了。这两项每次都要在手机上看。
+
+### 新前端的文件（`app/src/main/java/com/simpletavern/app/stage/`）
+
+| 文件 | 内容 |
 |---|---|
-| `MainActivity.kt` | 入口，edge-to-edge，`TavernTheme { TableApp() }` |
-| `ui/table/TableApp.kt` | 总控：牌架（home）与牌组两个场景，新局卡和设置盖在上面。抽牌（牌架→牌组）、收牌（牌组→牌架）、直接发牌（新局后）三种转场都在这里驱动；返回键在牌组里等于收牌 |
-| `ui/table/ShuffleReveal.kt` | 两种出场：`CascadeReveal`（设置）——上方一叠牌一张张往下落成一摞（瀑布式，每落一张轻震），顶牌拿起翻开成设置页；退出时设置页翻回牌背缩回，整摞掉出画面。`DropReveal`（角色卡）——界面隐去，一副牌从空中落到桌上，镜头推近，翻开第一张；关闭时倒放。动画值只在图层里读，不重组页面 |
-| `ui/table/CharacterFace.kt`、`ui/setup/CharacterViewModel.kt` | 角色卡正面：头像、名字、简介、性格/外貌、情景/世界观、系统提示词、首句、额外首句（存进 `extraJson.extraFirstMessageEntries`，与桌面一致）、示例对话。新建与编辑共用，未知字段原样保留。牌架上点角色名进入编辑 |
-| `ui/rack/RackScreen.kt`、`RackViewModel.kt` | 首页牌架：整个平面先在桌面内转 `TURN`（-27°）再向后倾 `TILT`（44°），共用一个镜头。左右为角色（最近玩过的在前），上下为会话（新的在上），上方一格空位、下方是"＋ 新局"和虚线空位，最后一列是"＋ 新角色"。拖动先判定轴向，有惯性、边界回弹和撞边重震；焦点附近的牌抬起，3 天内暖橙光、7 天内蓝灰光。左下角是固定位置的角色名牌（标签盖章、名字上滑），金线从焦点牌连到名牌 |
-| `ui/theme/Table.kt` | 牌桌配色（亮色象牙/金，暗色酒红/金）、金箔渐变、衬线字体字号 |
-| `ui/card/CardArt.kt` | 牌面（金箔外框、内金线、四角弧饰、角标点数＋花色、首字放大的红色字头、底部渐隐）、牌背（酒红底＋金色斜格＋❦） |
-| `ui/deck/DeckGeometry.kt` | 牌在纵列中的位置和倾角（移植自牌堆原型的 `slot()`），`TILT` 与 `CAMERA` 两个常量 |
-| `ui/deck/DeckViewModel.kt` | 由牌架指定打开哪个会话；消息、流式、生成状态合成为 `DeckUiState`（`cardsFor` 标明牌属于哪个会话，新牌组加载完前不会露出上一副牌）；发送、停止、切换候选、重抽 |
-| `ui/deck/DeckScreen.kt` | 牌组主页面，全屏绘制：牌是扑克比例（63×88），尺寸只取决于整屏，不随输入法变化；角色名和会话名悬浮在场景顶部、带极淡的渐变；底部 menu/setting 是手里捏着的两张交叠的牌，叠画在牌堆上（menu = 收回牌架）；生成中屏幕边缘金光呼吸。`DeckEntrance` 的 `flight`/`deal` 驱动入场：中间那张牌从牌架上的位置、姿态和大小起飞，半途翻面，落定后其余牌从它身后展开，页眉页脚随后滑入 |
-| `ui/deck/DeckOverlays.kt`、`LiftOverlay.kt` | 全屏读牌、全屏写牌（从被点的牌原地放大）；设置牌：模型预设的新建/编辑/删除/测试连接、这一局用哪个预设、导入 ZIP |
-| `ui/deck/DeckCurl.kt` | 写牌：牌堆上那张牌背捏住近端整条边卷起——远端 20% 留在牌堆上，中段绕圆柱卷过 180°−倾角，剩下的部分正对镜头成为书写面。卷曲按条带投影成透视四边形贴牌背/牌面纹理（`CurlProjector` 与 RenderNode 的相机一致），卷到位后换成真正的输入框 |
-| `ui/setup/SetupViewModel.kt` | 模型预设（只在设置里配：协议、地址、模型、Key；编辑时保留其他配置键）、会话所用预设、导入 ZIP |
+| `StageActivity.kt` | 入口，Compose 叠层（页眉、手牌、模型面板、全屏文字、输入框），预测性返回，调试用的 intent 参数 |
+| `scene/StageRenderer.kt` | Filament 引擎、两场景切换、到场进度 `arrive`（升起/收牌/跟手）、阴影与补光开关 |
+| `scene/TableScene.kt` | 牌桌地面网格，角色行和会话牌组，拖动与选中 |
+| `scene/SessionScene.kt` | 会话牌列：布局、翻牌、抽输入牌、发送、换版本、重新生成、重试、全屏阅读、升起与收牌 |
+| `scene/CardBody.kt`、`CardGeometry.kt` | 牌的网格、弯曲、厚度、牌堆 |
+| `scene/CardPrint.kt`、`CardMarkdown.kt`、`CardType.kt` | 牌面和牌背的印刷、Markdown 排版、字体 |
+| `scene/FacePool.kt` | 牌面贴图池 |
+| `scene/ColumnLayout.kt`、`Motion.kt` | 牌列几何，缓动工具 |
+| `scene/BackdropPass.kt`、`StudioLight.kt` | 背景、影棚光 |
+| `scene/FullOverlay.kt` + `session/FullText.kt` | 全屏阅读时由 Android 直接画在屏幕上的正文 |
+| `session/LiveSession.kt` | 会话数据层：消息、流式、生成状态、发送、停止、换版本、重新生成、重试 |
+| `session/SessionPlay.kt`、`SessionSource.kt`、`SessionHeader.kt` | 打开会话、牌桌数据、页眉 |
+| `session/ModelPanel.kt` | 本局模型与思考深度面板，照桌面端 `ModelControlPanel`（key 遮罩加显示开关） |
+| `layers/ForegroundLayer.kt` | 屏幕边缘光（生成开始时自下而上扫一次，之后只留顶部极光） |
+| `table/TableOverlay.kt` | 牌桌上的文字叠层 |
+| `src/main/materials/*.mat` | Filament 材质（`card.mat` 里有正文窗口和 sRGB 混合） |
 
-已实现的交互：
+## 6. 下一步
 
-- 上下拖动浏览历史，带惯性和两端回弹；每换一张牌有一次轻触觉反馈。
-- 点正面牌全屏阅读；点其他牌把它拨到正面。
-- 点或下拉下方盖着的牌开始写；写的时候上方正文整体上移。
-- 正面牌左右滑切换候选；在最新一条回复的最后一个候选上继续左滑，就是重抽。有多个候选时，正面牌后面露出一两张牌背。
-- 生成中：新牌显示"落笔中"并实时出字，底部有"停 ■"，屏幕边缘金光呼吸。思考阶段显示"思索中"。
-- 错误显示在底部状态行，4 秒后消失。
+按 dev-plan「阶段 4 之后」：
 
-还没做、或只是占位的：
+1. **M0 测试底座**（下一个阶段）：
+   - 数据库快照的存档和读档。
+   - 手机上能从应用里导入测试数据，或一键重置。
+   - 应用内假模型：可以模拟慢、中断和报错。
+   - 用假模型驱动的自动测试。
+2. **M1 能日常用的 MVP**：
+   - 账簿纸风格的普通页面，接上角色、会话、消息的增删改，消息的编辑、删除、分叉、截断都在这里。
+   - Persona、世界书、搜索、图片、预设、导入导出。
+   - 完成后删除旧前端。
+3. **M2 功能补齐**：对照桌面端和 `E:\Rikkahub` 整理功能对照表，按作者标的频率成批接入。
+4. **M3 起**：按使用频率把入口逐个换成 scene-spec 里的演出。
 
-- 长按牌架上的会话：牌抬起，下面打开暗格，确认后牌落进去消失，下面的会话依次补位。
-- 没有预设时点"＋ 新局"会打开设置去建预设；新建角色不再问连接。
-- 没有音效（原型里有）；角色主题色暂由角色 ID 哈希出色相，角色卡里还没有颜色字段。
-- 编辑消息、分叉、附件、记忆、＋半屏面板都还没做；新建会话只有临时流程（不选 Persona、不能编辑已有角色或预设），不是设计稿里的三按钮准备页。
-- 每个会话最多读最近 500 条消息。
+全屏斜体变淡可以在 M0 期间顺手修。
 
-截图检查：`app/src/test/.../ScreenshotTest.kt` 用 Roborazzi + Robolectric 原生图形把牌组、牌架、空牌架、抽牌转场的 7 帧、洗牌翻牌的 7 帧渲染成 PNG（`app/build/outputs/roborazzi/`）。运行 `.\gradlew.bat :app:testDebugUnitTest`。注意：截图里的 3D 透视与真机 RenderNode 可能有出入，倾角和镜头距离以真机为准。`ScreenshotTest` 里还有一项点击测试，确认倾斜牌架上点正中会打开会话、点相邻的牌会把焦点移过去。总览图见 `docs/design/screens-2026-10-29.png`。
+## 7. 工作约定
 
-国内网络下 Gradle 拉 Google/Maven Central 时常 TLS 握手中断。可以用一个只在本机的 init 脚本，在 `settingsEvaluated` 里把 `https://maven.aliyun.com/repository/google` 和 `/public` 插到 `dependencyResolutionManagement.repositories` 最前面，再加 `--init-script`；依赖进了缓存之后可以加 `--offline`（仍要带同一个 init 脚本）。
+- **语言**：作者写中文，回复、文档、提交说明都用中文。
+- **提交**：只在作者要求时提交，提交到本地 `main`，不推送。提交说明末尾加 `Co-Authored-By`。
+- **发包**：
+  - 不为一两处修改单独发包。攒够 10–20 个需要手测的点再发一版。
+  - 每版附一份说明：版本号、改了什么、五分钟以内的手测项、自动测试覆盖了什么。
+  - 发给作者的是 profile 包：和 debug 同包名、同签名，但不可调试，测得出真实帧率。复制到 `build/SimpleTavern-<tag>-profile.apk`。
+  - versionCode 是 2026-01-01 起的分钟数。HyperOS 安装器对同版本号只给「打开」，所以不要发旧包。
+- **动画自己先测**：
+  - 录屏后逐帧看，模拟器上用冻结进度截图（`--ef enterAt`、`--ef pos` 等，见 `tools/stage-shots/`）。
+  - 作者能一眼看出运动中的瑕疵，单帧看不出的接缝也算问题。
+- **信息怎么展示跟桌面端走**（`SimpleTavern-Desktop/frontend/src`）。不要自作主张隐藏信息，比如 API key 是遮罩加显示开关。
+- **真实生成链路**用本地假模型测：`python -u tools/mock-llm/server.py`，再 `adb reverse tcp:8765 tcp:8765`。模拟器上已有预设「Mock」。
 
-## 6. 接手后先做什么
+## 8. 安全红线
 
-1. ~~首次构建~~（已完成，2026-10-29 构建通过）。首次构建需要联网拉新依赖（不要加 `--offline`）：
-   ```powershell
-   cd E:\SimpleTavern\SimpleTavern-Android
-   .\gradlew.bat :app:assembleDebug --no-daemon --console=plain
-   ```
-   只在 `app` 里修编译错误，不改后端。
-2. 装到真机，用一个已导入数据的会话检查：
-   - 倾斜方向：上方旧牌应当上边缘朝向镜头，下方的牌下边缘朝向镜头，跟牌堆原型一致。如果整体反了，把 `DeckGeometry.TILT` 改成 `-1f`。
-   - 透视强弱：如果太平或太夸张，调 `DeckGeometry.CAMERA`（乘以屏幕密度后作为相机距离，越小透视越强；现为 14）。
-   - 牌架：倾角 `RackGeometry.TILT`、平面转角 `TURN`、镜头 `CAMERA`、焦点位置 `PIVOT_Y`；斜向拖动是否顺手，点牌是否点得准。
-   - 转场：牌架→牌组（抽出、半空翻面、落定后展开）、menu 或返回键收回、设置的洗牌翻牌、读牌/写牌从被点的牌放大。节奏在 `TableApp.draw/putBack` 的 spring 参数和 `ShuffleReveal` 的时间常量里调。
-   - 手势冲突：写牌时在输入框里上下拖动、正面牌的横滑和纵列的竖拖是否互相抢。
-   - 键盘弹出后，写牌区域不能被挡住。
-   - 发送、流式出字、停止、重抽、切换候选都走一遍。后端报错要能在底部状态行看到。
-3. 后端问题记到单独的问题报告里交给 GPT，前端不动后端。
+- `E:\SimpleTavern\.tools\testdata\desktop-export.zip` 里有 10 个明文 API key。不要分享、发布，也不要推到手机上。
+- 手机上的 `com.simpletavern.app.debug` 有真实聊天数据。**不要卸载、不要清数据**；connected test 已配置为保留安装。
+- `TestDataImport` 会写应用数据。只在模拟器上、显式传 `importTestData=true` 时运行，不要对手机运行。
+- 不要往应用里输入任何真实 API key，聊天里贴过的也不行，也不要写进文件。模拟器上导入的预设（DeepSeek、Google AI Studio、Minimax、OpenRouter）带真实 key，不要打开它们的编辑页。
 
-## 7. 前端设计方向（已定）
+## 9. 构建与工具
 
-- 视觉锚点是**扑克牌**，华丽的装饰风格，不走科幻触感。底色以黑白为主，主题色只用在少数地方；偏好衬线字体；**不要聊天气泡**。
-- 操作要像游戏一样有"演出感"（参考 Persona、全境封锁、死亡空间的 UI）。作者大概率是唯一用户，可以为体验牺牲"秒开即用"，效果的性能成本不是问题。
-- **首页是牌架**：左右滑选角色，上下滑选会话；镜头倾斜并镜像，方便右手拇指沿 45–60° 方向滑动；有边界，缺的位置放空白占位牌（上方、下方都要有）。角色名是固定位置的一行浮动文字，牌上只写会话名。
-- **会话就是一副牌**：选中后以弹簧动作从牌架里抽出，悬停在画面中央、纵向铺满。中间一张牌正对镜头，显示最新回复；上下各有几张逐级倾斜的牌，内容眼力好也能看清；上下滑浏览历史，点击进入全屏。候选回复是叠在当前牌后面的牌，状态显示在屏幕边缘。
-- **牌组纵列从上到下**：旧历史的薄牌边、两张弯折牌、正面大牌、一张背面朝上的牌（抽它就是写新消息）、薄牌边，最底部两个 tab：menu 和 setting。见 `docs/design/sketch-deck-layout.png`。
-- **写新消息**：像赌场里看底牌那样，手指捏住牌背近端，把牌卷起来朝向镜头，不是对折。卷起后远端剩一小条牌背，近端成为输入面；下压再上甩就是出牌。全屏编辑时整张牌被拿起，当前正文向上收起。见 `docs/design/sketch-draw-card.png`。
-- **设置**：一段洗牌动画（riffle 或 cascade）盖住屏幕，然后翻开一张牌，牌面就是设置页。
-- **其他已定交互**：
-  - ＋ 是半屏面板，记忆设置放在里面；右上角是熟悉的新建会话按钮。
-  - 新会话的准备方式：角色、用户身份、情景三个圆角按钮各自展开成列表，下面是"新建会话"按钮。
-  - 历史列表：用柔光表示新近程度（暖橙 = 2–3 天内，蓝灰 = 3–7 天，无光 = 更早），左侧用角色主题色的线把同一系列串起来；标题不加副标题，也不需要图例。
-  - 群聊里玩家固定扮演一个角色。
-- 动效备选：角色主题色加两三种邻近色的极光；新分支时一道光从手机底部沿屏幕边缘升到顶部后消失；幕与幕之间用柔和的光线分隔。
+- 国内网络下 Gradle 拉 Google/Maven Central 时常 TLS 中断。用本机 init 脚本 `E:/SimpleTavern/.tools/mirrors.init.gradle.kts`（阿里云镜像，内容也在 `FRONTEND_STATUS.md` §6），依赖进缓存后加 `--offline`：
+  ```powershell
+  .\gradlew.bat --offline -q -I E:/SimpleTavern/.tools/mirrors.init.gradle.kts :app:assembleProfile
+  ```
+- Filament 固定 1.75.1（1.76 起要 compileSdk 37）。工具在 `E:/SimpleTavern/.tools/filament-1.75.1/bin/`：
+  - matc：`local.properties` 里的 `filament.matc`，构建时重编材质。
+  - matinfo：查看生成的着色器。
+  - cmgen：`tools/studio-light/studio.py` 用它重新生成 IBL。
+- 模拟器：AVD `st34` 在 `E:/SimpleTavern/.tools/avd`（API 34，1179×2619，`-gpu host`）。画面发灰、HUD 不见时，是主机 GPU 管道卡住了：`adb emu kill` 后重启。模拟器上的 GPU 耗时没有参考价值。
+- 截图与录屏（`tools/stage-shots/`）：
+  - `shot.sh`：冻结时间截图。应用启动要 10–16 秒，用 `WAIT=10~16`。
+  - `rec.sh`：录屏并切帧。模拟器会降到 720×1280。
+  - `grid.py`、`sheet.py`：拼图。
+  - Git Bash 下 adb 的 `/sdcard` 路径要加 `MSYS_NO_PATHCONV=1`。
+- 会话调试参数：
+  - `--ei chat N`：打开第 N 个会话，按最近游玩排序，logcat 里是 `session N:`。
+  - `--ef pos P`、`--ez live true`、`--es draft X`、`--ef enterAt a`、`--ef swing p`、`--ef fullAt`。
+- 模拟器上手势的坐标：从牌上正文起手的滑动会滚动正文。换版本和抽牌要从正文下方（y≈1880–1945）起手。
 
-参考原型（浏览器直接打开）：
-
-- `docs/design/deck-prototype.html`：牌堆。纵列几何、抽牌卷角、全屏读写，都以它为准。
-- `docs/design/rack-prototype.html`：牌架。首页的滑动方向、倾斜镜头、抽出牌组。
-
-## 8. 已被作者否定的结论，不要再提
+## 10. 已被作者否定的结论，不要再提
 
 - "两端都只有滚动窗口，重现了 Janitor 的问题"：支持手动锚点截断。
 - "总结和截断脱钩是高危问题"：作者不用自动总结。

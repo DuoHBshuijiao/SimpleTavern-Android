@@ -46,11 +46,12 @@ import kotlin.math.tan
  * Arriving (scene-spec §6) and leaving (§18): [arrive] runs 0 → 1 as the session rises from its deck lying on
  * the floor at the origin, and back down to put it away. At 0 every card lies in that deck, back up, at its
  * place in it (oldest on top, blanks at the bottom, squeezed to the deck's thickness on the floor, [deckCards]).
- * First the whole deck lifts off the floor into the air ([LIFT]), the camera following it; then it opens: the
- * older stack flies up first, then the cards near the newest one by one, the newest turning to face the camera
- * last, at the same moment the camera, coming up from the floor's view, reaches eye level. Put away, the same
- * runs backwards: the column closes back into the deck in the air, newest first, and only then does the deck
- * go down.
+ * First the whole deck lifts off the floor high into the air ([LIFT], over half a metre), the camera following
+ * it more slowly, so the floor falls away below; then it opens: the older stack flies up first, then the cards
+ * near the newest one by one, the newest turning to face the camera last, at the same moment the camera, coming
+ * round from the floor's view, reaches eye level. The blanks, the bottom of the deck, stay in the air until
+ * the newest card leaves them and go under it with it. The session stands up there. Put away, the same runs
+ * backwards: the column closes back into the deck in the air, newest first, and only then does the deck go down.
  *
  * Full-screen reading draws its text on the screen itself, through [overlay], once the camera has closed in:
  * a texture, however fine, is resampled on its way to the screen. The card shows plain paper under it.
@@ -182,6 +183,7 @@ class SessionScene(
     private fun hintOf(k: Int, v: Int): String? {
         val c = cards.getOrNull(k) ?: return null
         if (writtenNow(k, v)) return if (c.thinking) "思考中" else null
+        if (canRetry(k)) return RETRY_HINT
         val r = reasoningOf(k, v)
         return if (r.isBlank()) null else "思考 ${r.length} 字 · 双击全屏查看"
     }
@@ -236,6 +238,8 @@ class SessionScene(
     var arrive = 1f
     /** How thick the deck lay on the floor, in cards (see [TableScene.cardsAt]). */
     var deckCards = 40
+    /** Height of the reading slot this frame: the column stands where the deck was lifted to ([lifted]). */
+    private var slotY = HOLD_Y
     // The window of single cards this frame, for the order they fly in.
     private var arriveLo = 0
     private var arriveHi = 0
@@ -536,6 +540,15 @@ class SessionScene(
         return true
     }
 
+    /** The player's message at the end got no reply (it failed or was stopped): swiping it left asks again. */
+    private fun canRetry(k: Int): Boolean {
+        val c = cards.getOrNull(k) ?: return false
+        return k == count - 1 && c.suit == CardPrint.Suit.USER && !c.live && !generating
+    }
+
+    /** Asked when the player's unanswered message is swiped left: ask for its reply again (false: it could not). */
+    var onRetry: (() -> Boolean)? = null
+
     /** The newest reply on its last version: the card under it is a new one, to be written. */
     private fun canRewrite(k: Int): Boolean {
         val c = cards.getOrNull(k) ?: return false
@@ -547,6 +560,8 @@ class SessionScene(
         val n = swingVersions
         return when {
             dir > 0 && canRewrite(swingCard) -> n
+            // Left on an unanswered message asks for its reply: no version comes up, the card only stretches.
+            dir > 0 && canRetry(swingCard) -> -1
             n < 2 -> -1
             else -> ((swingFrom + dir) % n + n) % n
         }
@@ -578,6 +593,11 @@ class SessionScene(
         swingHeld = false
         stretch.target = 0f
         val far = abs(swingPx) > cardPx() * Card.W / Card.H * 0.22f || abs(vxPx) > 1400f && sign(vxPx) == sign(swingPx)
+        if (stackDir == 0 && far && swingPx < 0f && canRetry(swingCard) && onRetry?.invoke() == true) {
+            // The reply is drawn off the deck as one that was sent for.
+            sent = true
+            stackP.target = 0f; return -1
+        }
         if (stackDir == 0 || !far) { stackP.target = 0f; return -1 }
         // The stack keeps showing the version it started from until the swipe is through.
         shownOver[swingCard] = swingFrom
@@ -740,7 +760,8 @@ class SessionScene(
         for (b in bodies) b.showText(null, null, 0f, blank, sampler)
         fullText?.let { engine.destroyTexture(it.texture) }
         if (n != null) {
-            if (same || faces.shows(old, orderOf(old))) engine.destroyTexture(n.texture)
+            // It lingers only for a card that still shows that text: not one that went on to another version.
+            if (same || faces.shows(old, orderOf(old)) || textStampOf(old) != textStamp) engine.destroyTexture(n.texture)
             else { lingering.remove(old)?.let { engine.destroyTexture(it.texture) }; lingering[old] = n }
         }
         normal = null; fullText = null
@@ -761,6 +782,7 @@ class SessionScene(
     // --- frame ---------------------------------------------------------------------------------------------
     fun update(dt: Float) {
         time += dt
+        slotY = HOLD_Y + lifted()
         frozen?.let {
             if (it > count - 1 && count > 0) inputOn = true
             position.value = it; position.target = it; position.velocity = 0f
@@ -792,13 +814,14 @@ class SessionScene(
         lowered.target = if (inputOn) loweringFor(keyboardPx) else 0f
         lowered.advance(dt)
         dropNow = lowered.value * worldPerPx()
-        val eyeY = HOLD_Y - dropNow
-        // Arriving, the camera follows the deck up off the floor, then comes up from the floor's view of it to eye
-        // level with the slot as it opens.
-        val c = Motion.smooth(SPREAD_FROM * 0.6f, 1f, arrive)
+        val eyeY = slotY - dropNow
+        // Arriving, the camera follows the deck up off the floor, a little slower than it rises, so the deck comes
+        // closer as the floor falls away below; then it comes round from the floor's view to eye level with the
+        // slot as the deck opens.
+        val c = Motion.smooth(CAM_FROM, 1f, arrive)
         val lift = lifted()
         val tp = TableScene.PITCH * PI.toFloat() / 180
-        val ey = Motion.mix(TableScene.DIST * kotlin.math.sin(tp) + lift * 0.85f, eyeY, c)
+        val ey = Motion.mix(TableScene.DIST * kotlin.math.sin(tp) + lift * CAM_FOLLOW, eyeY, c)
         val ez = Motion.mix(TableScene.DIST * kotlin.math.cos(tp), dist, c)
         val ty = Motion.mix(lift, eyeY, c)
         fovCam = Motion.mix(TableScene.FOV, fovNow, c)
@@ -806,15 +829,18 @@ class SessionScene(
         camera.lookAt(0.0, ey.toDouble(), ez.toDouble(), 0.0, ty.toDouble(), 0.0, 0.0, 1.0, 0.0)
         engine.lightManager.let { lm ->
             val li = lm.getInstance(fill)
-            val ly = HOLD_Y + FILL_FROM[1]; val lz = dist * FILL_FROM[2]
+            val ly = slotY + FILL_FROM[1]; val lz = dist * FILL_FROM[2]
             lm.setPosition(li, FILL_FROM[0], ly, lz)
-            lm.setDirection(li, FILL_AT[0] - FILL_FROM[0], HOLD_Y + FILL_AT[1] - ly, FILL_AT[2] - lz)
+            lm.setDirection(li, FILL_AT[0] - FILL_FROM[0], slotY + FILL_AT[1] - ly, FILL_AT[2] - lz)
         }
 
-        // The card drawn off the deck: the input card while it is short of the slot, or a reply that arrived.
+        // The card drawn off the deck: the input card while it is short of the slot, or a reply that arrived. Not
+        // while arriving or leaving: then every card goes with the column into the deck (a spring a hair short of
+        // the input card left it standing in the air while the rest was put away).
         val drawn = when {
-            inputOn && s < inputIndex -> inputIndex
-            drawing >= 0 && s < drawing -> drawing
+            arrive < 1f -> -1
+            inputOn && s < inputIndex - 0.002f -> inputIndex
+            drawing >= 0 && s < drawing - 0.002f -> drawing
             else -> -1
         }
         // Closed in and still: the foreground draws the text, the card shows paper under it.
@@ -923,7 +949,7 @@ class SessionScene(
         val f = abs(sin(a))
         // Cards turning into a stack sit slightly askew, as cards do.
         var jx = jitter(i, 1) * 0.012f * f
-        var y = HOLD_Y + layout.y[i]
+        var y = slotY + layout.y[i]
         var z = layout.z[i] + jitter(i, 2) * 0.012f * f
         var jr = jitter(i, 3) * 0.028f * f
         val e = arrivalOf(i)
@@ -957,13 +983,14 @@ class SessionScene(
 
     private fun placeDeck(s: Float, drawn: Int) {
         deckPlace(s, drawn)
-        // Arriving, the blanks come down from the bottom of the deck in the air, first of all as it opens (and
-        // last as it closes again).
-        val e = if (arrive >= 1f) 1f else Motion.smooth(0f, 0.4f, opening())
-        deck.cards = if (e < 1f) squeezed(DECK_CARDS, e) else DECK_CARDS
+        // Arriving, the blanks are the bottom of the deck in the air: they stay there while the cards above them
+        // fly out, and go to their place under the newest card along with it, the last of all (and first as it
+        // closes again). They fill out to their own thickness on the way, so no card is ever missing or added.
+        val e = if (arrive >= 1f) 1f else Motion.smooth(BLANKS_FROM, 1f, opening())
+        deck.cards = if (e < 1f) Motion.mix(DECK_CARDS * deckPitch() / Card.THICK, DECK_CARDS.toFloat(), e).roundToInt().coerceIn(1, DECK_CARDS) else DECK_CARDS
         val thick = deck.thickness
         Matrix.setIdentityM(m, 0)
-        Matrix.translateM(m, 0, 0f, Motion.mix(thick / 2 + lifted(), HOLD_Y + deckAt[0] - thick / 2, e), Motion.mix(0f, deckAt[1], e))
+        Matrix.translateM(m, 0, 0f, Motion.mix(thick / 2 + lifted(), slotY + deckAt[0] - thick / 2, e) + sin(e * PI.toFloat()) * ARC, Motion.mix(0f, deckAt[1], e))
         Matrix.rotateM(m, 0, 90f, 1f, 0f, 0f)
         engine.transformManager.let { it.setTransform(it.getInstance(deck.entity), m) }
         show(deck.entity)
@@ -981,11 +1008,11 @@ class SessionScene(
         val bend = -TableScene.PEEL_ANGLE * peel * (1f - lift)
         body.curl = Curl(0f, 1f, PEEL_START, angle = bend, radius = (PEEL_LENGTH / abs(bend).coerceAtLeast(1e-3f)).coerceAtMost(100f))
         deckPlace(position.value, 0)
-        val rest = HOLD_Y + deckAt[0] + Card.THICK / 2
+        val rest = slotY + deckAt[0] + Card.THICK / 2
         val far = deckAt[1] - Card.H / 2
         val hinge = -Card.H / 2 * (1f - lift)
         Matrix.setIdentityM(m, 0)
-        Matrix.translateM(m, 0, 0f, Motion.mix(rest, HOLD_Y, lift), Motion.mix(far, 0f, lift))
+        Matrix.translateM(m, 0, 0f, Motion.mix(rest, slotY, lift), Motion.mix(far, 0f, lift))
         Matrix.rotateM(m, 0, Motion.mix(90f, 0f, lift), 1f, 0f, 0f)
         Matrix.translateM(m, 0, 0f, -hinge, 0f)
         System.arraycopy(m, 0, base, 0, 16)
@@ -1087,7 +1114,7 @@ class SessionScene(
     private fun stackPlace(body: CardBody, k: Int, pose: Float, z: Float, x: Float) {
         val sp = spread.value
         Matrix.setIdentityM(m, 0)
-        Matrix.translateM(m, 0, x, HOLD_Y + layout.y[k], layout.z[k])
+        Matrix.translateM(m, 0, x, slotY + layout.y[k], layout.z[k])
         Matrix.rotateM(m, 0, layout.angle[k] * DEG, 1f, 0f, 0f)
         Matrix.rotateM(m, 0, -x * 9f, 0f, 0f, 1f)
         Matrix.translateM(m, 0, pose * 0.012f * sp, -Card.H / 2, -z * 0.004f)
@@ -1133,7 +1160,7 @@ class SessionScene(
     private fun block(body: CardBody, from: Int, to: Int, faceDown: Boolean) {
         if (to < from) { hide(body.entity); return }
         val n = (to - from + 1).coerceAtMost(MAX_BLOCK)
-        var y = HOLD_Y + (layout.y[from] + layout.y[to]) / 2
+        var y = slotY + (layout.y[from] + layout.y[to]) / 2
         var z = (layout.z[from] + layout.z[to]) / 2
         var a = if (faceDown) 90f else -90f
         val e = arrivalOf(from)
@@ -1216,11 +1243,16 @@ class SessionScene(
         const val HIDDEN = FAN_CARDS + 0.5f
         /** How high a card rises above its straight path out of the deck. */
         const val ARC = 0.12f
-        /** How high the deck lifts off the floor before it opens (about one and a half cards), by when (of
-         *  [arrive]), and when it starts to open. */
-        const val LIFT = 1.3f
-        const val LIFT_END = 0.32f
-        const val SPREAD_FROM = 0.26f
+        /** How high the deck lifts off the floor before it opens (55 cm: a card is 88 mm tall), by when (of
+         *  [arrive]), and when it starts to open; the session then stands up there. When the camera starts
+         *  coming round to eye level, and how much of the lift it follows before that. When the blanks leave the
+         *  deck in the air (of the opening). */
+        const val LIFT = 5.5f
+        const val LIFT_END = 0.42f
+        const val SPREAD_FROM = 0.38f
+        const val CAM_FROM = 0.3f
+        const val CAM_FOLLOW = 0.8f
+        const val BLANKS_FROM = 0.55f
         /** How strongly the foil of a card being written glows. */
         const val GLOW = 0.55f
         /** The fill: off to the right and below the slot (z as a share of the camera distance), aimed where the
@@ -1242,6 +1274,7 @@ class SessionScene(
         /** What a reply shows before its first words, and the line under the input card's window. */
         private const val THINKING = "*……*"
         private const val INPUT_HINT = "写好后上滑出牌"
+        private const val RETRY_HINT = "没有回复 · 左滑重新请求"
 
         /** A steady pseudo-random value in -0.5..0.5 for card [i]. */
         private fun jitter(i: Int, salt: Int): Float {

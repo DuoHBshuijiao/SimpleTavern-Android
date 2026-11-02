@@ -339,6 +339,11 @@ private fun StageScreen(
         sc.setCards(p.cards.value)
         sc.draft = draft.text
         sc.onSend = { send() }
+        sc.onRetry = {
+            // Nothing to play on: the panel opens instead, as for sending.
+            if (presets.none { it.id == choice?.presetId } && !play.fake && !hasDefault) { panel = true; notice = "先选一个模型"; false }
+            else p.retry()
+        }
         if (start != null && pos != null && !live) sc.frozen = pos
         if (start != null) sc.frozenScroll = scroll
         if (start != null && fullAt != null) { sc.frozenFull = fullAt; sc.toggleFull() }
@@ -421,9 +426,10 @@ private fun StageScreen(
     // last one follows the finger (predictive back), and goes back down only once it is let go.
     PredictiveBackHandler(enabled = inSession) { progress ->
         val sc = scene
-        val putsAway = sc != null && !sc.backPending
+        // Decided once as the gesture starts: once the session follows the finger it no longer stands.
+        val putsAway = sc != null && !sc.backPending && renderer.standing
         try {
-            progress.collect { e -> if (putsAway && renderer.standing) renderer.leaveFollow(e.progress) }
+            progress.collect { e -> if (putsAway) renderer.leaveFollow(e.progress) }
             when {
                 sc?.back() == true -> {}
                 else -> collect()

@@ -254,20 +254,27 @@ class StageRenderer(
     fun leave(done: () -> Unit) {
         if (session == null) { done(); return }
         onLeft = done
+        following = false
         arriveTarget = 0f
         table.visible = true
         if (risenFrom == null) finishLeaving()
     }
 
-    /** The back gesture is being dragged [progress] (0..1) of the way: the session starts down with the finger. */
+    /**
+     * The back gesture is being dragged [progress] (0..1) of the way: the session starts down with the finger, a
+     * little, eased towards where the finger is (gesture events come unevenly). While it follows, nothing else
+     * moves [arrive]: standing back up on its own fought the finger, and the session jumped between the two.
+     */
     fun leaveFollow(progress: Float) {
         if (session == null || arriveTarget < 1f) return
-        table.visible = true
-        arrive = 1f - progress.coerceIn(0f, 1f) * FOLLOW
+        following = true
+        followTo = 1f - progress.coerceIn(0f, 1f) * FOLLOW
     }
 
     /** The back gesture was let go without going back: the session stands up again. */
-    fun leaveCancel() { arriveTarget = 1f }
+    fun leaveCancel() { following = false; arriveTarget = 1f }
+    private var following = false
+    private var followTo = 1f
 
     private fun finishLeaving() {
         closeSession()
@@ -288,16 +295,18 @@ class StageRenderer(
         table.visible = true
         table.ownsCamera = true
         table.resize(width, height)
-        arrive = 1f; arriveTarget = 1f
+        arrive = 1f; arriveTarget = 1f; following = false
     }
 
     private fun advanceArrival(dt: Float) {
         val s = session ?: return
-        if (arrive < arriveTarget) arrive = minOf(arriveTarget, arrive + dt / ENTER_SECONDS)
+        if (following) arrive += (followTo - arrive) * (1f - kotlin.math.exp(-dt * 14f))
+        else if (arrive < arriveTarget) arrive = minOf(arriveTarget, arrive + dt / ENTER_SECONDS)
         else if (arrive > arriveTarget) arrive = maxOf(arriveTarget, arrive - dt / LEAVE_SECONDS)
         val a = fixedArrive ?: arrive
         s.arrive = a
-        table.mist = Motion.smooth(0.2f, 0.8f, a)
+        // The floor stays in sight while the deck lifts away from it, and goes as the deck opens.
+        table.mist = Motion.smooth(0.45f, 0.95f, a)
         // The floor goes once the session stands, and comes back as soon as it starts down.
         table.visible = a < 1f
         if (arriveTarget <= 0f && arrive <= 0f && fixedArrive == null) finishLeaving()
@@ -399,12 +408,13 @@ class StageRenderer(
         // Loads the native libraries; must run before anything touches EntityManager.
         init { Utils.init() }
 
-        /** Rising from the deck takes this long (scene-spec §6, about 1.2 s, plus the lift into the air the author
-         *  asked to see), going back down this long (§18). */
-        const val ENTER_SECONDS = 1.5f
-        const val LEAVE_SECONDS = 0.9f
-        /** How far down the session follows the back gesture before it is let go. */
-        const val FOLLOW = 0.35f
+        /** Rising from the deck takes this long (scene-spec §6; the author asked to see the deck lift well up into
+         *  the air first, and takes up to 5 s of animation), going back down this long (§18). */
+        const val ENTER_SECONDS = 3.4f
+        const val LEAVE_SECONDS = 2.6f
+        /** How far down (of [arrive]) the session follows the back gesture before it is let go: the newest
+         *  cards start closing up, a preview of putting it away. */
+        const val FOLLOW = 0.06f
     }
 
     fun destroy() {
