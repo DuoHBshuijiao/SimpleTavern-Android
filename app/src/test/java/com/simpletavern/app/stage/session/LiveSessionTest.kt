@@ -373,6 +373,38 @@ class LiveSessionTest {
         assertTrue("sizes: ${seen.drop(from).map { it.size }}", seen.drop(from).all { it.size == 3 })
     }
 
+    // --- M1b ---
+
+    @Test fun aFileGoesWithTheMessageAndShowsOnItsCard() = drive {
+        val (s, _) = play("fake-fast")
+        val ref = core.importChatAttachment(s.chatId, "老陈的铺子在巷口第三家。".toByteArray(), "设定.txt", "text/plain")
+        val said = Collections.synchronizedList(mutableListOf<String>())
+        watcher.launch { s.notices.collect { said += it } }
+        assertTrue(onMain { s.send("看看这个", listOf(ref)) })
+        settle(s)
+        assertTrue("no error: $said", said.isEmpty())
+        val card = s.cards.value[1]
+        assertEquals("看看这个", card.markdown)
+        assertEquals(listOf(ref.id), card.attachments.map { it.id })
+        assertTrue("the model is sent the file", fake.requests.last().body.toString().contains("巷口第三家"))
+    }
+
+    @Test fun anErrorRightAfterOpeningIsSaidButNotAgainOnReopening() = drive {
+        val (s, _) = play("fake-500")
+        val said = Collections.synchronizedList(mutableListOf<String>())
+        watcher.launch { s.notices.collect { said += it } }
+        onMain { s.send("在吗？") }
+        settle(s)
+        assertTrue("said: $said", said.any { "500" in it })
+        s.close()
+        val again = withContext(Dispatchers.Main) { LiveSession(core, s.chatId).also { it.load() } }
+        session = again
+        val heard = Collections.synchronizedList(mutableListOf<String>())
+        watcher.launch { again.notices.collect { heard += it } }
+        delay(600)
+        assertTrue("the old error is history: $heard", heard.isEmpty())
+    }
+
     companion object {
         const val PRESET = "fake-llm"
         const val HERO = "hero"

@@ -40,12 +40,17 @@ class MessageAttachmentReader(private val store: AttachmentStore, private val pa
                 val content = FileInputStream(fd).use { input ->
                     val stat = Os.fstat(fd)
                     val limit = if (textual) 1_048_576 else MAX_FILE_BYTES
-                    if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_size !in 1..MAX_UPLOAD_FILE_BYTES)
+                    // A device always reports the file type; a JVM test (Robolectric) reports none, and java.nio answers.
+                    val typed = stat.st_mode and OsConstants.S_IFMT != 0
+                    val regular = if (typed) OsConstants.S_ISREG(stat.st_mode)
+                        else java.nio.file.Files.isRegularFile(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    val size = if (typed) stat.st_size else file.length()
+                    if (!regular || size !in 1..MAX_UPLOAD_FILE_BYTES)
                         throw StError.Validation("attachment is empty, not regular or exceeds input size limit")
-                    val needsUpload = stat.st_size > limit || mime in AttachmentMimeTypes.documents && mime != "application/pdf"
+                    val needsUpload = size > limit || mime in AttachmentMimeTypes.documents && mime != "application/pdf"
                     if (needsUpload) {
                         if (!allowUploads) throw StError.Unsupported("attachment requires a file upload or file copy; not an inline content read")
-                        return@getOrPutSuspend ContextMedia(row.filename, mime, byteSize = stat.st_size.toInt(),
+                        return@getOrPutSuspend ContextMedia(row.filename, mime, byteSize = size.toInt(),
                             sourceMimeType = row.mimeType.takeIf { it != mime }, attachmentId = row.id, uploadFile = file)
                     }
                     val output = ByteArrayOutputStream()

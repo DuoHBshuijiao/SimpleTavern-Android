@@ -1,5 +1,9 @@
 package com.simpletavern.app.stage.session
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import com.simpletavern.core.api.ProviderCatalogEntry
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -71,7 +75,13 @@ class PresetInfo(
     val updatedAt: String,
     val imported: Boolean,
     val config: JSONObject,
-)
+) {
+    /** Signs in with a Google service account (Vertex AI) rather than an API key. */
+    val vertex: Boolean get() = config.text("providerId") == VERTEX
+}
+
+/** The backend's provider id for Vertex AI presets. */
+const val VERTEX = "google-vertex"
 
 object ModelSettings {
     /** Thinking depths as the desktop offers them; null is the preset's own. */
@@ -149,24 +159,55 @@ object ModelSettings {
         val baseUrl: String,
         val models: List<String>,
         val key: String,
+        /** A Vertex AI preset: no key or address of its own (the service account and [location] give them). */
+        val vertex: Boolean = false,
     )
 
     /** Saves [d] (the connection fields only; other configuration a preset carries is kept); returns its id. */
     suspend fun save(core: SimpleTavernCore, d: Draft): String = withContext(Dispatchers.IO) {
         val models = d.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        val missing = listOfNotNull("地址".takeIf { d.baseUrl.isBlank() }, "模型".takeIf { models.isEmpty() }, "API Key".takeIf { d.id == null && d.key.isBlank() })
+        val missing = listOfNotNull("地址".takeIf { d.baseUrl.isBlank() && !d.vertex }, "模型".takeIf { models.isEmpty() },
+            "API Key".takeIf { d.id == null && d.key.isBlank() && !d.vertex })
         if (missing.isNotEmpty()) throw StError.Validation("还差：" + missing.joinToString("、"))
         val now = Instant.now().toString()
         val old = d.id?.let { core.getPreset(it) }
         val config = (old?.configJson?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject())
         d.protocol?.let { config.put("protocol", it) }
-        config.put("baseUrl", d.baseUrl.trim().trimEnd('/'))
+        // A Vertex preset's address is worked out from its project and region when it is configured.
+        if (!d.vertex || config.text("baseUrl").isBlank()) config.put("baseUrl", d.baseUrl.trim().trimEnd('/').ifBlank { "https://aiplatform.googleapis.com" })
         config.put("model", models.first())
         config.put("models", JSONArray(models))
         val id = old?.id ?: UUID.randomUUID().toString().replace("-", "")
         val name = d.name.trim().ifBlank { models.first() }
         core.savePreset(old?.copy(name = name, configJson = config.toString(), updatedAt = now) ?: ModelPreset(id, name, config.toString(), now, now))
-        if (d.key.isNotBlank()) core.setProviderCredential(credentialOf(id, config), d.key.trim())
+        if (d.key.isNotBlank() && !d.vertex) core.setProviderCredential(credentialOf(id, config), d.key.trim())
+        id
+    }
+
+    /**
+     * Puts preset [id] on Vertex AI (feature M14): the service account key file's text [json], whose project it
+     * runs in, at [location]. Without [json] (an edit that did not pick a new file) only the region changes.
+     */
+    suspend fun configureVertex(core: SimpleTavernCore, id: String, json: String?, location: String) = withContext(Dispatchers.IO) {
+        val old = core.getPreset(id)
+        val config = JSONObject(old.configJson)
+        val project = json?.let { JSONObject(it).text("project_id") }
+            ?: config.optJSONObject("googleVertex")?.text("projectId").orEmpty()
+        if (project.isBlank()) throw StError.Validation("服务账号文件里没有 project_id")
+        core.configureGoogleVertexPreset(id, com.simpletavern.core.model.GoogleVertexOptions(project, location.trim().ifBlank { "global" }), old.updatedAt)
+        if (json != null) core.setGoogleVertexServiceAccount(id, json)
+    }
+
+    /** A copy of [p] (feature M06), named as its copy, with its key; returns the new id. A Vertex copy needs its service account again. */
+    suspend fun copy(core: SimpleTavernCore, p: PresetInfo): String = withContext(Dispatchers.IO) {
+        val old = core.getPreset(p.id)
+        val now = Instant.now().toString()
+        val id = UUID.randomUUID().toString().replace("-", "")
+        val config = JSONObject(old.configJson)
+        // A key kept under the old preset's own id goes with the copy under its own.
+        val key = if (p.credentialId == p.id && !p.vertex) core.getProviderCredential(p.id) else null
+        core.savePreset(ModelPreset(id, p.name + "（副本）", config.toString(), now, now))
+        if (!key.isNullOrBlank()) core.setProviderCredential(id, key)
         id
     }
 
@@ -211,7 +252,8 @@ fun ModelChip(choice: ModelChoice?, presets: List<PresetInfo>, onClick: () -> Un
 @Composable
 fun ModelPanel(
     core: SimpleTavernCore,
-    chatId: String,
+    /** The session the panel picks for; null (from the settings page) only manages presets. */
+    chatId: String?,
     choice: ModelChoice?,
     onChoice: (ModelChoice) -> Unit,
     onPresets: (List<PresetInfo>) -> Unit,
@@ -227,6 +269,7 @@ fun ModelPanel(
         runCatching { ModelSettings.presets(core) }.onSuccess { presets = it; onPresets(it) }.onFailure { line = ModelSettings.readable(it) to true }
     }
     fun pick(c: ModelChoice) {
+        if (chatId == null) return
         scope.launch {
             runCatching { ModelSettings.apply(core, chatId, c) }
                 .onSuccess { onChoice(c) }
@@ -259,7 +302,7 @@ fun ModelPanel(
                 }, onLine = { line = it })
             } else {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                    BasicText("本局模型", style = TextStyle(fontFamily = serif, fontSize = 17.sp, color = ivory, letterSpacing = 2.sp))
+                    BasicText(if (chatId == null) "模型预设" else "本局模型", style = TextStyle(fontFamily = serif, fontSize = 17.sp, color = ivory, letterSpacing = 2.sp))
                     Spacer(Modifier.weight(1f))
                     Pill("新建预设", false) { creating = true }
                 }
@@ -285,8 +328,8 @@ fun ModelPanel(
                 }
                 line?.let { (t, bad) -> Small(t, if (bad) Color(0xFFE08A7A) else gold, Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) }
                 // The thinking depth: last, nearest the thumb.
-                BasicText("思考深度", style = TextStyle(fontFamily = serif, fontSize = 13.sp, color = muted), modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 8.dp))
-                FlowRow(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (chatId != null) BasicText("思考深度", style = TextStyle(fontFamily = serif, fontSize = 13.sp, color = muted), modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 8.dp))
+                if (chatId != null) FlowRow(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ModelSettings.EFFORTS.forEach { (value, label) ->
                         Pill(label, choice?.effort == value) {
                             val c = choice ?: ModelChoice(null, null, null)
@@ -299,11 +342,16 @@ fun ModelPanel(
     }
 }
 
-/** A preset's connection: name, protocol, address, models, key (masked, the eye shows it), test, delete. */
+/**
+ * A preset's connection: name, protocol, address, models, key (masked, the eye shows it), test, copy, delete.
+ * A new one can start from the provider catalog (feature M07), or sign in with a Vertex AI service account
+ * (feature M14) instead of a key.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (String?) -> Unit, onLine: (Pair<String, Boolean>) -> Unit) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var name by remember { mutableStateOf(preset?.name.orEmpty()) }
     var protocol by remember { mutableStateOf(preset?.protocol ?: if (preset == null) ModelSettings.PROTOCOLS.first().first else null) }
     var base by remember { mutableStateOf(preset?.baseUrl ?: ModelSettings.PROTOCOLS.first().third) }
@@ -313,12 +361,34 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
     var fetched by remember { mutableStateOf<List<String>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    LaunchedEffect(preset?.id) { if (preset != null) key = ModelSettings.keyOf(core, preset) }
-    fun draft() = ModelSettings.Draft(preset?.id, name, protocol, base, models.lines(), key)
+    var vertex by remember { mutableStateOf(preset?.vertex == true) }
+    var location by remember { mutableStateOf(preset?.config?.optJSONObject("googleVertex")?.text("location")?.ifBlank { null } ?: "global") }
+    /** The service account file picked: its e-mail and its text. */
+    var account by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var catalog by remember { mutableStateOf<List<ProviderCatalogEntry>?>(null) }
+    var catalogQuery by remember { mutableStateOf("") }
+    LaunchedEffect(preset?.id) { if (preset != null && !preset.vertex) key = ModelSettings.keyOf(core, preset) }
+    fun draft() = ModelSettings.Draft(preset?.id, name, protocol, base, models.lines(), key, vertex)
     fun work(block: suspend () -> Unit) {
         if (busy) return
         busy = true
         scope.launch { runCatching { block() }.onFailure { onLine(ModelSettings.readable(it) to true) }; busy = false }
+    }
+    suspend fun saveAll(): String {
+        if (vertex && account == null && preset?.vertex != true) throw StError.Validation("还差：服务账号 JSON 文件")
+        val id = ModelSettings.save(core, draft())
+        if (vertex) ModelSettings.configureVertex(core, id, account?.second, location)
+        return id
+    }
+    val pickAccount = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        work {
+            val text = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) } }
+            val obj = runCatching { JSONObject(text) }.getOrNull()
+            if (obj?.text("type") != "service_account") throw StError.Validation("这不是 Google 服务账号的 JSON 密钥文件")
+            account = obj.text("client_email") to text
+            onLine("读到了 ${obj.text("client_email")}（项目 ${obj.text("project_id")}）" to false)
+        }
     }
 
     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
@@ -328,6 +398,36 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
             Pill("返回", false) { onDone(null) }
         }
         if (preset?.imported == true) Small("从桌面导入的预设：这里只改地址、模型和 Key，其余配置保持原样。", modifier = Modifier.padding(top = 6.dp))
+        if (preset == null) {
+            // Start from a known provider: its address, protocol and suggested models filled in.
+            val list = catalog
+            if (list == null) FlowRow(Modifier.padding(top = 10.dp)) {
+                Pill("从供应商目录选…", false) { work { catalog = withContext(Dispatchers.IO) { core.getProviderCatalog().providers.filter { !it.requiresOAuth || it.authStyle == "google_service_account" } } } }
+            } else {
+                Field("搜索供应商", catalogQuery, { catalogQuery = it }, hint = "DeepSeek、OpenRouter、硅基流动…")
+                val q = catalogQuery.trim().lowercase()
+                val shown = list.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.name.lowercase().contains(q) || it.keywords.any { k -> k.lowercase().contains(q) } }
+                shown.groupBy { it.group.ifBlank { it.region } }.forEach { (group, rows) ->
+                    Small(group, modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        rows.forEach { e ->
+                            Pill(e.label.ifBlank { e.name }, false) {
+                                val picked = CatalogPick.of(e)
+                                name = picked.name
+                                picked.protocol?.let { protocol = it }
+                                picked.baseUrl?.let { base = it }
+                                if (picked.models.isNotEmpty()) models = picked.models.joinToString("\n")
+                                vertex = picked.vertex
+                                catalog = null
+                                onLine((if (picked.baseUrl == null && !picked.vertex) "已填好「${picked.name}」，地址里有要你补的部分。" else "已填好「${picked.name}」，再补上" + (if (picked.vertex) "服务账号文件" else " Key") + "就能用。") to false)
+                            }
+                        }
+                    }
+                }
+                if (shown.isEmpty()) Small("没找到。", modifier = Modifier.padding(top = 6.dp))
+                FlowRow(Modifier.padding(top = 8.dp)) { Pill("不用目录", false) { catalog = null } }
+            }
+        }
         Field("名称", name, { name = it }, hint = "留空则用模型名")
         BasicText("协议", style = labelStyle, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -339,7 +439,12 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
                 }
             }
         }
-        Field("API 地址", base, { base = it })
+        BasicText("登录方式", style = labelStyle, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("API Key", !vertex) { vertex = false }
+            Pill("Vertex 服务账号", vertex) { vertex = true; if (protocol == null || protocol == ModelSettings.PROTOCOLS.first().first) protocol = "gemini_generate_content" }
+        }
+        if (!vertex) Field("API 地址", base, { base = it })
         Field("模型（一行一个，第一个是默认）", models, { models = it }, single = false)
         if (fetched.isNotEmpty()) {
             Small("点一下加入：", modifier = Modifier.padding(top = 6.dp, bottom = 4.dp))
@@ -350,15 +455,20 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
                 }
             }
         }
-        Field("API Key", key, { key = it }, secret = !showKey, trailing = if (showKey) "隐藏" else "显示", onTrailing = { showKey = !showKey })
+        if (vertex) {
+            Field("区域（location）", location, { location = it }, hint = "global")
+            Small(account?.let { "服务账号：${it.first}" } ?: if (preset?.vertex == true) "已存过服务账号；要换就再选一次文件。" else "选 Google Cloud 下载的服务账号 JSON 密钥文件，项目从文件里读。",
+                modifier = Modifier.padding(top = 10.dp))
+            FlowRow(Modifier.padding(top = 6.dp)) { Pill("选服务账号文件…", false) { pickAccount.launch(arrayOf("application/json", "*/*")) } }
+        } else Field("API Key", key, { key = it }, secret = !showKey, trailing = if (showKey) "隐藏" else "显示", onTrailing = { showKey = !showKey })
         FlowRow(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Pill(if (busy) "…" else "保存", true) {
-                work { ModelSettings.save(core, draft()); onDone(if (preset == null) "预设已存下。" else "改好了。") }
+                work { saveAll(); onDone(if (preset == null) "预设已存下。" else "改好了。") }
             }
             if (preset != null) {
                 Pill("拉取模型列表", false) {
                     work {
-                        ModelSettings.save(core, draft())
+                        saveAll()
                         fetched = core.listProviderModels(preset.id).models.map { it.id }.sorted()
                         if (fetched.isEmpty()) onLine("服务器没有列出模型" to true)
                     }
@@ -366,12 +476,15 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
                 // Sends one real (billable) request, so only ever from this button.
                 Pill("测试连接", false) {
                     work {
-                        ModelSettings.save(core, draft())
+                        saveAll()
                         onLine("正在试牌…" to false)
                         val r = core.testConnection(preset.id)
                         onLine(if (r.success) "通了 · ${r.latencyMs} ms" + (r.model?.let { " · $it" } ?: "") to false
                             else "没通 · " + listOfNotNull(r.errorCode, r.message).joinToString(" · ").ifBlank { "未知错误" } to true)
                     }
+                }
+                Pill("复制一份", false) {
+                    work { ModelSettings.copy(core, preset); onDone("复制好了：「${preset.name}（副本）」" + if (preset.vertex) "，要再选一次服务账号文件。" else "。") }
                 }
                 Pill(if (confirmDelete) "再点一次删除" else "删除", confirmDelete, danger = true) {
                     if (!confirmDelete) confirmDelete = true
@@ -380,6 +493,17 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
             }
         }
         Spacer(Modifier.padding(bottom = 8.dp))
+    }
+}
+
+/** What a provider from the catalog fills into a new preset: no address when its template still needs filling in. */
+class CatalogPick(val name: String, val protocol: String?, val baseUrl: String?, val models: List<String>, val vertex: Boolean) {
+    companion object {
+        fun of(e: ProviderCatalogEntry): CatalogPick {
+            val vertex = e.id == VERTEX || e.authStyle == "google_service_account"
+            val protocol = if (vertex) "gemini_generate_content" else ModelSettings.PROTOCOLS.firstOrNull { it.first == e.defaultProtocol }?.first
+            return CatalogPick(e.label.ifBlank { e.name }, protocol, e.baseUrlTemplate?.takeIf { '{' !in it }?.trimEnd('/'), e.suggestedModels, vertex)
+        }
     }
 }
 

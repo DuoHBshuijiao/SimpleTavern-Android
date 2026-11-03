@@ -25,21 +25,10 @@
         android:supportsRtl="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="false">
-        <activity
-            android:name=".MainActivity"
-            android:exported="true"
-            android:theme="@android:style/Theme.Material.NoActionBar"
-            android:windowSoftInputMode="adjustResize">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-        <!-- New front end (scene-spec.md), its own launcher entry until it can replace MainActivity (it needs settings and characters first, stages 6 and 7). -->
+        <!-- The front end (scene-spec.md): the table. -->
         <activity
             android:name=".stage.StageActivity"
             android:exported="true"
-            android:label="牌桌"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"

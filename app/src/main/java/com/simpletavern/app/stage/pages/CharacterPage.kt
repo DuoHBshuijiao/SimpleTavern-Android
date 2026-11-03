@@ -24,6 +24,8 @@ import com.simpletavern.app.stage.ledger.LedgerPage
 import com.simpletavern.app.stage.ledger.LedgerSection
 import com.simpletavern.core.api.SimpleTavernCore
 import com.simpletavern.core.model.CharacterCard
+import com.simpletavern.core.model.WorldBook
+import com.simpletavern.app.stage.ledger.LedgerRow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -33,9 +35,9 @@ import java.time.Instant
 import java.util.UUID
 
 /**
- * A character card's fields as the desktop editor names them (CharacterEditorModal.vue). Group play, MVU, regex
- * and the world books bound to it stay as they are: [CharacterForm.apply] carries everything else of the card
- * through untouched.
+ * A character card's fields as the desktop editor names them (CharacterEditorModal.vue), and the world books bound
+ * to it, which its new sessions use. Group play, MVU and regex stay as they are: [CharacterForm.apply] carries
+ * everything else of the card through untouched.
  */
 data class CharacterDraft(
     val name: String = "",
@@ -47,6 +49,8 @@ data class CharacterDraft(
     /** 额外首句: other openings a new session can start from. */
     val extraFirstMessages: List<String> = emptyList(),
     val exampleDialogue: String = "",
+    /** The world books bound to the card, in order. */
+    val worldBooks: List<String> = emptyList(),
 )
 
 /** Between a stored card and the page's draft. */
@@ -61,7 +65,7 @@ object CharacterForm {
                 o.optString("text").trim().takeIf { it.isNotEmpty() }?.let(::add)
             }
         }
-        return CharacterDraft(c.name, c.description, c.personality, c.scenario, c.systemPrompt, c.firstMessage, alternates, c.exampleDialogue)
+        return CharacterDraft(c.name, c.description, c.personality, c.scenario, c.systemPrompt, c.firstMessage, alternates, c.exampleDialogue, c.attachedWorldBookIds)
     }
 
     /** [base] (or a new card) with the draft's fields; the rest of the card, unknown extra fields included, stays. */
@@ -75,6 +79,7 @@ object CharacterForm {
             systemPrompt = d.systemPrompt.trim(),
             firstMessage = d.firstMessage.trim(),
             exampleDialogue = d.exampleDialogue.trim(),
+            attachedWorldBookIds = d.worldBooks.distinct(),
             extraJson = withExtraFirst(base?.extraJson, d.extraFirstMessages),
             updatedAt = now,
         )
@@ -122,6 +127,9 @@ fun CharacterPage(core: SimpleTavernCore, characterId: String?, onClose: () -> U
     var expanded by remember { mutableStateOf<Field?>(null) }
     var expandedOpening by remember { mutableStateOf<Int?>(null) }
     var deleting by remember { mutableStateOf(false) }
+    var library by remember { mutableStateOf<List<WorldBook>>(emptyList()) }
+    var choosingBook by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { library = runCatching { withContext(Dispatchers.IO) { core.listWorldBooks() } }.getOrDefault(emptyList()) }
 
     LaunchedEffect(characterId) {
         if (characterId == null) return@LaunchedEffect
@@ -193,6 +201,22 @@ fun CharacterPage(core: SimpleTavernCore, characterId: String?, onClose: () -> U
             }
         }
         LedgerButtons { LedgerButton("加一条额外首句") { draft = draft.copy(extraFirstMessages = draft.extraFirstMessages + "") } }
+
+        LedgerSection("世界书")
+        LedgerNote("挂在角色上的书，这个角色的每一局都会用；某一局里还能单独卸下或加挂（在「本局」里）。")
+        if (draft.worldBooks.isEmpty()) LedgerNote("还没有挂书。")
+        draft.worldBooks.forEach { id ->
+            val book = library.firstOrNull { it.id == id }
+            LedgerRow(book?.name ?: "（书已经不在了）", book?.let { "${it.entries.size} 条 · 点一下卸下" } ?: "点一下卸下") {
+                draft = draft.copy(worldBooks = draft.worldBooks - id)
+            }
+        }
+        val more = library.filter { it.id !in draft.worldBooks }
+        if (choosingBook) {
+            if (more.isEmpty()) LedgerNote("书库里没有别的书了。导入在「设置 → 世界书」。")
+            more.forEach { b -> LedgerRow(b.name, "${b.entries.size} 条 · 点一下挂上") { draft = draft.copy(worldBooks = draft.worldBooks + b.id); choosingBook = false } }
+            LedgerButtons { LedgerButton("算了") { choosingBook = false } }
+        } else LedgerButtons { LedgerButton("挂一本书…", enabled = library.isNotEmpty()) { choosingBook = true } }
 
         LedgerSection("示例")
         LedgerField(Field.EXAMPLES.label, draft.exampleDialogue, { draft = draft.copy(exampleDialogue = it) }, hint = "示例对话…", onExpand = { expanded = Field.EXAMPLES })

@@ -67,7 +67,7 @@
 ### 两套前端
 
 - **新前端（牌桌）**：Filament 三维场景，代码在 `app/src/main/java/com/simpletavern/app/stage/`，入口 `StageActivity`，桌面图标「牌桌」。这是现在开发的前端。
-- **旧前端**：Compose 2.5D，入口 `MainActivity`。2026-10-29 停止开发，记录在 [FRONTEND_STATUS.md](FRONTEND_STATUS.md)。M1 完成后整体删除，之前不要动它。
+- **旧前端**：Compose 2.5D，原入口 `MainActivity`。2026-10-29 停止开发，记录在 [FRONTEND_STATUS.md](FRONTEND_STATUS.md)。M1b 已整体删除（`ui/` 包、`MainActivity`、它的截图测试），牌桌 `StageActivity` 是唯一的启动入口。
 
 ### 设计文档
 
@@ -85,7 +85,8 @@
 | 3 | 写牌与生成：抽输入牌、键盘时镜头下压、上甩发送、流式出字与金光、停止、换版本与重新生成、思考内容 | 验收 | 2f96951 |
 | 4 | 牌桌首页与转场：地面网格（行 = 角色，A 列 = 角色牌组，其后是会话）、升起与收牌转场、新会话、预测性返回；提前做了本局模型面板（`ModelPanel`） | 验收 | 2f96951、734f1fc，stage4c 修正见下 |
 | M0 | 测试底座：测试台（存档与读档、测试数据重置）、应用内假模型、门面层与会话层自动测试（`gradlew unitTests`）、全屏斜体变淡修好 | 待真机验收（`build/SimpleTavern-stage-m0-profile.apk`，说明 [builds/stage-m0.md](builds/stage-m0.md)） | f34a29a（桌面端 d36078f） |
-| M1a | 日常操作：长按牌组和牌的选项、「设置」「本局」按钮、角色卡编辑、身份（Persona）、消息编辑删除与从这里重新生成、分叉、整局分支、全屏编辑与查找、报错详情、牌面字号、选开场 | 真机大部分正常；测到的三个问题（断流多一张牌、思考中停止丢牌、报错后一直省略号）在 stage-m1a2 修了，待真机复测（`build/SimpleTavern-stage-m1a2-profile.apk`，说明 [builds/stage-m1a2.md](builds/stage-m1a2.md)） | 未提交 |
+| M1a | 日常操作：长按牌组和牌的选项、「设置」「本局」按钮、角色卡编辑、身份（Persona）、消息编辑删除与从这里重新生成、分叉、整局分支、全屏编辑与查找、报错详情、牌面字号、选开场 | 真机大部分正常；测到的三个问题（断流多一张牌、思考中停止丢牌、报错后一直省略号）在 stage-m1a2 修了，待真机复测（`build/SimpleTavern-stage-m1a2-profile.apk`，说明 [builds/stage-m1a2.md](builds/stage-m1a2.md)） | 6a41446 |
+| M1b | 资料与连接：预设复制、供应商目录、Vertex 服务账号；世界书书库与本局挂载（作者裁定的「跟着角色、单独记」）；记忆与手动总结；会话内搜索；附件发送与查看；导入、备份、恢复；开张页；删旧前端 | 待真机验收（`build/SimpleTavern-stage-m1b-profile.apk`，说明 [builds/stage-m1b.md](builds/stage-m1b.md)）。模拟器渲染卡死，页面没在模拟器上看过 | 未提交 |
 
 stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的修正：
 - 牌组升到离地 55 cm，会话就站在那里。进场 3.4 秒，收牌 2.6 秒。
@@ -129,7 +130,7 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
 | `src/main/materials/*.mat` | Filament 材质（`card.mat` 里有正文窗口和 sRGB 混合） |
 | `stage/ledger/LedgerPage.kt` | 账簿纸页面框架（页面、分节、行、按钮、说明、输入框、确认），M1 的普通页面都用它；有 `onSave` 的页面没保存就关会先问 |
 | `stage/ledger/OptionMenu.kt`、`FullEditor.kt` | 长按弹出的选项（删东西要点两下）；全屏编辑与查找 |
-| `stage/pages/` | M1 的账簿纸页面：`CharacterPage`（角色卡）、`PersonaPage`（身份）、`SettingsPage.kt`（设置、这一局、报错详情、字号 `ReaderPrefs`） |
+| `stage/pages/` | M1 的账簿纸页面：`CharacterPage`（角色卡，含挂书）、`PersonaPage`（身份）、`SettingsPage.kt`（设置、这一局、开张、报错详情、字号 `ReaderPrefs`）、`WorldBookPages.kt`（书库、本局世界书，规则在 `SessionBooks`）、`MemoryPage.kt`（记忆、会话内搜索 `SearchPage`）、`AttachmentPages.kt`（附件导入、查看、键盘上方的附件栏）、`DataPage.kt`（导入、备份、恢复） |
 | `app/.../dev/`（不在 stage 下） | 测试台：`DevTools`（假模型、预设「假模型」）、`DevSnapshots`（存档与读档）、`DevTestData`（测试数据）、`DevRestart`（重启进程）、`TestBench`（页面，长按帧率 HUD 进入，只在 debug、profile 包里有） |
 | `testing/fakes`（独立模块） | `FakeLlmServer`（应用和测试共用的假模型）、`FakeAndroidKeyStore`（给 Robolectric 用的 Keystore 替身） |
 
@@ -140,8 +141,8 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
 1. **M0 测试底座**：做完了，等真机验收（手测清单见 [builds/stage-m0.md](builds/stage-m0.md)）。
 2. **M1 能日常用的 MVP**（进行中）。范围是 [design/feature-matrix.md](design/feature-matrix.md) 里标「高」的 68 项，分三批出包，见 dev-plan「M1」：
    - M1a 日常操作：入口、角色、Persona、消息操作、全屏编辑、报错详情、字号。
-   - M1b 资料与连接：预设、世界书、记忆、搜索、附件、导入备份、首次打开。做完删除旧前端。
-   - M1c 先补后端的：全局搜索、附件复用、清理会话、导出、HTTP 日志、提示词注入、情景记忆。
+   - M1b 资料与连接：预设、世界书、记忆、搜索、附件、导入备份、首次打开，旧前端已删。做完了，等真机验收（[builds/stage-m1b.md](builds/stage-m1b.md)）。
+   - M1c 先补后端的：回传思考（从 M1b 挪来，后端没实现）、全局搜索、附件复用、清理会话、导出、HTTP 日志、提示词注入、情景记忆，以及角色的工具开关和每局挂工作区。
 3. **M2 功能补齐**：对照桌面端和 `E:\Rikkahub` 整理功能对照表，按作者标的频率成批接入。
 4. **M3 起**：按使用频率把入口逐个换成 scene-spec 里的演出。
 

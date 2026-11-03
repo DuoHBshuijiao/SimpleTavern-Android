@@ -53,19 +53,26 @@ object ReaderPrefs {
 }
 
 /** Where the settings page sends the player. */
-enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH }
+enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH, PRESETS, WORLD_BOOKS, DATA }
 
 /**
- * The settings page (feature G14): from the 「设置」 chip on the floor, or this session's page. M1a holds the
- * Persona list, the type size and a new character; M1b adds presets, world books and backups.
+ * The settings page (feature G14): from the 「设置」 chip on the floor, or this session's page: model presets,
+ * Personas, world books, the type size, a new character, and importing and backing up.
  */
 @Composable
 fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     var scale by remember { mutableFloatStateOf(CardPrint.textScale) }
     LedgerPage("设置", null, onClose) {
+        LedgerSection("模型")
+        LedgerRow("模型预设…", "新建（可从供应商目录选）、编辑、复制、测试、删除；Vertex 服务账号") { onGo(SettingsGo.PRESETS) }
+        LedgerNote("每一局用哪个模型，在会话里右下角的模型按钮选。")
+
         LedgerSection("身份")
         LedgerRow("管理身份…", "新建、编辑、头像、默认身份") { onGo(SettingsGo.PERSONAS) }
+
+        LedgerSection("世界书")
+        LedgerRow("世界书…", "书库、导入、看条目") { onGo(SettingsGo.WORLD_BOOKS) }
 
         LedgerSection("牌面字号")
         LedgerButtons {
@@ -79,11 +86,13 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
         LedgerRow("新建角色…", "写好后出现在牌桌最后一行") { onGo(SettingsGo.NEW_CHARACTER) }
         LedgerNote("编辑已有角色：在牌桌上长按它的角色牌组（每行最左边那副）。")
 
+        LedgerSection("数据")
+        LedgerRow("导入与备份…", "从桌面或 RikkaHub 导入；备份、恢复") { onGo(SettingsGo.DATA) }
+
         if (DevTools.enabled) {
             LedgerSection("测试")
             LedgerRow("测试台…", "存档读档、测试数据、假模型（只在测试包里有）") { onGo(SettingsGo.TEST_BENCH) }
         }
-        LedgerNote("预设、世界书、记忆、备份与导入会在下一版（M1b）加到这里。", Modifier.padding(top = 18.dp))
     }
 }
 
@@ -95,6 +104,10 @@ sealed interface SessionGo {
     data class Open(val chatId: String) : SessionGo
     /** The session was deleted. */
     data object Deleted : SessionGo
+    data object WorldBooks : SessionGo
+    data object Memory : SessionGo
+    /** Only from the session being played, whose cards a hit goes to. */
+    data object Search : SessionGo
 }
 
 /**
@@ -102,7 +115,7 @@ sealed interface SessionGo {
  * (P05), a full copy as a new session (S22), deleting it (S05).
  */
 @Composable
-fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Unit, onClose: () -> Unit) {
+fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Unit, onClose: () -> Unit, playing: Boolean = false) {
     val scope = rememberCoroutineScope()
     var title by remember { mutableStateOf("") }
     var savedTitle by remember { mutableStateOf("") }
@@ -146,6 +159,11 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
         LedgerSection("身份")
         LedgerRow(persona ?: "未指定", "点一下换身份") { onGo(SessionGo.Personas(PersonaFor.Session(chatId, characterId, savedTitle, messages > 0))) }
 
+        LedgerSection("资料")
+        LedgerRow("世界书…", "这一局正在用的书，卸下或加挂") { onGo(SessionGo.WorldBooks) }
+        LedgerRow("记忆…", "看、改长期记忆，手动总结") { onGo(SessionGo.Memory) }
+        if (playing) LedgerRow("搜索这一局…", "找到的消息点一下就翻到那张牌") { onGo(SessionGo.Search) }
+
         LedgerSection("分支")
         LedgerNote("把这一局整个复制一份，带全部历史、记忆和设置；原来的一局不变。只想从某条消息分出去，长按那张牌选「从这里分叉」。")
         branched?.let { id ->
@@ -163,6 +181,23 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
 
         LedgerSection("其他")
         LedgerRow("设置…") { onGo(SessionGo.Settings) }
+    }
+}
+
+/**
+ * The first open (feature G15): nothing on the table yet. Where the player's things come from (an import or a
+ * backup), a model to play on, or a first character of their own.
+ */
+@Composable
+fun WelcomePage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
+    LedgerPage("开张", "牌桌上还没有角色", onClose) {
+        LedgerNote("先把角色和会话搬过来，或者自己写一个。要和角色说话，还得有一个模型预设。")
+        LedgerSection("已经有数据")
+        LedgerRow("导入或恢复…", "桌面端导出的 ZIP、RikkaHub 备份，或这个应用自己的备份") { onGo(SettingsGo.DATA) }
+        LedgerSection("从头开始")
+        LedgerRow("设一个模型…", "地址、模型和 API Key；可以从供应商目录选") { onGo(SettingsGo.PRESETS) }
+        LedgerRow("写一个角色…", "名字和首句就够开一局") { onGo(SettingsGo.NEW_CHARACTER) }
+        LedgerNote("以后这些都在牌桌右下角的「设置」里。", Modifier.padding(top = 18.dp))
     }
 }
 

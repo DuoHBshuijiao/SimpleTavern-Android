@@ -3,6 +3,7 @@ package com.simpletavern.app.stage.session
 import android.os.SystemClock
 import com.simpletavern.app.stage.scene.CardPrint.Suit
 import com.simpletavern.core.api.SimpleTavernCore
+import com.simpletavern.core.model.AttachmentRef
 import com.simpletavern.core.model.ChatRole
 import com.simpletavern.core.model.MessageNode
 import com.simpletavern.core.model.StError
@@ -45,8 +46,10 @@ class StageCard(
     val reasonings: List<String> = emptyList(),
     /** The saved candidate behind every version, in order (empty for a card not saved yet). */
     val candidateIds: List<String> = emptyList(),
+    /** Images and files sent with the version showing (features F03–F05). */
+    val attachments: List<AttachmentRef> = emptyList(),
 ) {
-    val stamp: Int = listOf(markdown, versions, version, live, thinking, number, suit).hashCode()
+    val stamp: Int = listOf(markdown, versions, version, live, thinking, number, suit, attachments.size).hashCode()
     val role get() = when (suit) { Suit.USER -> ChatRole.user; Suit.CHARACTER -> ChatRole.assistant; Suit.SYSTEM -> ChatRole.system }
 }
 
@@ -105,6 +108,8 @@ class LiveSession(
     private var live: Live? = null
     /** Sent and not yet saved: the text, and the newest node when it was sent. */
     private var pending: Pair<String, String?>? = null
+    /** What was sent with the pending text. */
+    private var pendingFiles: List<AttachmentRef> = emptyList()
     private var taskId: String? = null
     /** The last generation task seen, to ask why it failed when it ends without saying. */
     private var lastTask: String? = null
@@ -143,12 +148,17 @@ class LiveSession(
         publish()
     }
 
-    /** Streams deltas into the live card. Events replayed right after subscribing are history, so their errors stay quiet. */
+    /**
+     * Streams deltas into the live card. The events the backend replays on subscribing are history, so their errors
+     * stay quiet: counted from its replay cache, not timed, so an error that comes quickly after opening still shows.
+     */
     private fun listen() {
-        val subscribedAt = SystemClock.elapsedRealtime()
+        val events = core.observeGeneration(chatId)
+        var replayed = (events as? SharedFlow<*>)?.replayCache?.size ?: 0
         scope.launch {
-            core.observeGeneration(chatId).collect { ev ->
-                val history = SystemClock.elapsedRealtime() - subscribedAt < 400
+            events.collect { ev ->
+                val history = replayed > 0
+                if (history) replayed--
                 if (!history) android.util.Log.i("Stage", "generation event ${ev::class.simpleName}" + if (ev is StreamEvent.Done) " ok=${ev.ok}" else "")
                 when (ev) {
                     is StreamEvent.Delta -> {
@@ -242,12 +252,12 @@ class LiveSession(
             }
             // Empty (a reply that failed before a word): no card. A reply stopped while thinking keeps its reasoning.
             if (m.content.isBlank() && m.reasoningContent.isNullOrBlank() && m.images.isEmpty() && m.attachments.isEmpty()) continue
-            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts, reasonings = reasonings, candidateIds = node.candidates.map { it.id })
+            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts, reasonings = reasonings, candidateIds = node.candidates.map { it.id }, attachments = m.images + m.attachments)
         }
         fakeSaved.forEachIndexed { i, (suit, text) ->
             out += StageCard("fake-$i", null, ++number, suit, text, 1, 0, live = false, thinking = false, reasonings = listOf(if (suit == Suit.CHARACTER) FAKE_REASONING.repeat(6) else ""))
         }
-        pending?.let { (text, _) -> out += StageCard("pending", null, ++number, Suit.USER, text, 1, 0, live = false, thinking = false) }
+        pending?.let { (text, _) -> out += StageCard("pending", null, ++number, Suit.USER, text, 1, 0, live = false, thinking = false, attachments = pendingFiles) }
         if (l != null && l.target == null && slot == null) {
             out += StageCard("live", null, ++number, Suit.CHARACTER, l.markdown, 1, 0, live = true, thinking = l.thinking, reasonings = listOf(l.reasoning))
         }
@@ -266,17 +276,18 @@ class LiveSession(
         return node.id
     }
 
-    /** Sends [text] as the player's message and starts the reply; false when it cannot be sent now. */
-    fun send(text: String): Boolean {
+    /** Sends [text] (with [files], imported already) as the player's message and starts the reply; false when it cannot be sent now. */
+    fun send(text: String, files: List<AttachmentRef> = emptyList()): Boolean {
         val body = text.trim()
         if (body.isEmpty() || _generating.value) return false
-        if (fake) fakeSaved += Suit.USER to body else pending = body to nodes.lastOrNull()?.id
+        if (fake) fakeSaved += Suit.USER to body else { pending = body to nodes.lastOrNull()?.id; pendingFiles = files }
         live = Live("", "", null, nodes.lastOrNull()?.id)
         refreshGenerating()
         publish()
         if (fake) { fakeReply(); return true }
         scope.launch {
-            runCatching { if (isGroup) core.startGroupGeneration(chatId, body) else core.startGeneration(chatId, body) }
+            val ids = files.map { it.id }
+            runCatching { if (isGroup) core.startGroupGeneration(chatId, body, attachmentIds = ids) else core.startGeneration(chatId, body, attachmentIds = ids) }
                 .onFailure { e -> pending = null; live = null; refreshGenerating(); publish(); _notices.tryEmit(e.readable()) }
         }
         return true

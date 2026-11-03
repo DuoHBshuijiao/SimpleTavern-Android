@@ -116,7 +116,7 @@
 | M07 | 供应商目录：名称下拉、按供应商分组搜索 | 预设 | 有（`getProviderCatalog`、`getModelCatalog`） | 没有 |  | 高 |  |
 | M08 | 高级连接字段（自定义头、`maxTokenField` 等） | 预设 | 有（预设 `configJson`） | 没有 |  | 低 | 作者：少用，一般习惯软件开发的时候设定了全局session头或者Xtitle或者各种各样的标记。但某些供应商可能需要特殊的头来实现稳定的缓存命中 |
 | M09 | Prompt 缓存设置：缓存模式、断点、显式缓存标记；缓存教学 | 预设 | 有（预设 `configJson`） | 没有 |  | 低 | 教学是桌面多步弹窗。作者：我自己知道各个厂商缓存原理和策略，后续慢慢添加 |
-| M10 | 回传思考内容（`reasoning_content`） | 预设 | 有（预设 `configJson`） | 没有 |  | 高 | DeepSeek 带工具时必须开 |
+| M10 | 回传思考内容（`reasoning_content`） | 预设 | 无（安卓后端发 OpenAI 兼容请求时不带 `reasoning_content`；2026-11-03 核对） | 没有 |  | 高 | DeepSeek 带工具时必须开。挪到 M1c，先补后端 |
 | M11 | 解析预览：看实际会用的协议、地址、模型能力 | 预设 | 有（`previewProvider`、`getModelCapabilities`） | 没有 |  | 不用 | 作者：我有点忘了。（看过解释后）没有必要，协议、地址、模型都是自己亲手选填的。 |
 | M12 | 全局默认连接（不走预设时的 URL / key / 模型） | 预设 | 有（`AppSettings.llm`） | 没有 |  | 低 | 牌桌只按预设选。作者：习惯了rikkahub那种，同角色内新建会话时默认继承已选模型和提示词注入等设置的方法 |
 | M13 | OAuth / 订阅登录（设备码、浏览器回调）、订阅用量 | 预设 | 有（`startProviderDeviceLogin`、`startProviderBrowserLogin`、`getProviderSubscriptionUsage` 等） | 没有 |  | 中 | [暂不露出]。作者：第一版不接，后面接进来测试登录和response接口响应这些 |

@@ -186,7 +186,14 @@ class SessionScene(
         if (writtenNow(k, v)) return if (c.thinking) "思考中" else null
         if (canRetry(k)) return RETRY_HINT
         val r = reasoningOf(k, v)
-        return if (r.isBlank()) null else "思考 ${r.length} 字 · 双击全屏查看"
+        // Files belong to the version showing; another version's are not known here.
+        val files = if (v == c.version) c.attachments.size else 0
+        return when {
+            files > 0 && r.isNotBlank() -> "附件 $files 个 · 思考 ${r.length} 字"
+            files > 0 -> "附件 $files 个 · 长按查看"
+            r.isNotBlank() -> "思考 ${r.length} 字 · 双击全屏查看"
+            else -> null
+        }
     }
 
     /** The reasoning of version [v] of card [k] (blank when there was none). */
@@ -220,6 +227,7 @@ class SessionScene(
             t.isNotBlank() -> t
             writtenNow(k, v) -> THINKING
             reasoningOf(k, v).isNotBlank() -> ONLY_THOUGHT
+            v == cards[k].version && cards[k].attachments.isNotEmpty() -> "*（${cards[k].attachments.size} 个附件）*"
             else -> t
         }
     }
@@ -447,6 +455,13 @@ class SessionScene(
                 (s + carry).roundToInt().coerceIn(0, max(0, count - 1)).toFloat()
             }
         }
+    }
+
+    /** The column moves to card [index] (a search hit), out of full-screen reading; the input card goes on its own as it passes. */
+    fun goTo(index: Int) {
+        if (count == 0 || dragging) return
+        if (wantFull) leaveFull()
+        position.target = index.coerceIn(0, count - 1).toFloat()
     }
 
     /** The draft went off as a message: the input card becomes it, and the reply is drawn after it. */

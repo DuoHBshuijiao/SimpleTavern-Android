@@ -14,6 +14,19 @@ import com.simpletavern.app.stage.pages.SessionGo
 import com.simpletavern.app.stage.pages.SessionPage
 import com.simpletavern.app.stage.pages.SettingsGo
 import com.simpletavern.app.stage.pages.SettingsPage
+import com.simpletavern.app.stage.pages.AttachmentBar
+import com.simpletavern.app.stage.pages.Attachments
+import com.simpletavern.app.stage.pages.AttachmentsPage
+import com.simpletavern.app.stage.pages.DataPage
+import com.simpletavern.app.stage.pages.MemoryPage
+import com.simpletavern.app.stage.pages.SearchPage
+import com.simpletavern.app.stage.pages.SessionWorldBooksPage
+import com.simpletavern.app.stage.pages.WelcomePage
+import com.simpletavern.app.stage.pages.WorldBookLibraryPage
+import com.simpletavern.core.model.AttachmentRef
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import kotlinx.coroutines.flow.drop
@@ -233,6 +246,16 @@ private sealed interface Page {
     data class Error(val text: String) : Page
     /** Card [index] (numbered [number]) of the session being played, being edited from [text]. */
     data class Edit(val index: Int, val number: Int, val text: String) : Page
+    /** The model presets, managed outside a session. */
+    data object Presets : Page
+    data object WorldBooks : Page
+    data object Data : Page
+    /** The first open: nothing on the table yet. */
+    data object Welcome : Page
+    data class SessionBooks(val chatId: String) : Page
+    data class Memory(val chatId: String) : Page
+    data class Search(val chatId: String) : Page
+    data class Files(val title: String, val files: List<AttachmentRef>) : Page
 }
 
 /** The options a long press brought up. */
@@ -305,6 +328,12 @@ private fun StageScreen(
     var page by remember { mutableStateOf<Page?>(null) }
     var menu by remember { mutableStateOf<Menu?>(null) }
     val overlay = page != null || menu != null
+    /** Files picked to go with the next message, already copied into the app; and one being copied. */
+    var files by remember { mutableStateOf<List<AttachmentRef>>(emptyList()) }
+    var copying by remember { mutableStateOf(false) }
+    /** The first open was offered once already (this run). */
+    var welcomed by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val prefs = LocalContext.current.getSharedPreferences("stage", android.content.Context.MODE_PRIVATE)
     /** The choice made last, which new sessions (and ones that name no model) start on. */
@@ -336,7 +365,7 @@ private fun StageScreen(
         renderer.leave {
             leaving = false
             p?.close()
-            if (playing === p) { playing = null; scene = null; session = null; choice = null; panel = false }
+            if (playing === p) { playing = null; scene = null; session = null; choice = null; panel = false; files = emptyList() }
             if (after != null) after() else scope.launch { reload() }
         }
     }
@@ -349,7 +378,9 @@ private fun StageScreen(
         if (presets.none { it.id == choice?.presetId } && !play.fake && !hasDefault) {
             panel = true; notice = "先选一个模型"; return
         }
-        if (!p.send(draft.text)) { notice = "上一张牌还没落定"; return }
+        if (copying) { notice = "附件还在放进来"; return }
+        if (!p.send(draft.text, files)) { notice = "上一张牌还没落定"; return }
+        files = emptyList()
         sc.sent()
         sc.setCards(p.cards.value)
         draft = TextFieldValue("")
@@ -495,6 +526,7 @@ private fun StageScreen(
             else -> null
         }
         menu = Menu("第 ${c.number} 张", sub, buildList {
+            if (c.attachments.isNotEmpty()) add(MenuItem("看附件（${c.attachments.size}）") { page = Page.Files("第 ${c.number} 张的附件", c.attachments) })
             add(MenuItem("编辑", enabled = !busy) { page = Page.Edit(i, c.number, c.markdown) })
             add(MenuItem("复制正文") { clipboard.setText(AnnotatedString(c.markdown)); info = "已复制第 ${c.number} 张" })
             if (c.suit != CardPrint.Suit.SYSTEM) add(MenuItem(
@@ -559,6 +591,8 @@ private fun StageScreen(
         hasDefault = runCatching { ModelSettings.hasDefaultConnection(core) }.getOrDefault(false)
         presets = runCatching { ModelSettings.presets(core) }.getOrDefault(emptyList())
         reload { t ->
+            // Nothing on the table: the first open (feature G15).
+            if (t.rows.isEmpty() && openChat == null && !welcomed) { welcomed = true; page = Page.Welcome }
             t.entries.forEachIndexed { i, e -> Log.i("Stage", "session $i: ${e.messages} messages, ${e.character} / ${e.title}") }
             val first = openChat?.let { t.entries.getOrNull(it) }
             first?.let { e -> slotOf(e.id)?.let(renderer.table::jump) }
@@ -647,6 +681,20 @@ private fun StageScreen(
         scene?.let { sc ->
             val writing by sc.writing.collectAsState()
             if (writing) InputField(sc, draft, { draft = it; sc.draft = it.text }, focus)
+            // What goes with the message, over the keyboard (features F03, F05).
+            val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                val chat = session?.id
+                if (uri != null && chat != null) {
+                    copying = true
+                    scope.launch {
+                        runCatching { Attachments.import(core, context, chat, uri) }
+                            .onSuccess { files = files + it }.onFailure { e -> notice = e.message ?: e.javaClass.simpleName }
+                        copying = false
+                    }
+                }
+            }
+            if (writing && !play.fake) AttachmentBar(files, copying, onAdd = { pickFile.launch(arrayOf("image/*", "text/*", "application/pdf", "application/json", "*/*")) },
+                onRemove = { f -> files = files - f }, modifier = Modifier.align(Alignment.BottomStart).navigationBarsPadding().imePadding())
             // Full-screen reading's text, at the screen's own resolution; and the switch to the card's reasoning.
             FullText(sc.overlay)
             val hasReasoning by sc.hasReasoning.collectAsState()
@@ -711,8 +759,38 @@ private fun StageScreen(
                     SettingsGo.PERSONAS -> Page.Personas(PersonaFor.Manage)
                     SettingsGo.NEW_CHARACTER -> Page.Character(null)
                     SettingsGo.TEST_BENCH -> Page.Bench
+                    SettingsGo.PRESETS -> Page.Presets
+                    SettingsGo.WORLD_BOOKS -> Page.WorldBooks
+                    SettingsGo.DATA -> Page.Data
                 }
             }, onClose = { page = null })
+            Page.Welcome -> WelcomePage(onGo = { go ->
+                page = when (go) {
+                    SettingsGo.PRESETS -> Page.Presets
+                    SettingsGo.NEW_CHARACTER -> Page.Character(null)
+                    else -> Page.Data
+                }
+            }, onClose = { page = null })
+            Page.Presets -> ModelPanel(core, null, null, onChoice = {}, onPresets = { presets = it }, onDismiss = { page = null })
+            Page.WorldBooks -> WorldBookLibraryPage(core, onClose = { page = null })
+            Page.Data -> DataPage(core, onChanged = {
+                scope.launch {
+                    presets = runCatching { ModelSettings.presets(core) }.getOrDefault(emptyList())
+                    if (session == null) reload()
+                }
+            }, onClose = { page = null })
+            is Page.SessionBooks -> SessionWorldBooksPage(core, pg.chatId, onClose = { page = Page.Session(pg.chatId) })
+            is Page.Memory -> MemoryPage(core, pg.chatId, onClose = { page = Page.Session(pg.chatId) })
+            is Page.Search -> {
+                val p = playing
+                if (p == null || p.chatId != pg.chatId) LaunchedEffect(pg) { page = null }
+                else SearchPage(core, pg.chatId, p.cards.value, onGo = { card, version ->
+                    page = null
+                    scene?.goTo(card)
+                    if (version != p.cards.value.getOrNull(card)?.version) p.swipe(card, version)
+                }, onClose = { page = Page.Session(pg.chatId) })
+            }
+            is Page.Files -> AttachmentsPage(core, pg.title, pg.files, onClose = { page = null })
             is Page.Character -> CharacterPage(core, pg.id, onClose = { page = null },
                 onSaved = { id ->
                     if (session == null) scope.launch {
@@ -727,8 +805,11 @@ private fun StageScreen(
                     is SessionGo.Personas -> page = Page.Personas(go.purpose)
                     is SessionGo.Open -> { page = null; switchTo(go.chatId) }
                     SessionGo.Deleted -> { page = null; if (session?.id == pg.chatId) collect() else scope.launch { reload() } }
+                    SessionGo.WorldBooks -> page = Page.SessionBooks(pg.chatId)
+                    SessionGo.Memory -> page = Page.Memory(pg.chatId)
+                    SessionGo.Search -> page = Page.Search(pg.chatId)
                 }
-            }, onClose = { page = null; if (session == null) scope.launch { reload() } })
+            }, onClose = { page = null; if (session == null) scope.launch { reload() } }, playing = playing?.chatId == pg.chatId)
             is Page.Error -> ErrorPage(pg.text, onModel = if (inSession) ({ panel = true }) else null, onClose = { page = null })
             is Page.Edit -> FullEditor("编辑第 ${pg.number} 张", pg.text, onDone = { text ->
                 page = null
@@ -741,11 +822,11 @@ private fun StageScreen(
         devBusy?.let { Notice("$it…") }
         if (!inSession) {
             val t = floor
-            if (t != null && t.rows.isEmpty()) {
+            if (t != null && t.rows.isEmpty() && !overlay) {
                 BasicText(
-                    "牌桌上还没有角色",
-                    style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 14.sp, color = Color(0xCCE9E1CF), letterSpacing = 4.sp),
-                    modifier = Modifier.align(Alignment.Center),
+                    "牌桌上还没有角色\n点这里开张",
+                    style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 14.sp, color = Color(0xCCE9E1CF), letterSpacing = 4.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center),
+                    modifier = Modifier.align(Alignment.Center).clickable { page = Page.Welcome }.padding(20.dp),
                 )
             }
         }
