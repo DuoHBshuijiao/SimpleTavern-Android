@@ -86,7 +86,7 @@
 | 4 | 牌桌首页与转场：地面网格（行 = 角色，A 列 = 角色牌组，其后是会话）、升起与收牌转场、新会话、预测性返回；提前做了本局模型面板（`ModelPanel`） | 验收 | 2f96951、734f1fc，stage4c 修正见下 |
 | M0 | 测试底座：测试台（存档与读档、测试数据重置）、应用内假模型、门面层与会话层自动测试（`gradlew unitTests`）、全屏斜体变淡修好 | 待真机验收（`build/SimpleTavern-stage-m0-profile.apk`，说明 [builds/stage-m0.md](builds/stage-m0.md)） | f34a29a（桌面端 d36078f） |
 | M1a | 日常操作：长按牌组和牌的选项、「设置」「本局」按钮、角色卡编辑、身份（Persona）、消息编辑删除与从这里重新生成、分叉、整局分支、全屏编辑与查找、报错详情、牌面字号、选开场 | 真机大部分正常；测到的三个问题（断流多一张牌、思考中停止丢牌、报错后一直省略号）在 stage-m1a2 修了，待真机复测（`build/SimpleTavern-stage-m1a2-profile.apk`，说明 [builds/stage-m1a2.md](builds/stage-m1a2.md)） | 6a41446 |
-| M1b | 资料与连接：预设复制、供应商目录、Vertex 服务账号；世界书书库与本局挂载（作者裁定的「跟着角色、单独记」）；记忆与手动总结；会话内搜索；附件发送与查看；导入、备份、恢复；开张页；删旧前端 | 待真机验收（`build/SimpleTavern-stage-m1b-profile.apk`，说明 [builds/stage-m1b.md](builds/stage-m1b.md)）。模拟器渲染卡死，页面没在模拟器上看过 | 未提交 |
+| M1b | 资料与连接：预设复制、供应商目录、Vertex 服务账号；世界书书库与本局挂载（作者裁定的「跟着角色、单独记」）；记忆与手动总结；会话内搜索；附件发送与查看；导入、备份、恢复；开张页；删旧前端 | 待真机验收（`build/SimpleTavern-stage-m1b-profile.apk`，说明 [builds/stage-m1b.md](builds/stage-m1b.md)）。模拟器渲染卡死，页面没在模拟器上看过 | 5cb756c |
 
 stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的修正：
 - 牌组升到离地 55 cm，会话就站在那里。进场 3.4 秒，收牌 2.6 秒。
