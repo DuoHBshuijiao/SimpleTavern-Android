@@ -183,7 +183,7 @@ class ChatRepository(private val db: AppDatabase) {
     suspend fun nodeIdForCandidate(candidateId: String): String? = db.messages().nodeIdForCandidate(candidateId)
     suspend fun messageNodeIdsAfter(chatId: String, order: Long): List<String> = db.messages().nodeIdsAfter(chatId, order)
 
-    /** Commit only a successful reroll; the old versions and newly generated tool exchanges remain. */
+    /** Commit a reroll that finished, or that was cut off or stopped with something written; the old versions and newly generated tool exchanges remain. */
     suspend fun commitRegeneration(expected: MessageNode, tailNodeIds: List<String>, generatedNodeIds: List<String>,
                                   finalCandidateId: String): MessageCandidate = db.withTransaction {
         val target = db.messages().getNode(expected.id) ?: throw StError.NotFound("regeneration target was deleted")

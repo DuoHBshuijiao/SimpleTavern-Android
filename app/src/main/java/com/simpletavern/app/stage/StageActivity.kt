@@ -2,6 +2,20 @@ package com.simpletavern.app.stage
 
 import com.simpletavern.app.dev.DevTools
 import com.simpletavern.app.dev.TestBench
+import com.simpletavern.app.stage.ledger.FullEditor
+import com.simpletavern.app.stage.ledger.MenuItem
+import com.simpletavern.app.stage.ledger.OptionMenu
+import com.simpletavern.app.stage.pages.CharacterPage
+import com.simpletavern.app.stage.pages.ErrorPage
+import com.simpletavern.app.stage.pages.PersonaFor
+import com.simpletavern.app.stage.pages.PersonaPage
+import com.simpletavern.app.stage.pages.ReaderPrefs
+import com.simpletavern.app.stage.pages.SessionGo
+import com.simpletavern.app.stage.pages.SessionPage
+import com.simpletavern.app.stage.pages.SettingsGo
+import com.simpletavern.app.stage.pages.SettingsPage
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import kotlinx.coroutines.flow.drop
 import android.os.Build
 import android.os.Bundle
@@ -106,6 +120,7 @@ class StageActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        ReaderPrefs.load(this)
 
         val frozen = if (intent.hasExtra(EXTRA_TIME)) intent.getFloatExtra(EXTRA_TIME, 0f) else null
         val clock = StageClock(frozen)
@@ -207,6 +222,22 @@ class StageActivity : ComponentActivity() {
  */
 private class Play(val draft: String?, val fake: Boolean, val swing: Float?)
 
+/** A ledger page over the stage (dev-plan M1); one at a time. */
+private sealed interface Page {
+    data object Settings : Page
+    data object Bench : Page
+    /** A character card to write; a new one with no id. */
+    data class Character(val id: String?) : Page
+    data class Personas(val purpose: PersonaFor) : Page
+    data class Session(val chatId: String) : Page
+    data class Error(val text: String) : Page
+    /** Card [index] (numbered [number]) of the session being played, being edited from [text]. */
+    data class Edit(val index: Int, val number: Int, val text: String) : Page
+}
+
+/** The options a long press brought up. */
+private class Menu(val title: String, val subtitle: String?, val items: List<MenuItem>)
+
 /** How the stage asks for a high refresh rate; see [StageActivity.requestRefreshRate]. */
 enum class RefreshRequest(val label: String) {
     /** Preferred display mode id and refresh rate, the surface frame rate and the Android 15 per-view category. */
@@ -264,12 +295,17 @@ private fun StageScreen(
     val inSession = session != null
     var draft by remember { mutableStateOf(TextFieldValue(play.draft.orEmpty())) }
     var notice by remember { mutableStateOf<String?>(null) }
+    /** A line that only informs (copied, and the like): shown as a notice, but nothing opens from it. */
+    var info by remember { mutableStateOf<String?>(null) }
     // The model panel (ModelPanel.kt): this session's choice, every preset, whether the panel is open.
     var choice by remember { mutableStateOf<ModelChoice?>(null) }
     var presets by remember { mutableStateOf<List<PresetInfo>>(emptyList()) }
     var panel by remember { mutableStateOf(false) }
-    /** The test bench page (dev/TestBench.kt), from a long press on the frame HUD. */
-    var bench by remember { mutableStateOf(false) }
+    /** The ledger page open over the stage, and the options of a long press. */
+    var page by remember { mutableStateOf<Page?>(null) }
+    var menu by remember { mutableStateOf<Menu?>(null) }
+    val overlay = page != null || menu != null
+    val clipboard = LocalClipboardManager.current
     val prefs = LocalContext.current.getSharedPreferences("stage", android.content.Context.MODE_PRIVATE)
     /** The choice made last, which new sessions (and ones that name no model) start on. */
     fun lastChoice(): ModelChoice? = prefs.getString("model_preset", null)?.let {
@@ -291,8 +327,8 @@ private fun StageScreen(
         then(t)
     }
 
-    /** Puts the session away: it goes back down into its deck, then the floor is read again. */
-    fun collect() {
+    /** Puts the session away: it goes back down into its deck, then the floor is read again (or [after] runs, which does). */
+    fun collect(after: (() -> Unit)? = null) {
         focusManager.clearFocus()
         val p = playing
         renderer.generating = false
@@ -301,7 +337,7 @@ private fun StageScreen(
             leaving = false
             p?.close()
             if (playing === p) { playing = null; scene = null; session = null; choice = null; panel = false }
-            scope.launch { reload() }
+            if (after != null) after() else scope.launch { reload() }
         }
     }
 
@@ -367,6 +403,120 @@ private fun StageScreen(
         return null
     }
 
+    /**
+     * Raises session [id] from the floor: the floor is read again, slides to its deck (pushed into column B, as a
+     * new session is) and the deck rises. [missing] is said when it has no deck (no messages yet).
+     */
+    fun raise(id: String, missing: String = "这一局还没有消息，牌桌上还开不了") {
+        scope.launch {
+            reload { fresh ->
+                val at = slotOf(id)
+                if (at == null) { notice = missing; return@reload }
+                renderer.table.pushed(at.row)
+                renderer.table.slideTo(at)
+                scope.launch {
+                    while (!renderer.table.pushDone || renderer.table.focus.value != at) withFrameNanos { }
+                    fresh.rowEntries[at.row].getOrNull(at.col - 1)?.let { open(it, null, at) }
+                }
+            }
+        }
+    }
+
+    /** Goes to session [id] (a fork, a branch, a new one): the one being played is put away first. */
+    fun switchTo(id: String) { if (session != null) collect { raise(id) } else raise(id) }
+
+    /**
+     * A new session of [characterId] opening with greeting [opening] (0 the first message, then the alternates), on
+     * the model chosen last, pushed into column B and raised from there.
+     */
+    fun deal(characterId: String, opening: Int = 0) {
+        scope.launch {
+            val created = runCatching { withContext(Dispatchers.IO) { core.createChat(characterId, openingMessageIndex = opening) } }
+                .onFailure { e -> notice = e.message ?: e.javaClass.simpleName }.getOrNull() ?: return@launch
+            lastChoice()?.let { c -> runCatching { ModelSettings.apply(core, created.id, c) } }
+            raise(created.id, "新的一局没有开场白，牌桌上还开不了")
+        }
+    }
+
+    /**
+     * A new session of the character [name]: with alternate greetings (feature C04) the player picks which one it
+     * opens with first. Every greeting is still a version of the opening card, so a swipe there changes it later.
+     */
+    fun dealAsking(characterId: String, name: String) {
+        scope.launch {
+            val openings = runCatching { withContext(Dispatchers.IO) { core.characterOpeningMessages(characterId) } }.getOrDefault(emptyList())
+            if (openings.count { it.isNotBlank() } <= 1) { deal(characterId); return@launch }
+            menu = Menu(name, "用哪个开场开这一局", openings.mapIndexedNotNull { i, text ->
+                val first = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return@mapIndexedNotNull null
+                MenuItem(if (i == 0) "首句" else "额外首句 $i", first.take(40) + if (first.length > 40) "…" else "") { deal(characterId, i) }
+            })
+        }
+    }
+
+    /** Runs a change to the data; its error becomes the notice. */
+    fun change(block: suspend () -> Unit) {
+        scope.launch { runCatching { block() }.onFailure { e -> notice = e.message ?: e.javaClass.simpleName } }
+    }
+
+    /** A long press on the deck at [slot] (dev-plan M1): what can be done with that character or session. */
+    fun deckMenu(slot: TableScene.Slot) {
+        val t = floor ?: return
+        if (session != null) return
+        val row = t.rows.getOrNull(slot.row) ?: return
+        renderer.table.slideTo(slot)
+        menu = if (slot.col == 0) Menu(row.name, "角色牌组", listOf(
+            MenuItem("开新的一局") { dealAsking(row.characterId, row.name) },
+            MenuItem("换个身份开一局…") { page = Page.Personas(PersonaFor.NewSession(row.characterId)) },
+            MenuItem("编辑角色…", "名称、设定、首句和额外首句") { page = Page.Character(row.characterId) },
+            MenuItem("新建角色…") { page = Page.Character(null) },
+        )) else {
+            val e = t.rowEntries.getOrNull(slot.row)?.getOrNull(slot.col - 1) ?: return
+            Menu(e.title, "${row.name} · ${e.messages} 条消息", listOf(
+                MenuItem("打开") {
+                    scope.launch { while (renderer.table.focus.value != slot) withFrameNanos { }; open(e, null, slot) }
+                },
+                MenuItem("这一局…", "名称、身份、创建分支、删除") { page = Page.Session(e.id) },
+                MenuItem("删除这一局", danger = true, confirm = "确认删除「${e.title}」") {
+                    change { withContext(Dispatchers.IO) { core.deleteChat(e.id) }; reload() }
+                },
+            ))
+        }
+    }
+
+    /** A long press on card [i] of the session (scene-spec §13, as a list until M3): edit, start over, fork, delete. */
+    fun cardMenu(i: Int) {
+        val p = playing ?: return
+        val c = p.cards.value.getOrNull(i) ?: return
+        val busy = p.generating.value || c.live || c.nodeId == null || play.fake
+        val after = p.after(i)
+        val sub = when {
+            busy -> "正在写回复，写完才能改"
+            c.versions > 1 -> "第 ${c.version + 1} 个版本，共 ${c.versions} 个"
+            else -> null
+        }
+        menu = Menu("第 ${c.number} 张", sub, buildList {
+            add(MenuItem("编辑", enabled = !busy) { page = Page.Edit(i, c.number, c.markdown) })
+            add(MenuItem("复制正文") { clipboard.setText(AnnotatedString(c.markdown)); info = "已复制第 ${c.number} 张" })
+            if (c.suit != CardPrint.Suit.SYSTEM) add(MenuItem(
+                if (c.suit == CardPrint.Suit.CHARACTER) "从这里重新生成" else "从这里要回复",
+                if (after > 0) "后面的 $after 张牌会先删掉" else null, enabled = !busy,
+                confirm = if (after > 0) "删掉后面 $after 张，再生成" else null,
+            ) {
+                if (presets.none { it.id == choice?.presetId } && !hasDefault) { panel = true; notice = "先选一个模型" }
+                else if (!p.regenerateFrom(i)) notice = "现在不能重新生成"
+            })
+            add(MenuItem("从这里分叉", "新开一局，带上到这张为止的历史", enabled = !busy) {
+                change { val id = p.fork(i); switchTo(id) }
+            })
+            if (c.versions > 1) add(MenuItem("删掉这个版本", danger = true, enabled = !busy, confirm = "确认删掉第 ${c.version + 1} 个版本") {
+                change { p.deleteVersion(i) }
+            })
+            add(MenuItem("删掉这张牌", "只删这一张，后面的不动", danger = true, enabled = !busy && p.cards.value.size > 1, confirm = "确认删掉第 ${c.number} 张") {
+                change { p.delete(i) }
+            })
+        })
+    }
+
     /** A tap on the deck at [slot]: a session opens, the character's deck deals a new one; any other slides over. */
     fun tapDeck(slot: TableScene.Slot) {
         val t = floor ?: return
@@ -378,22 +528,7 @@ private fun StageScreen(
         }
         // The character's deck: a new session, pushed into column B, then raised from there.
         val row = t.rows.getOrNull(slot.row) ?: return
-        scope.launch {
-            val created = runCatching { withContext(Dispatchers.IO) { core.createChat(row.characterId) } }
-                .onFailure { e -> notice = e.message ?: e.javaClass.simpleName }.getOrNull() ?: return@launch
-            // A new session plays on the model chosen last.
-            lastChoice()?.let { c -> runCatching { ModelSettings.apply(core, created.id, c) } }
-            reload { fresh ->
-                val at = slotOf(created.id)
-                if (at == null) { notice = "新的一局没有开场白，牌桌上还开不了"; return@reload }
-                renderer.table.pushed(at.row)
-                renderer.table.slideTo(at)
-                scope.launch {
-                    while (!renderer.table.pushDone || renderer.table.focus.value != at) withFrameNanos { }
-                    fresh.rowEntries[at.row].getOrNull(at.col - 1)?.let { open(it, null, at) }
-                }
-            }
-        }
+        dealAsking(row.characterId, row.name)
     }
 
     // The session as it plays: its cards, whether a reply is being written, and what went wrong.
@@ -413,6 +548,7 @@ private fun StageScreen(
         p.notices.collect { notice = it }
     }
     LaunchedEffect(notice) { if (notice != null) { kotlinx.coroutines.delay(5000); notice = null } }
+    LaunchedEffect(info) { if (info != null) { kotlinx.coroutines.delay(2500); info = null } }
     // The keyboard: the camera lowers for it while the input card is out, and it goes when the card does.
     val imePx = WindowInsets.ime.getBottom(LocalDensity.current)
     LaunchedEffect(imePx, scene) { scene?.keyboard(imePx.toFloat()) }
@@ -441,7 +577,7 @@ private fun StageScreen(
 
     // Back: out of full-screen reading, then the input card back on the deck, then the session put away; that
     // last one follows the finger (predictive back), and goes back down only once it is let go.
-    PredictiveBackHandler(enabled = inSession) { progress ->
+    PredictiveBackHandler(enabled = inSession && !overlay) { progress ->
         val sc = scene
         // Decided once as the gesture starts: once the session follows the finger it no longer stands.
         val putsAway = sc != null && !sc.backPending && renderer.standing
@@ -460,8 +596,8 @@ private fun StageScreen(
     Box(
         Modifier
             .fillMaxSize()
-            .pointerInput(inSession) {
-                if (inSession) {
+            .pointerInput(inSession, overlay) {
+                if (inSession && !overlay) {
                     // The hand card puts the session away like the back gesture (「收牌」), or stops the reply being
                     // written (「停止」); a double tap on the card being read opens it full screen, and closes it again.
                     detectTapGestures(
@@ -474,11 +610,11 @@ private fun StageScreen(
                     )
                 }
             }
-            .pointerInput(inSession) {
-                if (inSession) {
-                    sessionDrags({ scene }) { index, to -> playing?.swipe(index, to) == true }
-                } else {
-                    floorDrags({ renderer.table }) { slot -> tapDeck(slot) }
+            .pointerInput(inSession, overlay) {
+                when {
+                    overlay -> {}
+                    inSession -> sessionDrags({ scene }, onLongPress = { i -> cardMenu(i) }) { index, to -> playing?.swipe(index, to) == true }
+                    else -> floorDrags({ renderer.table }, onLongPress = { slot -> deckMenu(slot) }) { slot -> tapDeck(slot) }
                 }
             },
     ) {
@@ -537,17 +673,24 @@ private fun StageScreen(
             // The model, at the thumb, once the session stands; hidden while reading full screen or writing over the keyboard.
             var risen by remember(sc) { mutableStateOf(false) }
             LaunchedEffect(sc) { while (!renderer.standing) withFrameNanos { }; risen = true }
-            if (risen && !full && !(inputOut && imePx > 0) && !panel && !leaving) {
-                ModelChip(choice, presets, onClick = { panel = true },
-                    // Right, above the hand card's top, which holds the bottom middle.
-                    modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 14.dp, bottom = 150.dp))
+            if (risen && !full && !(inputOut && imePx > 0) && !panel && !leaving && !overlay) {
+                // Right, above the hand card's top, which holds the bottom middle: this session's page over its model
+                // (the left is the development HUD's).
+                androidx.compose.foundation.layout.Column(
+                    Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(start = 120.dp, end = 14.dp, bottom = 150.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.End,
+                ) {
+                    StageChip("本局") { session?.let { page = Page.Session(it.id) } }
+                    ModelChip(choice, presets, onClick = { panel = true })
+                }
             }
         }
         if (hud) {
             var quality by remember { mutableStateOf(renderer.quality) }
             // The header has the top left, so the development HUD keeps to the bottom.
             FrameHud(stats, quality, onQuality = { quality = it; renderer.apply(it) }, refresh.label, onRefresh, atBottom = true,
-                onLongPress = if (DevTools.enabled) ({ bench = true }) else null)
+                onLongPress = if (DevTools.enabled) ({ page = Page.Bench }) else null)
         }
         val chatId = session?.id
         if (panel && chatId != null) {
@@ -556,10 +699,46 @@ private fun StageScreen(
                 onPresets = { presets = it },
                 onDismiss = { panel = false })
         }
-        notice?.let { Notice(it) }
+        if (!inSession && !overlay && floor != null) {
+            StageChip("设置", Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 14.dp, bottom = 28.dp)) { page = Page.Settings }
+        }
+        menu?.let { m -> OptionMenu(m.title, m.subtitle, m.items, onDismiss = { if (menu === m) menu = null }) }
+        when (val pg = page) {
+            null -> {}
+            Page.Bench -> TestBench(core, onClose = { page = null })
+            Page.Settings -> SettingsPage(onGo = { go ->
+                page = when (go) {
+                    SettingsGo.PERSONAS -> Page.Personas(PersonaFor.Manage)
+                    SettingsGo.NEW_CHARACTER -> Page.Character(null)
+                    SettingsGo.TEST_BENCH -> Page.Bench
+                }
+            }, onClose = { page = null })
+            is Page.Character -> CharacterPage(core, pg.id, onClose = { page = null },
+                onSaved = { id ->
+                    if (session == null) scope.launch {
+                        reload { t -> t.rows.indexOfFirst { it.characterId == id }.takeIf { it >= 0 }?.let { renderer.table.slideTo(TableScene.Slot(0, it)) } }
+                    }
+                },
+                onDeleted = { page = null; if (session == null) scope.launch { reload() } })
+            is Page.Personas -> PersonaPage(core, pg.purpose, onClose = { page = null }, onOpen = { id -> page = null; switchTo(id) })
+            is Page.Session -> SessionPage(core, pg.chatId, onGo = { go ->
+                when (go) {
+                    SessionGo.Settings -> page = Page.Settings
+                    is SessionGo.Personas -> page = Page.Personas(go.purpose)
+                    is SessionGo.Open -> { page = null; switchTo(go.chatId) }
+                    SessionGo.Deleted -> { page = null; if (session?.id == pg.chatId) collect() else scope.launch { reload() } }
+                }
+            }, onClose = { page = null; if (session == null) scope.launch { reload() } })
+            is Page.Error -> ErrorPage(pg.text, onModel = if (inSession) ({ panel = true }) else null, onClose = { page = null })
+            is Page.Edit -> FullEditor("编辑第 ${pg.number} 张", pg.text, onDone = { text ->
+                page = null
+                val p = playing
+                if (p != null && text != pg.text) change { p.edit(pg.index, text) }
+            }, onClose = { page = null })
+        }
+        notice?.let { n -> Notice(n) { notice = null; page = Page.Error(n) } } ?: info?.let { Notice(it) }
         val devBusy by DevTools.busy.collectAsState()
         devBusy?.let { Notice("$it…") }
-        if (bench) TestBench(core, onClose = { bench = false })
         if (!inSession) {
             val t = floor
             if (t != null && t.rows.isEmpty()) {
@@ -571,4 +750,18 @@ private fun StageScreen(
             }
         }
     }
+}
+
+/** A small dark chip at the thumb, in the model chip's style: what opens a ledger page from the stage. */
+@Composable
+private fun StageChip(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    BasicText(
+        label,
+        style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 13.sp, color = Color(0xFFE9E1CF), letterSpacing = 2.sp),
+        modifier = modifier
+            .background(Color(0xCC15120F), RoundedCornerShape(20.dp))
+            .border(1.dp, Color(0x55C9A354), RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+    )
 }

@@ -766,6 +766,9 @@ class ConversationService(
                             a.metadata.copy(status = "failed", usage = a.usage, cost = a.cost,
                                 resolvedModel = a.usage?.resolvedModel, fileTransfers = a.fileTransfers)) }
                     }
+                    // A reroll cut off or stopped part way keeps what arrived as a new version too, as a new reply
+                    // does; one that cannot be committed stays where it was written.
+                    var keepPartial = true
                     suspend fun persistTerminal(): Pair<StreamEvent.Error?, StreamEvent.Done>? = chats.transaction {
                         val latest = tasks.get(taskId)?.let(stopSignals::effective) ?: return@transaction null
                         if (latest.status.isTerminal) return@transaction null
@@ -775,7 +778,9 @@ class ConversationService(
                             failure != null || !completed -> TaskStatus.FAILED
                             else -> TaskStatus.SUCCEEDED
                         }
-                        if (status == TaskStatus.SUCCEEDED) {
+                        val partial = keepPartial && status != TaskStatus.SUCCEEDED && candidate?.let {
+                            it.content.isNotBlank() || !it.reasoningContent.isNullOrBlank() } == true
+                        if (status == TaskStatus.SUCCEEDED || partial) {
                             candidate = chats.commitRegeneration(regeneration.target, regeneration.tailNodeIds, generatedNodeIds,
                                 candidate?.id ?: throw StError.NotFound("regeneration final reply was deleted"))
                         }
@@ -798,6 +803,7 @@ class ConversationService(
                     catch (error: StError) {
                         // The transaction rolled back; only persist the failure, never replay the request/tools.
                         failure = error
+                        keepPartial = false
                         persistTerminal()
                     }
                   } else chats.transaction {

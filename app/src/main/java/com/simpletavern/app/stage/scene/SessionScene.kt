@@ -67,7 +67,8 @@ class SessionScene(
     private val start: Float? = null,
 ) {
     /** What a card's face shows; equal orders print the same face. No [markdown] prints no body. */
-    data class FaceOrder(val number: Int, val suit: CardPrint.Suit, val markdown: String?, val scroll: Float, val hint: String? = null)
+    /** [scale] is the body type size it was ordered at (the reader's setting), so a change of it prints again. */
+    data class FaceOrder(val number: Int, val suit: CardPrint.Suit, val markdown: String?, val scroll: Float, val hint: String? = null, val scale: Float = CardPrint.textScale)
 
     private val sampler = kit.sampler
     private val blank = kit.blank
@@ -209,10 +210,18 @@ class SessionScene(
         return if (v == c.version) c.markdown else c.texts.getOrNull(v)
     }
 
-    /** What the face of version [v] of card [k] prints: its text, or [THINKING] before a reply has any. */
+    /**
+     * What the face of version [v] of card [k] prints: its text, or [THINKING] before a reply has any, or
+     * [ONLY_THOUGHT] for a reply stopped while it was thinking.
+     */
     private fun faceText(k: Int, v: Int): String {
         val t = textOf(k, v) ?: return THINKING
-        return if (t.isBlank() && writtenNow(k, v)) THINKING else t
+        return when {
+            t.isNotBlank() -> t
+            writtenNow(k, v) -> THINKING
+            reasoningOf(k, v).isNotBlank() -> ONLY_THOUGHT
+            else -> t
+        }
     }
 
     /** Card [k]'s text can be read in place (scrolled, read full screen): a message at rest, not one being written. */
@@ -222,7 +231,7 @@ class SessionScene(
     private fun textStampOf(k: Int): Int {
         val c = cards.getOrNull(k) ?: return 0
         val v = shownVersion(k)
-        return java.util.Objects.hash(textOf(k, v), writtenNow(k, v), c.number)
+        return java.util.Objects.hash(textOf(k, v), writtenNow(k, v), c.number, CardPrint.textScale)
     }
 
     private fun nextNumber() = (cards.lastOrNull()?.number ?: 0) + 1
@@ -473,6 +482,17 @@ class SessionScene(
         return x in sx(w.u0)..sx(w.u1) && y in sy(w.v0)..sy(w.v1)
     }
 
+    /**
+     * The message card a long press at ([x], [y]) is on: the one being read, standing at rest on the slot. Null
+     * anywhere else: off the card, the input card, a column still moving, full-screen reading, arriving.
+     */
+    fun heldCard(x: Float, y: Float): Int? {
+        if (wantFull || dragging || arrive < 1f || cards.isEmpty()) return null
+        val k = current()
+        if (k >= count || inputOn && k == inputIndex || abs(position.value - k) > 0.05f) return null
+        return k.takeIf { x in sx(0f)..sx(1f) && y in sy(0f)..sy(1f) }
+    }
+
     /** Whether ([x], [y]) is on the card being read (where a double tap toggles full-screen reading). */
     fun cardHit(x: Float, y: Float): Boolean = wantFull || (x in sx(0f)..sx(1f) && y in sy(0f)..sy(1f))
 
@@ -646,7 +666,10 @@ class SessionScene(
         while (it.hasNext()) {
             val (i, v) = it.next()
             if (swinging && i == k) continue
-            if (cards.getOrNull(i)?.version == v || time - (shownSince[i] ?: 0f) > 6f) { it.remove(); shownSince.remove(i) }
+            val c = cards.getOrNull(i)
+            // A new version that failed before it was saved is gone: the card goes back to what it shows, not after a wait.
+            val gone = c != null && !c.live && v >= c.versions && time - (shownSince[i] ?: 0f) > 0.3f
+            if (c?.version == v || gone || time - (shownSince[i] ?: 0f) > 6f) { it.remove(); shownSince.remove(i) }
         }
     }
 
@@ -1273,6 +1296,7 @@ class SessionScene(
         private const val DEG = 180f / PI.toFloat()
         /** What a reply shows before its first words, and the line under the input card's window. */
         private const val THINKING = "*……*"
+        private const val ONLY_THOUGHT = "*（停在了思考里，还没写正文）*"
         private const val INPUT_HINT = "写好后上滑出牌"
         private const val RETRY_HINT = "没有回复 · 左滑重新请求"
 

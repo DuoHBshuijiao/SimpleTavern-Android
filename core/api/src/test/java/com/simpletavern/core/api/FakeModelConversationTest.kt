@@ -209,6 +209,34 @@ class FakeModelConversationTest {
         if (last.role == ChatRole.assistant) assertTrue(last.content.length < FakeLlmServer.REPLY.length)
     }
 
+    @Test fun aRerollCutOffHalfwayKeepsWhatArrivedAsANewVersion() = drive {
+        val chat = newChat("fake-fast")
+        send(chat.id, "讲个故事")
+        val target = messages(chat.id).last()
+        useModel(chat.id, "fake-cut")
+        val done = awaitTask(core.startRegeneration(chat.id, target.id).id)
+        assertEquals(TaskStatus.FAILED, done.status)
+        val nodes = messages(chat.id)
+        assertEquals("no extra card after a cut-off reroll", 3, nodes.size)
+        val node = nodes.last()
+        assertEquals(target.id, node.id)
+        assertEquals(2, node.candidates.size)
+        assertEquals(1, node.selectedIndex)
+        assertTrue(node.selected!!.content.startsWith("（第 2 次回复）"))
+        assertTrue(node.selected!!.content.length < FakeLlmServer.REPLY.length)
+    }
+
+    @Test fun aRerollThatFailsBeforeAWordAddsNoVersion() = drive {
+        val chat = newChat("fake-fast")
+        send(chat.id, "讲个故事")
+        val target = messages(chat.id).last()
+        useModel(chat.id, "fake-500")
+        assertEquals(TaskStatus.FAILED, awaitTask(core.startRegeneration(chat.id, target.id).id).status)
+        val node = core.getMessageNode(target.id)
+        assertEquals(1, node.candidates.size)
+        assertEquals(listOf(OPENING, "讲个故事") + node.selected!!.content, shown(chat.id))
+    }
+
     @Test fun stopEndsAHangingRequest() = drive {
         val chat = newChat("fake-hang")
         val task = core.startGeneration(chat.id, "在吗？")

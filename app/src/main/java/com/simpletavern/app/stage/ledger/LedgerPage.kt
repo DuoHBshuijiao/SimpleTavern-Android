@@ -19,22 +19,28 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -47,14 +53,26 @@ import kotlinx.coroutines.launch
  * The ledger-paper page (dev-plan M1, scene-spec §15's management style): a full-screen sheet of ruled paper
  * with serif type, for everything that has no table performance yet. It slides up from below and goes back
  * down on back or 「合上」.
+ *
+ * With [onSave], the page edits something: while it is [dirty], closing first asks whether to save, so a back
+ * gesture never throws away what was written.
  */
 @Composable
-fun LedgerPage(title: String, subtitle: String?, onClose: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+fun LedgerPage(
+    title: String,
+    subtitle: String?,
+    onClose: () -> Unit,
+    dirty: Boolean = false,
+    onSave: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val rise = remember { Animatable(1f) }
     val scope = rememberCoroutineScope()
+    var asking by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { rise.animateTo(0f, tween(320, easing = FastOutSlowInEasing)) }
-    fun close() = scope.launch { rise.animateTo(1f, tween(220, easing = FastOutSlowInEasing)); onClose() }
-    BackHandler { close() }
+    fun leave() = scope.launch { rise.animateTo(1f, tween(220, easing = FastOutSlowInEasing)); onClose() }
+    fun close() { if (dirty && onSave != null) asking = true else leave() }
+    BackHandler { if (asking) asking = false else close() }
     Box(
         Modifier
             .fillMaxSize()
@@ -80,6 +98,7 @@ fun LedgerPage(title: String, subtitle: String?, onClose: () -> Unit, content: @
                 .verticalScroll(rememberScrollState())
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(start = 52.dp, end = 20.dp, top = 18.dp, bottom = 40.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
@@ -87,11 +106,64 @@ fun LedgerPage(title: String, subtitle: String?, onClose: () -> Unit, content: @
                     BasicText(title, style = Ledger.title)
                     subtitle?.let { BasicText(it, style = Ledger.note, modifier = Modifier.padding(top = 4.dp)) }
                 }
+                if (dirty) onSave?.let { save -> BasicText("保存", style = Ledger.action.copy(color = Ledger.ink), modifier = Modifier.clickable { save() }.padding(8.dp)) }
                 BasicText("合上", style = Ledger.action, modifier = Modifier.clickable { close() }.padding(8.dp))
+            }
+            if (asking) {
+                LedgerNote("还没保存。")
+                LedgerButtons {
+                    LedgerButton("保存") { asking = false; onSave?.invoke() }
+                    LedgerButton("不保存", danger = true) { asking = false; leave() }
+                    LedgerButton("接着写") { asking = false }
+                }
             }
             Spacer(Modifier.height(10.dp))
             content()
         }
+    }
+}
+
+/**
+ * A field of the ledger: [label] over the text, written on the ruled line. Long fields grow with their text;
+ * [onExpand] adds 「全屏写」 for writing long text with room and search ([FullEditor]).
+ */
+@Composable
+fun LedgerField(
+    label: String,
+    value: String,
+    onValue: (String) -> Unit,
+    hint: String? = null,
+    singleLine: Boolean = false,
+    onExpand: (() -> Unit)? = null,
+) {
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            BasicText(label, style = Ledger.label, modifier = Modifier.weight(1f))
+            onExpand?.let { BasicText("全屏写", style = Ledger.note, modifier = Modifier.clickable(onClick = it).padding(horizontal = 6.dp, vertical = 2.dp)) }
+        }
+        Box(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+            if (value.isEmpty() && hint != null) BasicText(hint, style = Ledger.body.copy(color = Ledger.muted.copy(alpha = 0.6f)))
+            BasicTextField(
+                value = value,
+                onValueChange = onValue,
+                textStyle = Ledger.body,
+                singleLine = singleLine,
+                maxLines = if (singleLine) 1 else 14,
+                cursorBrush = SolidColor(Ledger.ink),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Box(Modifier.padding(top = 3.dp).fillMaxWidth().height(1.dp).background(Ledger.ink.copy(alpha = 0.35f)))
+    }
+}
+
+/** A question in the page's own words, answered by its buttons: [yes] (red when [danger]) or 「算了」. */
+@Composable
+fun LedgerConfirm(text: String, yes: String, danger: Boolean = true, onYes: () -> Unit, onNo: () -> Unit) {
+    LedgerNote(text)
+    LedgerButtons {
+        LedgerButton(yes, danger = danger, onClick = onYes)
+        LedgerButton("算了", onClick = onNo)
     }
 }
 
@@ -160,5 +232,6 @@ object Ledger {
     val body = TextStyle(fontFamily = serif, fontSize = 15.sp, lineHeight = 21.sp, color = ink)
     val note = TextStyle(fontFamily = serif, fontSize = 12.5.sp, lineHeight = 18.sp, color = muted, fontStyle = FontStyle.Normal)
     val action = TextStyle(fontFamily = serif, fontSize = 15.sp, color = muted, letterSpacing = 2.sp)
+    val label = TextStyle(fontFamily = serif, fontSize = 13.sp, color = muted, letterSpacing = 1.sp)
     val error = note.copy(color = red)
 }

@@ -91,8 +91,14 @@ object CardPrint {
     private val BODY_H = BODY.h
     /** Height of the band at the bottom (and, once scrolled, the top) of the window over which text fades out. */
     const val FADE_BAND = 64f
-    private const val BODY_SIZE = 33f
-    private const val BODY_LEADING = 19f
+    /**
+     * The reader's body type size (feature G06), 1 being the card's own 33 units; the settings page sets it.
+     * Faces ordered after a change print at the new size.
+     */
+    @Volatile var textScale = 1f
+    /** Body type size and the space added between its lines, in card units. */
+    val bodySize get() = 33f * textScale
+    private val bodyLeading get() = 19f * textScale
     /** Tallest strip a texture may be; longer bodies are printed at a smaller scale. */
     private const val MAX_STRIP_PX = 16384
 
@@ -272,11 +278,11 @@ object CardPrint {
     }
 
     private fun bodyLayout(markdown: String, width: Int): StaticLayout {
-        val body = CardMarkdown.render(markdown, gap = BODY_SIZE * 0.55f)
-        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = BODY_SIZE; typeface = serif; color = ART_INK.of(CardMarkdown.Role.BODY) }
+        val body = CardMarkdown.render(markdown, gap = bodySize * 0.55f)
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = bodySize; typeface = serif; color = ART_INK.of(CardMarkdown.Role.BODY) }
         return StaticLayout.Builder.obtain(body, 0, body.length, paint, width)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(BODY_LEADING, 1f)
+            .setLineSpacing(bodyLeading, 1f)
             .build()
     }
 

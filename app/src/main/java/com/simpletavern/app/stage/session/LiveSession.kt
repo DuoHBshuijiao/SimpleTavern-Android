@@ -43,6 +43,8 @@ class StageCard(
     val texts: List<String> = listOf(markdown),
     /** The reasoning (thinking) of every version, in order; blank where there was none. */
     val reasonings: List<String> = emptyList(),
+    /** The saved candidate behind every version, in order (empty for a card not saved yet). */
+    val candidateIds: List<String> = emptyList(),
 ) {
     val stamp: Int = listOf(markdown, versions, version, live, thinking, number, suit).hashCode()
     val role get() = when (suit) { Suit.USER -> ChatRole.user; Suit.CHARACTER -> ChatRole.assistant; Suit.SYSTEM -> ChatRole.system }
@@ -92,6 +94,8 @@ class LiveSession(
         val doneAt: Long = 0L,
     ) {
         val thinking get() = text.isEmpty()
+        /** Something was written (an answer, or reasoning): the backend keeps it when the reply stops or is cut off. */
+        val wrote get() = text.isNotEmpty() || reasoning.isNotBlank()
         /** What the card shows: the answer, or while there is none the reasoning, set as a quote. */
         val markdown get() = text.ifEmpty {
             if (reasoning.isBlank()) "" else "*思考中*\n\n" + reasoning.trim().lines().joinToString("\n") { if (it.isBlank()) ">" else "> $it" }
@@ -110,16 +114,7 @@ class LiveSession(
 
     suspend fun load() {
         isGroup = runCatching { core.getChat(chatId).isGroup }.getOrDefault(false)
-        nodes = buildList {
-            var offset = 0
-            while (true) {
-                val page = core.pageMessages(chatId, PAGE, offset)
-                addAll(page)
-                if (page.size < PAGE) break
-                offset += PAGE
-            }
-        }
-        publish()
+        readAll()
         if (fake) return
         scope.launch {
             // Newest first; merged at the newest end.
@@ -132,6 +127,20 @@ class LiveSession(
             refreshGenerating()
         } }
         listen()
+    }
+
+    /** Reads every message again (after a change in the middle, which the watched tail does not see) and shows it. */
+    private suspend fun readAll() {
+        nodes = buildList {
+            var offset = 0
+            while (true) {
+                val page = core.pageMessages(chatId, PAGE, offset)
+                addAll(page)
+                if (page.size < PAGE) break
+                offset += PAGE
+            }
+        }
+        publish()
     }
 
     /** Streams deltas into the live card. Events replayed right after subscribing are history, so their errors stay quiet. */
@@ -157,7 +166,8 @@ class LiveSession(
                             // The next speaker of a group turn: a new card after the one just saved.
                             ev.continuation -> live?.let { Live("", "", null, nodes.lastOrNull()?.id) }
                             live == null -> null
-                            ev.ok || live!!.text.isNotEmpty() -> live!!.let { Live(it.text, it.reasoning, it.target, it.after, ev.assistantMessageId, SystemClock.elapsedRealtime()) }
+                            // Stopped or cut off part way: what was written is saved, and shows where it was written.
+                            ev.ok || live!!.wrote -> live!!.let { Live(it.text, it.reasoning, it.target, it.after, ev.assistantMessageId, SystemClock.elapsedRealtime()) }
                             else -> null
                         }
                         // Failed without an error event (stopped, interrupted): say why if the task knows.
@@ -167,7 +177,8 @@ class LiveSession(
                         errorShown = false
                     }
                     is StreamEvent.Error -> {
-                        live = null
+                        // The Done after it says where anything written was saved; with nothing written there is none.
+                        if (live?.wrote != true) live = null
                         if (!history) { _notices.tryEmit(ev.message); errorShown = true }
                     }
                     else -> return@collect
@@ -184,7 +195,7 @@ class LiveSession(
         nodes = when {
             at >= 0 -> nodes.subList(0, at) + tail
             // More new nodes than the tail holds, or the session was rewritten: read it all again.
-            nodes.size > tail.size -> { scope.launch { load() }; return }
+            nodes.size > tail.size -> { scope.launch { runCatching { readAll() } }; return }
             else -> tail
         }
         publish()
@@ -200,7 +211,7 @@ class LiveSession(
         // A new version must have landed in the node it is a version of, not just in the node it was written in.
         if (lv?.savedAs != null) {
             val home = if (lv.target != null) nodes.filter { it.id == lv.target } else nodes
-            val saved = home.any { n -> n.candidates.any { it.id == lv.savedAs && it.content.isNotBlank() } }
+            val saved = home.any { n -> n.candidates.any { it.id == lv.savedAs && (it.content.isNotBlank() || !it.reasoningContent.isNullOrBlank()) } }
             if (saved || SystemClock.elapsedRealtime() - lv.doneAt > 3000) live = null
         }
         pending?.let { (_, before) ->
@@ -221,7 +232,7 @@ class LiveSession(
             val texts = node.candidates.map { it.content }
             val reasonings = node.candidates.map { it.reasoningContent.orEmpty() }
             if (l != null && l.target == node.id) {
-                out += StageCard(node.id, node.id, ++number, suit, l.markdown, node.candidates.size + 1, node.candidates.size, live = true, thinking = l.thinking, texts = texts + l.markdown, reasonings = reasonings + l.reasoning)
+                out += StageCard(node.id, node.id, ++number, suit, l.markdown, node.candidates.size + 1, node.candidates.size, live = true, thinking = l.thinking, texts = texts + l.markdown, reasonings = reasonings + l.reasoning, candidateIds = node.candidates.map { it.id })
                 continue
             }
             // The new reply's node, saved empty when it starts and filled in as it ends: the live card holds its place.
@@ -229,8 +240,9 @@ class LiveSession(
                 out += StageCard(node.id, node.id, ++number, suit, l.markdown, 1, 0, live = true, thinking = l.thinking, reasonings = listOf(l.reasoning))
                 continue
             }
-            if (m.content.isBlank() && m.images.isEmpty() && m.attachments.isEmpty()) continue
-            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts, reasonings = reasonings)
+            // Empty (a reply that failed before a word): no card. A reply stopped while thinking keeps its reasoning.
+            if (m.content.isBlank() && m.reasoningContent.isNullOrBlank() && m.images.isEmpty() && m.attachments.isEmpty()) continue
+            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts, reasonings = reasonings, candidateIds = node.candidates.map { it.id })
         }
         fakeSaved.forEachIndexed { i, (suit, text) ->
             out += StageCard("fake-$i", null, ++number, suit, text, 1, 0, live = false, thinking = false, reasonings = listOf(if (suit == Suit.CHARACTER) FAKE_REASONING.repeat(6) else ""))
@@ -321,6 +333,69 @@ class LiveSession(
         }
     }
 
+    // --- what a long press on a card offers (M1a) ---------------------------------------------------------------
+    // Each is refused (false, or an error) while a reply is being written, and reads the session again after,
+    // since a change in the middle of it is not one the watched tail sees.
+
+    /** A saved card at [index], at rest: what the operations below act on. */
+    private fun saved(index: Int): StageCard? =
+        _cards.value.getOrNull(index)?.takeIf { it.nodeId != null && !it.live && !_generating.value && !fake }
+
+    /** Replaces the text of the version card [index] shows with [text]. */
+    suspend fun edit(index: Int, text: String) {
+        val card = saved(index) ?: throw IllegalStateException(BUSY)
+        core.editSelected(card.nodeId!!, text)
+        readAll()
+    }
+
+    /** Deletes card [index]'s message, every version of it; the cards after it stay. */
+    suspend fun delete(index: Int) {
+        val card = saved(index) ?: throw IllegalStateException(BUSY)
+        core.deleteMessageNode(card.nodeId!!)
+        readAll()
+    }
+
+    /** Deletes the version card [index] shows; the card then shows one of the others. Only for a card with more than one. */
+    suspend fun deleteVersion(index: Int) {
+        val card = saved(index) ?: throw IllegalStateException(BUSY)
+        require(card.versions > 1) { "只有这一个版本" }
+        core.deleteCandidate(card.nodeId!!, card.candidateIds[card.version])
+        readAll()
+    }
+
+    /** How many cards come after [index]: what [regenerateFrom] deletes. */
+    fun after(index: Int): Int = (_cards.value.size - 1 - index).coerceAtLeast(0)
+
+    /**
+     * Starts over from card [index] (feature S19, the author's way in rikkahub): everything after it is deleted
+     * first, then a reply is asked for — a new version of it when it is a reply, an answer to it when it is the
+     * player's. False when it cannot start now.
+     */
+    fun regenerateFrom(index: Int): Boolean {
+        val card = saved(index) ?: return false
+        if (card.suit == Suit.SYSTEM) return false
+        val nodeId = card.nodeId!!
+        val reply = card.suit == Suit.CHARACTER
+        live = if (reply) Live("", "", nodeId, null) else Live("", "", null, nodeId)
+        refreshGenerating()
+        // A reply being rewritten shows so at once (the cards after it go with it), not its old text until they are deleted.
+        if (reply) publish()
+        scope.launch {
+            runCatching {
+                core.truncateMessagesAfter(nodeId)
+                readAll()
+                if (reply) core.startRegeneration(chatId, nodeId) else core.startGeneration(chatId, null)
+            }.onFailure { e -> live = null; refreshGenerating(); publish(); _notices.tryEmit(e.readable()) }
+        }
+        return true
+    }
+
+    /** A new session with everything up to and including card [index] (feature S20); this one stays as it is. */
+    suspend fun fork(index: Int): String {
+        val card = saved(index) ?: throw IllegalStateException(BUSY)
+        return core.forkChat(chatId, card.nodeId!!).id
+    }
+
     private var fakeJob: Job? = null
 
     private fun fakeReply() {
@@ -364,6 +439,7 @@ class LiveSession(
 
     companion object {
         private const val PAGE = 500
+        private const val BUSY = "正在写回复，等它写完再改"
         /** Newest nodes watched for changes: well over what one turn adds. */
         private const val TAIL = 40
         private const val FAKE_REASONING = "老陈刚从雨里回来，情绪比昨天平稳。他会先招呼对方坐下，再提粥和豆芽——日常的小事最能说明他在慢慢好起来。手背上的红痕要轻描淡写地带过，不点破。"

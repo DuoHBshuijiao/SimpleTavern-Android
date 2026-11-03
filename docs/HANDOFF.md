@@ -31,14 +31,20 @@
 
 ## 3. 功能取舍（决定 UI 露出什么）
 
+2026-11-02 作者在 [design/feature-matrix.md](design/feature-matrix.md) 里给 143 项功能标了频率，并回答了文末的问题。以那张表为准，这里只记大方向：
+
 | 级别 | 功能 |
 |---|---|
-| 必须有 | 角色编辑（主流程，写卡要顺手）、聊天（流式、停止、重写、候选、编辑、分叉）、Persona、模型预设（**"测试连接"必须由用户手动点按钮发起**，会产生真实费用；只问必填项：协议、端点、key、模型）、记忆查看/编辑、从桌面 ZIP 导入、原生备份与恢复 |
-| 要有，但不打磨 | 世界书：导入、挂到角色或会话、做小改。导入后不自动启用，作者习惯进会话后按需手动挂载 |
-| 后端保留，UI 暂不露出 | 正则、MVU、KG、TTS、助手/沙箱/MCP、群聊、RikkaHub 导入、订阅登录 |
-| 不搬到安卓 | WebGPU 背景 |
+| 高频，M1 做完 | 会话与消息的全部日常操作（编辑、删消息、删候选、从某处重新生成、分叉、创建分支、长消息全屏编辑）、角色编辑（含额外开场白）、Persona 整套、预设（含复制预设、供应商目录、Vertex JSON 密钥；**"测试连接"必须由用户手动点**）、长期记忆查看编辑与手动总结、世界书导入与查看挂载、会话内搜索与全局搜索、图片和文件附件、桌面 ZIP 与 RikkaHub 导入、原生备份与恢复、导出 Markdown 与请求 JSON、HTTP 日志、清理会话（删思考 / 工具内容）、提示词注入、情景记忆（新功能）、字号 |
+| 中、低频，M2 | 会话重命名、手动锚点截断、保存并发送、会话系统提示、世界书挂载细节、主题与背景图、用量、附件清理等 |
+| 现在不做 | 群聊、TTS、MVU、知识图谱、内置陪伴助手（配置软件、辅助写卡、侧边提问、整理记忆的那个 Agent）、MCP、skill、全局提示词、写作辅助（作者明确不要）、解析预览、SillyTavern 整批导入、JanitorAI、WebGPU 背景 |
 
-M2 会按 `docs/design/feature-matrix.md`（待建）重新整理，以作者标注的使用频率为准。
+几条作者定下的行为：
+- **截断**：不做「往后全删」按钮。选一个位置重新生成，先删掉后面的再生成。
+- **世界书**：会话默认继承角色挂的书；单个会话里可以卸下、挂上，状态独立保存。
+- **情景**：用来隔离同一角色下的不同故事线。挂哪个情景就用哪个情景的记忆，不挂就没有记忆。已有记忆的角色，其会话默认归入一个「导入数据」情景。
+- **提示词注入**不能用常驻世界书条目代替。
+- **角色即 Agent**：角色挂上工作区、开了工具就是 Agent。提问（ask_user）是角色可选开启的普通工具，和工作区一起放在 M1c。工具开关放在角色卡上，工作区按每一局挂载。不要和上面「现在不做」的内置陪伴助手混为一谈。
 
 ## 4. 工程现状
 
@@ -79,6 +85,7 @@ M2 会按 `docs/design/feature-matrix.md`（待建）重新整理，以作者标
 | 3 | 写牌与生成：抽输入牌、键盘时镜头下压、上甩发送、流式出字与金光、停止、换版本与重新生成、思考内容 | 验收 | 2f96951 |
 | 4 | 牌桌首页与转场：地面网格（行 = 角色，A 列 = 角色牌组，其后是会话）、升起与收牌转场、新会话、预测性返回；提前做了本局模型面板（`ModelPanel`） | 验收 | 2f96951、734f1fc，stage4c 修正见下 |
 | M0 | 测试底座：测试台（存档与读档、测试数据重置）、应用内假模型、门面层与会话层自动测试（`gradlew unitTests`）、全屏斜体变淡修好 | 待真机验收（`build/SimpleTavern-stage-m0-profile.apk`，说明 [builds/stage-m0.md](builds/stage-m0.md)） | f34a29a（桌面端 d36078f） |
+| M1a | 日常操作：长按牌组和牌的选项、「设置」「本局」按钮、角色卡编辑、身份（Persona）、消息编辑删除与从这里重新生成、分叉、整局分支、全屏编辑与查找、报错详情、牌面字号、选开场 | 真机大部分正常；测到的三个问题（断流多一张牌、思考中停止丢牌、报错后一直省略号）在 stage-m1a2 修了，待真机复测（`build/SimpleTavern-stage-m1a2-profile.apk`，说明 [builds/stage-m1a2.md](builds/stage-m1a2.md)） | 未提交 |
 
 stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的修正：
 - 牌组升到离地 55 cm，会话就站在那里。进场 3.4 秒，收牌 2.6 秒。
@@ -120,7 +127,9 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
 | `layers/ForegroundLayer.kt` | 屏幕边缘光（生成开始时自下而上扫一次，之后只留顶部极光） |
 | `table/TableOverlay.kt` | 牌桌上的文字叠层 |
 | `src/main/materials/*.mat` | Filament 材质（`card.mat` 里有正文窗口和 sRGB 混合） |
-| `stage/ledger/LedgerPage.kt` | 账簿纸页面框架（页面、分节、行、按钮、说明），M1 的普通页面都用它 |
+| `stage/ledger/LedgerPage.kt` | 账簿纸页面框架（页面、分节、行、按钮、说明、输入框、确认），M1 的普通页面都用它；有 `onSave` 的页面没保存就关会先问 |
+| `stage/ledger/OptionMenu.kt`、`FullEditor.kt` | 长按弹出的选项（删东西要点两下）；全屏编辑与查找 |
+| `stage/pages/` | M1 的账簿纸页面：`CharacterPage`（角色卡）、`PersonaPage`（身份）、`SettingsPage.kt`（设置、这一局、报错详情、字号 `ReaderPrefs`） |
 | `app/.../dev/`（不在 stage 下） | 测试台：`DevTools`（假模型、预设「假模型」）、`DevSnapshots`（存档与读档）、`DevTestData`（测试数据）、`DevRestart`（重启进程）、`TestBench`（页面，长按帧率 HUD 进入，只在 debug、profile 包里有） |
 | `testing/fakes`（独立模块） | `FakeLlmServer`（应用和测试共用的假模型）、`FakeAndroidKeyStore`（给 Robolectric 用的 Keystore 替身） |
 
@@ -129,10 +138,10 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
 按 dev-plan「阶段 4 之后」：
 
 1. **M0 测试底座**：做完了，等真机验收（手测清单见 [builds/stage-m0.md](builds/stage-m0.md)）。
-2. **M1 能日常用的 MVP**（下一个阶段）。范围以 [design/feature-matrix.md](design/feature-matrix.md) 里作者标为「高」的功能为准；对照表的草稿已写好，等作者标频率：
-   - 账簿纸风格的普通页面，接上角色、会话、消息的增删改，消息的编辑、删除、分叉、截断都在这里。
-   - Persona、世界书、搜索、图片、预设、导入导出。
-   - 完成后删除旧前端。
+2. **M1 能日常用的 MVP**（进行中）。范围是 [design/feature-matrix.md](design/feature-matrix.md) 里标「高」的 68 项，分三批出包，见 dev-plan「M1」：
+   - M1a 日常操作：入口、角色、Persona、消息操作、全屏编辑、报错详情、字号。
+   - M1b 资料与连接：预设、世界书、记忆、搜索、附件、导入备份、首次打开。做完删除旧前端。
+   - M1c 先补后端的：全局搜索、附件复用、清理会话、导出、HTTP 日志、提示词注入、情景记忆。
 3. **M2 功能补齐**：对照桌面端和 `E:\Rikkahub` 整理功能对照表，按作者标的频率成批接入。
 4. **M3 起**：按使用频率把入口逐个换成 scene-spec 里的演出。
 

@@ -8,12 +8,14 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import com.simpletavern.app.stage.scene.TableScene
 import kotlin.math.abs
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The finger on the floor (scene-spec §3): a drag slides it and a fling carries it on, settling with a deck
- * at the centre; a tap on a deck asks [onTap] about that slot.
+ * at the centre; a tap on a deck asks [onTap] about that slot, holding still on one [onLongPress] (dev-plan M1:
+ * the options for that deck).
  */
-suspend fun PointerInputScope.floorDrags(table: () -> TableScene?, onTap: (TableScene.Slot) -> Unit) {
+suspend fun PointerInputScope.floorDrags(table: () -> TableScene?, onLongPress: (TableScene.Slot) -> Unit = {}, onTap: (TableScene.Slot) -> Unit) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         val t = table() ?: return@awaitEachGesture
@@ -21,9 +23,19 @@ suspend fun PointerInputScope.floorDrags(table: () -> TableScene?, onTap: (Table
         tracker.addPosition(down.uptimeMillis, down.position)
         var total = Offset.Zero
         var dragging = false
+        var held = false
+        val holdAt = down.uptimeMillis + viewConfiguration.longPressTimeoutMillis
         while (true) {
-            val event = awaitPointerEvent()
+            // Until it moves, the finger is timed: held long enough, it is a long press, and the rest of it is spent.
+            val wait = holdAt - (currentEvent.changes.firstOrNull()?.uptimeMillis ?: down.uptimeMillis)
+            val event = if (dragging || held) awaitPointerEvent() else withTimeoutOrNull(wait.coerceAtLeast(1)) { awaitPointerEvent() }
+            if (event == null) {
+                held = true
+                t.pick(down.position.x, down.position.y)?.let(onLongPress)
+                continue
+            }
             val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            if (held) { change.consume(); if (!change.pressed) return@awaitEachGesture else continue }
             if (!change.pressed) break
             val d = change.positionChange()
             tracker.addPosition(change.uptimeMillis, change.position)

@@ -90,6 +90,8 @@ dependencies {
     implementation(project(":testing:fakes"))
     // Snapshots write the backend's open database with VACUUM INTO (dev/DevSnapshots.kt).
     implementation("androidx.room:room-runtime:2.6.1")
+    // AppSettings and the other backend models carry JsonObject fields; copying them needs the type.
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.runtime:runtime")
