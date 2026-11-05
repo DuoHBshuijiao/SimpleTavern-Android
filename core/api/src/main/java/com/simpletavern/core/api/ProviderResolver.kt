@@ -123,6 +123,7 @@ internal class ProviderResolver(private val content: ContentRepository, private 
             bedrockBackend = r.preview.catalogProviderId == "amazon-bedrock",
             awsCredentials = aws,
             generationPath = generationPath(r.config),
+            replayReasoning = (r.config["replayReasoningContent"] as? JsonPrimitive)?.booleanOrNull == true,
             cachePlan = if (r.cache != null || selection != null) GeminiCachePlan(GeminiCacheOwner(chat.id, characterId, chat.sourceNamespace,
                 r.preview.credentialId, r.preview.model, r.preview.baseUrl, ProviderHttpOptions.normalizeAuth(options.authStyle, r.preview.protocol),
                 r.preview.presetId), r.cache?.ttlSeconds ?: 3600, r.cache?.historyTail ?: false, selection) else null)

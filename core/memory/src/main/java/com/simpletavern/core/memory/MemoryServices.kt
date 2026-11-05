@@ -466,6 +466,7 @@ class ContextBuilder(
                     role = if (pure) ChatRole.system else msg.role,
                     content = msg.content, toolCallId = msg.toolCallId, toolCallsJson = msg.toolCallsJson,
                     providerTurn = if (msg.role == ChatRole.assistant) Jsonx.decodeOrNull<GenerationMetadata>(msg.generationMetadataJson)?.providerTurn else null,
+                    reasoningContent = if (msg.role == ChatRole.assistant) msg.reasoningContent?.takeIf { it.isNotBlank() } else null,
                     attachments = if (msg.role in setOf(ChatRole.user, ChatRole.tool, ChatRole.assistant) && !pure) refs else emptyList(),
                     sourceCreatedAt = msg.createdAt,
                     sourceSenderName = if (session.isGroup && msg.role == ChatRole.user) (msg.senderName?.takeIf { it.isNotBlank() } ?: userName) else null,
@@ -529,6 +530,16 @@ class ContextBuilder(
             notes += "group_system_insertion_index=$index"
         }
         injectPositionedWorldBooks(messages, finalInjections.filter { it.position != null }, worldBookIds, notes)
+        // Prompt injections (X15) take the same positions as RikkaHub's mode injections, after the world books.
+        val chosenInjections = content.characterSettings(characterId).promptInjectionIds
+        if (chosenInjections.isNotEmpty()) {
+            val placed = mutableListOf<String>()
+            injectPositionedWorldBooks(messages, content.listPromptInjections()
+                .filter { it.enabled && it.id in chosenInjections && it.content.isNotBlank() }
+                .map { WorldBookInjection(it.id, it.injectDepth.coerceAtLeast(1), render(it.content), it.position, it.role, it.priority) },
+                placed, notes)
+            if (placed.isNotEmpty()) notes += "prompt_injections=${placed.distinct().joinToString(",")}"
+        }
         identityGuard?.let { messages += ContextMessage(ChatRole.user, it) }
         prefill?.let { messages += ContextMessage(ChatRole.assistant, it); notes += "request_only_global_prefill" }
         directiveState?.let { text ->

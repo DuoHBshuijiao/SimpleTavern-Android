@@ -134,6 +134,9 @@ class LiveSession(
         listen()
     }
 
+    /** Reads the session again after it changed elsewhere (cleaned from its page); refused while a reply is written. */
+    suspend fun refresh() { if (!_generating.value) readAll() }
+
     /** Reads every message again (after a change in the middle, which the watched tail does not see) and shows it. */
     private suspend fun readAll() {
         nodes = buildList {

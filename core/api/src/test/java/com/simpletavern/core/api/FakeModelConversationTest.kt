@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -109,7 +111,7 @@ class FakeModelConversationTest {
     private suspend fun awaitTask(id: String): TaskSnapshot {
         while (true) {
             val t = core.getTask(id)
-            if (t.status != TaskStatus.QUEUED && t.status != TaskStatus.RUNNING) return t
+            if (t.status.isTerminal) return t
             delay(10)
         }
     }
@@ -237,6 +239,89 @@ class FakeModelConversationTest {
         assertEquals(listOf(OPENING, "讲个故事") + node.selected!!.content, shown(chat.id))
     }
 
+    @Test fun reasoningGoesBackOnlyWhenThePresetSaysSo() = drive {
+        val chat = newChat("fake-think")
+        send(chat.id, "第一句")
+        send(chat.id, "第二句")
+        fun replayed() = fake.requests.last().messages.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+            .filter { it.optString("role") == "assistant" && it.has("reasoning_content") }
+        assertTrue("off by default", replayed().isEmpty())
+        val p = core.getPreset(PRESET)
+        core.savePreset(p.copy(configJson = JSONObject(p.configJson).put("replayReasoningContent", true).toString()))
+        send(chat.id, "第三句")
+        val sent = replayed()
+        assertEquals("both earlier replies carry their reasoning", 2, sent.size)
+        assertEquals(FakeLlmServer.REASONING, sent.last().getString("reasoning_content"))
+    }
+
+    @Test fun searchingEverySessionFindsEachHitWithItsSession() = drive {
+        val a = newChat("fake-fast")
+        send(a.id, "老陈在巷口")
+        val b = newChat("fake-fast")
+        send(b.id, "巷口下雨了")
+        val hits = core.searchAllMessages("巷口")
+        assertEquals(setOf(a.id, b.id), hits.map { it.chatId }.toSet())
+        assertEquals("newest first", "巷口下雨了", hits.first().candidate.content)
+        assertEquals(hits.first().nodeId, core.getMessageNodeForCandidate(hits.first().candidate.id).id)
+        assertTrue(core.searchAllMessages("100%").isEmpty())
+    }
+
+    @Test fun anEarlierFileIsReferencedFromAnotherSession() = drive {
+        val a = newChat("fake-fast")
+        val ref = core.importChatAttachment(a.id, "设定：巷口第三家".toByteArray(), "设定.txt", "text/plain")
+        core.startGeneration(a.id, "看看", attachmentIds = listOf(ref.id)).let { awaitTask(it.id) }
+        assertEquals(listOf(ref.id), core.listRecentChatAttachments().map { it.id })
+        val b = newChat("fake-fast")
+        val again = core.reuseChatAttachment(b.id, ref.id)
+        assertEquals("the same file, not a copy", ref.id, again.id)
+        core.startGeneration(b.id, "再看看", attachmentIds = listOf(again.id)).let { awaitTask(it.id) }
+        assertEquals(listOf(ref.id), messages(b.id).flatMap { it.selected!!.attachments }.map { it.id })
+        core.deleteChat(a.id)
+        assertEquals("the file outlives the session it was first sent in", "设定：巷口第三家", core.getChatAttachmentContent(again.id).text)
+        assertEquals("the same file is listed once", 1, core.listRecentChatAttachments().size)
+    }
+
+    @Test fun cleaningASessionDropsReasoningAndToolExchanges() = drive {
+        val chat = newChat("fake-think")
+        send(chat.id, "第一句")
+        val at = "2026-11-03T00:00:00Z"
+        val call = """[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]"""
+        core.appendMessage(chat.id, MessageCandidate("t1", ChatRole.assistant, "", toolCallsJson = call, createdAt = at))
+        core.appendMessage(chat.id, MessageCandidate("t2", ChatRole.tool, "工具结果", toolCallId = "c1", createdAt = at))
+        core.appendMessage(chat.id, MessageCandidate("t3", ChatRole.assistant, "读完了", reasoningContent = "想了想", createdAt = at))
+        val before = messages(chat.id).size
+        val onlyReasoning = core.cleanChat(chat.id, reasoning = true, tools = false)
+        assertEquals(2, onlyReasoning.versionsCleared)
+        assertTrue(messages(chat.id).all { n -> n.candidates.all { it.reasoningContent == null } })
+        assertEquals(before, messages(chat.id).size)
+        val withTools = core.cleanChat(chat.id, reasoning = false, tools = true)
+        assertEquals("the tool result and the empty call go", 2, withTools.messagesRemoved)
+        val left = messages(chat.id)
+        assertTrue(left.none { n -> n.candidates.any { it.role == ChatRole.tool || it.toolCallsJson != null } })
+        assertEquals("读完了", left.last().selected!!.content)
+        // The cleaned session still plays.
+        useModel(chat.id, "fake-fast")
+        send(chat.id, "继续")
+    }
+
+    @Test fun theHttpLogKeepsEachRequestWithItsTaskAndNoKey() = drive {
+        com.simpletavern.core.llm.HttpLog.clear()
+        val chat = newChat("fake-fast")
+        val done = send(chat.id, "第一句")
+        val e = core.httpLog().first()
+        assertEquals(done.id, e.taskId)
+        assertEquals(200, e.status)
+        assertTrue(e.requestBody.contains("第一句"))
+        assertTrue("the stream's events are kept", e.response.contains("chat.completion.chunk"))
+        assertTrue("no key anywhere", listOf(e.url, e.requestBody, e.response, e.requestHeaders.toString()).none { FakeLlmServer.KEY in it })
+        assertNotNull(e.durationMs)
+        useModel(chat.id, "fake-500")
+        awaitTask(core.startGeneration(chat.id, "第二句").id)
+        val failed = core.httpLog().first()
+        assertEquals(500, failed.status)
+        assertTrue("the error's body is kept", failed.response.contains("fake upstream failure"))
+    }
+
     @Test fun stopEndsAHangingRequest() = drive {
         val chat = newChat("fake-hang")
         val task = core.startGeneration(chat.id, "在吗？")
@@ -292,6 +377,98 @@ class FakeModelConversationTest {
         send(fork.id, "分叉后的一句")
         assertEquals(5, messages(fork.id).size)
         assertEquals(5, messages(chat.id).size)
+    }
+
+    private fun systemText() = fake.requests.last().messages.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+        .filter { it.optString("role") == "system" }.joinToString("\n") { it.optString("content") }
+
+    @Test fun aScenarioIsSharedByTheSessionsThatMountIt() = drive {
+        val a = newChat("fake-fast")
+        val story = core.createScenario(HERO, "巷口线")
+        core.mountScenario(a.id, story.id)
+        core.editMemory(a.id, "老陈欠阿青一笼包子。", core.getMemory(a.id)?.version)
+        assertEquals("老陈欠阿青一笼包子。", core.getScenario(story.id).content)
+        val b = newChat("fake-fast")
+        assertEquals("a new session takes the last played session's scenario", story.id, core.getChat(b.id).overrides.scenarioId)
+        send(b.id, "还记得吗")
+        assertTrue(systemText().contains("老陈欠阿青一笼包子。"))
+        core.mountScenario(b.id, null)
+        send(b.id, "再说一次")
+        assertFalse("no scenario, no memory", systemText().contains("老陈欠阿青"))
+        core.saveScenario(story.id, "巷口线（改）", "改过的记忆", core.getScenario(story.id).version)
+        assertEquals("改过的记忆", core.getMemory(a.id)!!.content)
+        core.deleteScenario(story.id)
+        assertNull(core.getChat(a.id).overrides.scenarioId)
+        assertTrue(core.listScenarios(HERO).isEmpty())
+    }
+
+    @Test fun memoryWrittenWithNoScenarioStartsOneNamedAfterTheSession() = drive {
+        val chat = newChat("fake-fast").copy(title = "雨夜").also { core.saveChat(it) }
+        core.editMemory(chat.id, "下雨了。", null)
+        val story = core.getScenario(core.getChat(chat.id).overrides.scenarioId!!)
+        assertEquals("雨夜", story.name)
+        assertEquals("下雨了。", story.content)
+    }
+
+    @Test fun memoriesFromBeforeScenariosSettleOneScenarioPerSession() = drive {
+        val kept = newChat("fake-fast").copy(title = "有记忆的局").also { core.saveChat(it) }
+        val bare = newChat("fake-fast")
+        AppDatabase.get(RuntimeEnvironment.getApplication()).memory().upsertMemory(
+            com.simpletavern.core.data.db.LongTermMemoryEntity(kept.id, "旧的记忆", 3, null, at, "user"))
+        assertEquals(1, core.memoryStore.settleLegacyMemories())
+        val story = core.listScenarios(HERO).single()
+        assertEquals("有记忆的局", story.name)
+        assertEquals("旧的记忆", story.content)
+        assertEquals(story.id, core.getChat(kept.id).overrides.scenarioId)
+        assertEquals("旧的记忆", core.getMemory(kept.id)!!.content)
+        assertNull("a session with no memory gets no scenario", core.getChat(bare.id).overrides.scenarioId)
+        assertEquals("settling again moves nothing", 0, core.memoryStore.settleLegacyMemories())
+    }
+
+    @Test fun promptInjectionsGoWhereTheySayForTheCharactersThatChoseThem() = drive {
+        val chat = newChat("fake-fast")
+        send(chat.id, "第一句")
+        core.savePromptInjection(PromptInjection("top", "开头", position = "before_system_prompt", content = "【最先】", createdAt = at, updatedAt = at))
+        core.savePromptInjection(PromptInjection("deep", "深处", position = "at_depth", injectDepth = 1, role = ChatRole.user, content = "【第一层】", createdAt = at, updatedAt = at))
+        core.savePromptInjection(PromptInjection("off", "关着", enabled = false, content = "【关着的】", createdAt = at, updatedAt = at))
+        send(chat.id, "第二句")
+        assertFalse("not chosen by the character", systemText().contains("【最先】"))
+        core.saveCharacterSettings(HERO, CharacterSettings(promptInjectionIds = listOf("top", "deep", "off")))
+        send(chat.id, "第三句")
+        val sent = fake.requests.last().messages.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+        assertTrue(sent.first().optString("content").startsWith("【最先】"))
+        assertEquals("【第一层】", sent[sent.size - 2].optString("content"))
+        assertEquals("第三句", sent.last().optString("content"))
+        assertTrue(sent.none { it.optString("content").contains("【关着的】") })
+    }
+
+    @Test fun aCharacterWithAskUserAsksAndGoesOnWithTheAnswer() = drive {
+        core.saveCharacterSettings(HERO, CharacterSettings(localTools = listOf("ask_user", "time_info")))
+        val chat = newChat("fake-tool")
+        val task = core.startGeneration(chat.id, "随便问我点什么")
+        var question = core.pendingApprovals(chat.id)
+        while (question.isEmpty()) { delay(10); question = core.pendingApprovals(chat.id) }
+        assertEquals("ask_user", question.single().toolName)
+        val asked = core.getUserQuestion(question.single().id)
+        assertEquals(listOf("q1", "q2"), asked.questions.map { it.id })
+        core.submitUserAnswers(asked.request.id, mapOf("q1" to UserQuestionAnswer(listOf("面条")), "q2" to UserQuestionAnswer(text = "多放葱")))
+        assertEquals(TaskStatus.SUCCEEDED, awaitTask(task.id).status)
+        val reply = shown(chat.id).last()
+        assertTrue(reply, reply.contains("工具返回") && reply.contains("面条") && reply.contains("多放葱"))
+        val tools = fake.requests.first().body.getJSONArray("tools").let { a -> (0 until a.length()).map { a.getJSONObject(it).getJSONObject("function").getString("name") } }
+        assertEquals(setOf("ask_user", "get_time_info"), tools.toSet())
+    }
+
+    /** A workspace needs the PRoot runtime, which only an arm64 device has; here, only what is offered. */
+    @Test fun workspaceToolsAreOfferedOnlyWithAWorkspace() = drive {
+        core.saveCharacterSettings(HERO, CharacterSettings(workspaceTools = true))
+        val chat = newChat("fake-tool")
+        send(chat.id, "随便聊聊")
+        assertFalse("no workspace mounted, no tools", fake.requests.last().body.has("tools"))
+        fun names(destructive: Boolean) = CharacterTools.workspaceDefinitions(destructive).map { it.getValue("function").jsonObject.getValue("name").jsonPrimitive.content }
+        assertEquals(listOf("shell", "read_file", "list_dir", "create_file", "edit_file"), names(false))
+        assertEquals(names(false) + listOf("delete_file", "rename_file"), names(true))
+        assertTrue("each is one ToolRuntime runs itself", names(true).all { it in com.simpletavern.core.tools.ToolRuntime.SUPPORTED })
     }
 
     companion object {

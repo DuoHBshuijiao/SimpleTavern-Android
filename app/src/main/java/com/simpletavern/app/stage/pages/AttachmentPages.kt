@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -108,17 +110,70 @@ private fun AttachmentView(core: SimpleTavernCore, a: AttachmentRef) {
 }
 
 /**
+ * Files sent before, in any session, to send again (feature F06): newest first, images as small pictures. A
+ * tap puts one in this message by reference, not a copy ([onPick]).
+ */
+@Composable
+fun ReuseFilesPage(core: SimpleTavernCore, chatId: String, onPick: (AttachmentRef) -> Unit, onClose: () -> Unit) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var files by remember { mutableStateOf<List<AttachmentRef>?>(null) }
+    var line by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        runCatching { withContext(Dispatchers.IO) { core.listRecentChatAttachments(120) } }
+            .onSuccess { files = it }.onFailure { line = DataWords.readable(it); files = emptyList() }
+    }
+    LedgerPage("用过的附件", files?.let { "${it.size} 个，新的在前" }, onClose) {
+        line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
+        val list = files
+        when {
+            list == null -> LedgerNote("正在读…")
+            list.isEmpty() -> LedgerNote("还没有发过附件。")
+            else -> list.forEach { a ->
+                Row(Modifier.fillMaxWidth().clickable(enabled = !busy) {
+                    busy = true
+                    scope.launch {
+                        runCatching { withContext(Dispatchers.IO) { core.reuseChatAttachment(chatId, a.id) } }
+                            .onSuccess(onPick).onFailure { line = DataWords.readable(it) }
+                        busy = false
+                    }
+                }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (Attachments.isImage(a)) Thumb(core, a)
+                    androidx.compose.foundation.layout.Column(Modifier.padding(start = 10.dp)) {
+                        BasicText(a.originalName ?: a.filename, style = Ledger.body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        BasicText(listOfNotNull(a.mimeType, a.size?.let { DataWords.size(it) }).joinToString(" · "), style = Ledger.note)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Thumb(core: SimpleTavernCore, a: AttachmentRef) {
+    var image by remember(a.id) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(a.id) {
+        image = runCatching {
+            withContext(Dispatchers.IO) { core.getChatAttachmentContent(a.id).base64?.let { Attachments.decode(Base64.decode(it, Base64.DEFAULT), 240) } }
+        }.getOrNull()
+    }
+    image?.let { Image(it, a.filename, contentScale = ContentScale.Crop, modifier = Modifier.size(64.dp)) }
+        ?: androidx.compose.foundation.layout.Box(Modifier.size(64.dp).background(Ledger.ink.copy(alpha = 0.08f)))
+}
+
+/**
  * Over the keyboard while the input card is written (features F03, F05): what goes with the message, each
  * removable, and 「附件」 to add one.
  */
 @Composable
-fun AttachmentBar(files: List<AttachmentRef>, busy: Boolean, onAdd: () -> Unit, onRemove: (AttachmentRef) -> Unit, modifier: Modifier = Modifier) {
+fun AttachmentBar(files: List<AttachmentRef>, busy: Boolean, onAdd: () -> Unit, onReuse: () -> Unit, onRemove: (AttachmentRef) -> Unit, modifier: Modifier = Modifier) {
     Row(
         modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Chip(if (busy) "正在放进来…" else "＋ 附件", onClick = if (busy) null else onAdd)
+        if (!busy) Chip("用过的…", onClick = onReuse)
         files.forEach { f -> Chip("${f.originalName ?: f.filename}  ×") { onRemove(f) } }
     }
 }

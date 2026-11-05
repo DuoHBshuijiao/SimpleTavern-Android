@@ -317,6 +317,26 @@
   - 刚打开会话就出的报错原来被当成「历史事件」吞掉了（按订阅后 400 毫秒算）。现在按后端回放缓存的条数算，回放的才是历史。
   - 后端读附件时，JVM 测试里 `fstat` 不带文件类型位，所有附件都被当成「不是普通文件」。照问题报告 15 的办法退回 java.nio 判断。手机上不受影响。
 
+#### 进度（M1c 前一半）
+
+2026-11-03 做完六项，包 `build/SimpleTavern-stage-m1c1-profile.apk`，说明 `docs/builds/stage-m1c1.md`，`gradlew unitTests` 110 个全过。剩下提示词注入（X15）、角色工具开关与每局工作区（X11、X14）、情景记忆（Me07，先和作者定数据模型）放到 stage-m1c2。
+
+- **回传思考（M10）**：预设配置 `replayReasoningContent`；`ProviderConfig.replayReasoning`；历史里的回复带上 `ContextMessage.reasoningContent`（工具续轮也带）；只在 OpenAI 兼容协议的请求里写 `reasoning_content`。
+- **全局搜索（F02）**：`MessageDao.searchAll` 按候选的 `createdAt` 倒序；`searchAllMessages` 返回 `MessageHit`（会话、节点、候选）。前端打开那一局后，用 `jump` 在会话站稳时翻到那张牌（`SessionScene.goTo`），需要时切版本。
+- **附件复用（F06）**：`listRecentChatAttachments` 按名字和大小去重，排除音频。stage-m1c1 里 `reuseChatAttachment` 是复制一份；作者要求改成引用，stage-m1c2 起返回原来那个附件，不复制（删会话本来就不删附件文件）。
+- **清理会话（X17）**：`ChatRepository.clean`。删思考：清 `reasoningContent`、时长；删工具：删整条工具结果消息，回复去掉 `toolCallsJson`、`toolRecordJson`，去掉后什么都不剩的工具调用消息也删掉。两者都会去掉生成元数据里的 `providerTurn`，因为原生回合里同时带着思考和工具调用。
+- **HTTP 日志（G10）**：`core/llm/HttpLog`，在 `LlmClient.exchange` 里记，内存里最多 40 条。URL、请求头、请求体、返回都用 `ProviderConfig.redact` 遮 key；鉴权类请求头整个遮掉。返回只留前 64 KB；失败时额外读错误返回的前 16 KB（抛给上层的错误信息仍然不带返回内容）。每条带任务 id，前端用任务的 `chatId` 找到所属会话。
+- **导出和导入（I08、I09）**：`pages/SessionFiles.kt`。导出只取每条消息正在显示的版本，跳过工具消息和空消息；请求 JSON 取 HTTP 日志里这一局最近的一条。导入认自己的五种格式和三家的请求 JSON，用 `createChat(useOpeningMessage = false)` 加 `appendMessage` 建新会话。
+
+#### 进度（M1c 后一半）
+
+2026-11-04 做完，包 `build/SimpleTavern-stage-m1c2-profile.apk`，说明 `docs/builds/stage-m1c2.md`，`gradlew unitTests` 116 个全过。模拟器重启后看过：提示词注入库和编辑页、角色卡的「提示词注入」「工具」两节、本局记忆的情景一节（新建、挂上、删掉）、「问你」从提问页到回复的整个流程、旧记忆搬家（模拟器上 3 局有记忆，各成一个情景）。工作区在模拟器上建不了（要 arm64 的 PRoot），只看了报错。
+
+- **情景（Me07）**：作者定的模型：情景属于一个角色，有名字和一份记忆；一局最多挂一个（`ChatOverrides.scenarioId`），不挂没有记忆；几局可以共用；新局挂这个角色上一次玩的那局的情景。存成 source blob（命名空间 `scenario:<角色 id>`），不加表，备份恢复照常带上。`MemoryStore.getMemory` 的文字和版本取情景的，总结覆盖到哪条消息（anchor）还是每局自己的，存在原来的 `long_term_memories` 行里（文字留空）。`saveMemory` 写到情景；没挂情景时写入非空记忆，自动建一个用会话名的情景并挂上，所以总结和导入都不会丢。旧数据：`settleLegacyMemories` 在启动时把每个有记忆文字的会话搬进一个用会话名的情景（作者改的：一局一个，不合并），没记忆的不建。
+- **提示词注入（X15）**：`PromptInjection`（名字、开关、优先级、位置、深度、口吻、内容），全局库存成 source blob（`prompt-injections`）。角色在 `CharacterSettings.promptInjectionIds` 里选。`ContextBuilder` 在世界书之后，用世界书的定位代码（`injectPositionedWorldBooks`，就是 rikkahub 模式注入的五个位置，插入点会避开工具调用和结果）放进去。
+- **角色工具（X11、X14）**：`CharacterSettings` 存成 source blob（`character-settings`）：四个本地工具（时间、计算、问你、剪贴板）、工作区工具、允许删除改名。`CharacterTools` 给不是从 RikkaHub 导入的角色组出工具会话：本地工具走 `AssistantLocalTools`（加了 `reload` 参数，不再要求助手配置行），工作区工具只给定义，由 `ToolRuntime` 自己执行，所以审批照 `ApprovalPolicy` 走（新建、改文件、运行命令默认要同意）。每局工作区就是 `ChatSession.sandboxId`，`setChatWorkspace` 换挂。审批和提问在牌桌上用 `observePendingApprovals` 接，翻出 `ToolRequestPage`。
+- **假模型 `fake-tool`**：先调一个工具（用户最后一句里写了哪个工具名就调哪个，否则 ask_user，否则 get_time_info），拿到结果再回复，回复开头写「工具返回：…」。
+
 ### M2：功能补齐
 
 - **功能对照表** `docs/design/feature-matrix.md`：每个功能一行，列出：

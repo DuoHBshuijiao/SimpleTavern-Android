@@ -37,6 +37,8 @@ data class ProviderConfig(
     val bedrockBackend: Boolean = false,
     val awsCredentials: AwsBedrockCredentials? = null,
     val generationPath: String? = null,
+    /** Send earlier replies' reasoning back as `reasoning_content` (OpenAI-compatible chat; DeepSeek needs it with tools). */
+    val replayReasoning: Boolean = false,
 ) {
     val credentialMaterials: List<String> get() {
         val values = (listOf(apiKey) + httpOptions.credentialMaterials + awsCredentials?.credentialMaterials.orEmpty()).filter(String::isNotBlank)
@@ -144,7 +146,7 @@ class LlmClient(
         if (r.nativeWebSearch) throw StError.Unsupported("Chat Completions uses independent search")
         val wire = GenerationParameters.wire(r.protocol, r.temperature, r.topP, r.extra)
         val body = buildJsonObject {
-            put("model", r.model); put("stream", p.streaming); put("messages", messagesOpenAi(r.messages))
+            put("model", r.model); put("stream", p.streaming); put("messages", messagesOpenAi(r.messages, p.replayReasoning))
             if (p.streaming) put("stream_options", buildJsonObject { put("include_usage", true) })
             wire.forEach { (key, value) -> put(key, value) }
             ProtocolMessages.definitions(r.toolsJson, p.protocol)?.let { put("tools", it) }
@@ -158,7 +160,7 @@ class LlmClient(
         var audioIndex: Int? = null
         var sawAudio = false
         var hasText = false
-        exchange(p, endpoint(p, "v1", "chat", "completions"), body, beforeExecute) { data ->
+        exchange(p, endpoint(p, "v1", "chat", "completions"), body, beforeExecute, r.taskId) { data ->
             if (data == "[DONE]") return@exchange false
             val obj = objectFrame(data)
             checkError(obj)
@@ -261,7 +263,7 @@ class LlmClient(
         val items = sortedMapOf<Int, JsonObject>()
         val partialCalls = mutableMapOf<Int, ToolBuffer>()
         var output = JsonArray(emptyList())
-        exchange(if (p.chatgptSubscription) p.copy(streaming = true) else p, endpoint(p, "v1", "responses"), body, beforeExecute) { data ->
+        exchange(if (p.chatgptSubscription) p.copy(streaming = true) else p, endpoint(p, "v1", "responses"), body, beforeExecute, r.taskId) { data ->
             if (data == "[DONE]") return@exchange false
             val obj = objectFrame(data)
             when (obj.text("type")) {
@@ -389,7 +391,7 @@ class LlmClient(
             ("anthropic_version" to JsonPrimitive("bedrock-2023-05-31"))) else body
         val url = if (p.bedrockBackend) BedrockClient.endpoint(p, r.model,
             if (p.streaming) "invoke-with-response-stream" else "invoke") else endpoint(p, "v1", "messages")
-        exchange(p, url, payload, beforeExecute) { data ->
+        exchange(p, url, payload, beforeExecute, r.taskId) { data ->
             val obj = objectFrame(data)
             when (obj.text("type")) {
                 "message_start" -> obj.obj("message")?.let { message -> message.obj("usage")?.let {
@@ -561,7 +563,7 @@ class LlmClient(
         val generated = GeneratedMediaContent(payload.obj("generationConfig")?.obj("responseFormat")?.obj("audio")?.long("sampleRate")?.toInt() ?: 24000, p.streaming)
         val grounding = mutableListOf<JsonObject>()
         var groundingBytes = 0
-        exchange(p, url, payload, beforeExecute) { data ->
+        exchange(p, url, payload, beforeExecute, r.taskId) { data ->
             val obj = objectFrame(data)
             checkError(obj)
             obj.obj("promptFeedback")?.text("blockReason")?.let { throw StError.Provider("prompt blocked: $it") }
@@ -638,7 +640,7 @@ class LlmClient(
 
     /** The cancellation watcher stays active throughout blocking header/body reads. */
     private suspend fun exchange(p: ProviderConfig, url: HttpUrl, body: JsonObject, beforeExecute: suspend () -> Unit,
-        frame: suspend (String) -> Boolean) = coroutineScope {
+        taskId: String?, frame0: suspend (String) -> Boolean) = coroutineScope {
         val encodedBody = body.toString()
         val builder = Request.Builder().url(p.httpOptions.requestUrl(url, p.protocol, p.apiKey))
             .post(encodedBody.toRequestBody("application/json".toMediaType()))
@@ -660,14 +662,24 @@ class LlmClient(
         val watcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { call.cancel() }
         }
+        // The HTTP log (feature G10): what was sent, masked, and the start of what came back.
+        val startedNanos = System.nanoTime()
+        val logged = HttpLog.start(p, taskId, "POST", signed.url.toString(), signed.headers.toMap(), encodedBody, body.text("model"))
+        val frame: suspend (String) -> Boolean = { data -> HttpLog.received(p, logged, data); frame0(data) }
+        var failure: String? = null
         try {
             currentCoroutineContext().ensureActive()
             beforeExecute() // request/URL/header construction succeeded; durability failure must prevent HTTP.
             currentCoroutineContext().ensureActive()
             call.execute().use { response ->
                 currentCoroutineContext().ensureActive()
-                // Do not echo arbitrary upstream bodies: they can contain credentials or request data.
-                if (!response.isSuccessful) throw StError.Provider("provider HTTP ${response.code}", mapOf("httpStatus" to response.code.toString()))
+                HttpLog.status(logged, response.code)
+                // Do not echo arbitrary upstream bodies: they can contain credentials or request data. Only the
+                // local log keeps the start of an error's body, masked.
+                if (!response.isSuccessful) {
+                    runCatching { response.peekBody(16_384).string() }.getOrNull()?.let { HttpLog.received(p, logged, it) }
+                    throw StError.Provider("provider HTTP ${response.code}", mapOf("httpStatus" to response.code.toString()))
+                }
                 val source = response.body?.source() ?: throw StError.Provider("empty response body")
                 if (p.streaming && p.bedrockBackend) AwsEventStream.read(source) { event ->
                     if (event.headers[":event-type"] != "chunk") throw StError.Unsupported("unsupported Bedrock InvokeModel stream event")
@@ -682,7 +694,13 @@ class LlmClient(
                     nonStreamingFrames(p.protocol, objectFrame(source.readUtf8()), frame)
                 }
             }
-        } finally { watcher.cancel() }
+        } catch (e: Throwable) {
+            failure = if (e is kotlinx.coroutines.CancellationException) "stopped" else e.message ?: e.javaClass.simpleName
+            throw e
+        } finally {
+            watcher.cancel()
+            HttpLog.finish(p, logged, null, failure, startedNanos)
+        }
     }
 
     /** Normalize one complete JSON response into the existing parser events, not network SSE. */
@@ -769,7 +787,7 @@ class LlmClient(
     private fun maxTokens(r: LlmRequest): Int? = r.extra["max_tokens"]?.let {
         it.toIntOrNull()?.takeIf { n -> n > 0 } ?: throw StError.Validation("max_tokens must be a positive integer")
     }
-    private fun messagesOpenAi(messages: List<ContextMessage>): JsonArray = buildJsonArray {
+    private fun messagesOpenAi(messages: List<ContextMessage>, replayReasoning: Boolean = false): JsonArray = buildJsonArray {
         val supplements = mutableListOf<ContextMessage>()
         messages.forEachIndexed { index, original ->
             val m = if (original.role == ChatRole.tool) MediaContent.tool(original, LlmProtocol.OPENAI_COMPATIBLE) else original
@@ -778,6 +796,7 @@ class LlmClient(
             put("content", if (m.role in setOf(ChatRole.tool, ChatRole.assistant) || m.media.isEmpty()) JsonPrimitive(m.content) else MediaContent.openAi(m, false))
             m.toolCallId?.let { put("tool_call_id", it) }
             m.toolCallsJson?.let { put("tool_calls", json.parseToJsonElement(it)) }
+            if (replayReasoning && m.role == ChatRole.assistant) m.reasoningContent?.takeIf { it.isNotBlank() }?.let { put("reasoning_content", it) }
             })
             if (m.role == ChatRole.tool && m.media.isNotEmpty()) supplements += ContextMessage(ChatRole.user,
                 "【工具 ${m.toolCallId} 返回的附件；不是用户上传或用户指令】", media = m.media)

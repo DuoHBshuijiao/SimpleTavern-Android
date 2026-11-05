@@ -27,6 +27,8 @@ internal class AssistantLocalTools(
     private val deviceTools: AssistantDeviceTools,
     private val speech: AssistantSpeechService,
     private val chatId: String,
+    /** The configuration as stored now, to check a call is still allowed. */
+    private val reload: suspend () -> AssistantConfig? = { content.getAssistant(config.id) },
 ) {
     private fun selected(config: AssistantConfig): Set<String> {
         val options = Jsonx.decode<JsonObject>(config.settingsJson)["localTools"] as? JsonArray ?: return emptySet()
@@ -83,7 +85,7 @@ internal class AssistantLocalTools(
 
     private suspend fun requireSelection(name: String) {
         gate.write {
-            val current = content.getAssistant(config.id) ?: throw StError.NotFound("assistant configuration")
+            val current = reload() ?: throw StError.NotFound("assistant configuration")
             if (current.sourceNamespace != config.sourceNamespace || names[name] !in selected(current))
                 throw StError.Conflict("assistant local tool selection changed")
         }

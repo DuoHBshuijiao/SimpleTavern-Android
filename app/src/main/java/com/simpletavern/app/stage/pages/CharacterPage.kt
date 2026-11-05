@@ -24,6 +24,8 @@ import com.simpletavern.app.stage.ledger.LedgerPage
 import com.simpletavern.app.stage.ledger.LedgerSection
 import com.simpletavern.core.api.SimpleTavernCore
 import com.simpletavern.core.model.CharacterCard
+import com.simpletavern.core.model.CharacterSettings
+import com.simpletavern.core.model.PromptInjection
 import com.simpletavern.core.model.WorldBook
 import com.simpletavern.app.stage.ledger.LedgerRow
 import kotlinx.coroutines.Dispatchers
@@ -111,7 +113,8 @@ private enum class Field(val label: String, val get: (CharacterDraft) -> String,
 }
 
 /**
- * Writing a character card (features C02–C04): a new one when [characterId] is null. [onSaved] gets its id
+ * Writing a character card (features C02–C04), with the prompt injections (X15) and tools (X11, X14) it
+ * brings to its sessions: a new one when [characterId] is null. [onSaved] gets its id
  * after each save; [onDeleted] after the card (and its sessions) is gone.
  */
 @Composable
@@ -129,7 +132,20 @@ fun CharacterPage(core: SimpleTavernCore, characterId: String?, onClose: () -> U
     var deleting by remember { mutableStateOf(false) }
     var library by remember { mutableStateOf<List<WorldBook>>(emptyList()) }
     var choosingBook by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { library = runCatching { withContext(Dispatchers.IO) { core.listWorldBooks() } }.getOrDefault(emptyList()) }
+    var settings by remember { mutableStateOf(CharacterSettings()) }
+    var savedSettings by remember { mutableStateOf(CharacterSettings()) }
+    var injections by remember { mutableStateOf<List<PromptInjection>>(emptyList()) }
+    var choosingInjection by remember { mutableStateOf(false) }
+    var importedTools by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        library = runCatching { withContext(Dispatchers.IO) { core.listWorldBooks() } }.getOrDefault(emptyList())
+        injections = runCatching { withContext(Dispatchers.IO) { core.listPromptInjections() } }.getOrDefault(emptyList())
+    }
+    LaunchedEffect(characterId) {
+        if (characterId == null) return@LaunchedEffect
+        runCatching { withContext(Dispatchers.IO) { core.getCharacterSettings(characterId) to core.characterHasImportedTools(characterId) } }
+            .onSuccess { (s, imported) -> settings = s; savedSettings = s; importedTools = imported }
+    }
 
     LaunchedEffect(characterId) {
         if (characterId == null) return@LaunchedEffect
@@ -152,9 +168,9 @@ fun CharacterPage(core: SimpleTavernCore, characterId: String?, onClose: () -> U
         work {
             val card = withContext(Dispatchers.IO) {
                 val base = original?.let { core.getCharacter(it.id) }
-                CharacterForm.apply(base, draft).also { core.saveCharacter(it) }
+                CharacterForm.apply(base, draft).also { core.saveCharacter(it); core.saveCharacterSettings(it.id, settings) }
             }
-            original = card; saved = draft
+            original = card; saved = draft; savedSettings = settings
             line = "「${card.name}」收进牌盒了。" to false
             onSaved(card.id)
             then()
@@ -175,7 +191,7 @@ fun CharacterPage(core: SimpleTavernCore, characterId: String?, onClose: () -> U
     LedgerPage(
         if (characterId == null && original == null) "新角色" else draft.name.ifBlank { "角色卡" },
         if (original == null) "写好名字就能保存" else "首句和额外首句都能当一局的开场",
-        onClose, dirty = draft != saved, onSave = { save() },
+        onClose, dirty = draft != saved || settings != savedSettings, onSave = { save() },
     ) {
         if (!loaded) { LedgerNote("正在读角色卡…"); return@LedgerPage }
         line?.let { (text, bad) -> BasicText(text, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
@@ -218,11 +234,46 @@ fun CharacterPage(core: SimpleTavernCore, characterId: String?, onClose: () -> U
             LedgerButtons { LedgerButton("算了") { choosingBook = false } }
         } else LedgerButtons { LedgerButton("挂一本书…", enabled = library.isNotEmpty()) { choosingBook = true } }
 
+        LedgerSection("提示词注入")
+        LedgerNote("从「设置 → 提示词注入」的库里选这个角色用哪几段，它的每一局都会放进请求。")
+        if (settings.promptInjectionIds.isEmpty()) LedgerNote("没选。")
+        settings.promptInjectionIds.forEach { id ->
+            val p = injections.firstOrNull { it.id == id }
+            LedgerRow(p?.let { (if (it.enabled) "" else "（关）") + it.name.ifBlank { "未命名" } } ?: "（这段已经删了）",
+                (p?.let { AgentWords.where(it) + " · " } ?: "") + "点一下不用") {
+                settings = settings.copy(promptInjectionIds = settings.promptInjectionIds - id)
+            }
+        }
+        val moreInjections = injections.filter { it.id !in settings.promptInjectionIds }
+        if (choosingInjection) {
+            if (moreInjections.isEmpty()) LedgerNote("库里没有别的注入了。新建在「设置 → 提示词注入」。")
+            moreInjections.forEach { p ->
+                LedgerRow(p.name.ifBlank { "未命名" }, AgentWords.where(p) + " · 点一下选上") {
+                    settings = settings.copy(promptInjectionIds = settings.promptInjectionIds + p.id); choosingInjection = false
+                }
+            }
+            LedgerButtons { LedgerButton("算了") { choosingInjection = false } }
+        } else LedgerButtons { LedgerButton("选一段…", enabled = injections.isNotEmpty()) { choosingInjection = true } }
+
+        LedgerSection("工具")
+        if (importedTools) LedgerNote("这个角色从 RikkaHub 导入，用的是导入时带来的工具设置，这里的开关不起作用。")
+        else LedgerNote("开了工具，模型在回复中途可以调用它们；开了「工作区」，再在「本局 → 工作区」挂一个，就能读写文件、运行命令。")
+        AgentWords.tools.forEach { (key, words) ->
+            val on = key in settings.localTools
+            LedgerRow((if (on) "开 · " else "关 · ") + words.first, words.second, picked = on) {
+                settings = settings.copy(localTools = if (on) settings.localTools - key else settings.localTools + key)
+            }
+        }
+        LedgerRow((if (settings.workspaceTools) "开 · " else "关 · ") + "工作区", "读写本局工作区里的文件、运行命令；新建、改文件和运行命令要你同意",
+            picked = settings.workspaceTools) { settings = settings.copy(workspaceTools = !settings.workspaceTools) }
+        if (settings.workspaceTools) LedgerRow((if (settings.destructiveTools) "开 · " else "关 · ") + "允许删文件和改名", "也要你同意",
+            picked = settings.destructiveTools) { settings = settings.copy(destructiveTools = !settings.destructiveTools) }
+
         LedgerSection("示例")
         LedgerField(Field.EXAMPLES.label, draft.exampleDialogue, { draft = draft.copy(exampleDialogue = it) }, hint = "示例对话…", onExpand = { expanded = Field.EXAMPLES })
 
         LedgerButtons {
-            LedgerButton(if (busy) "正在保存…" else "保存", enabled = !busy && draft != saved) { save() }
+            LedgerButton(if (busy) "正在保存…" else "保存", enabled = !busy && (draft != saved || settings != savedSettings)) { save() }
         }
 
         original?.let { c ->

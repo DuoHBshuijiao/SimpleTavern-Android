@@ -33,6 +33,25 @@ internal class ChatAttachmentService(private val store: AttachmentStore, private
             AttachmentRef(row.id, row.filename, row.mimeType, row.relativePath, row.size)
         }
     }
+    /** Images and readable files sent before, newest first, one of each name and size (feature F06). */
+    suspend fun recent(limit: Int, offset: Int): List<AttachmentRef> {
+        if (limit !in 1..500 || offset < 0) throw StError.Validation("attachment page must be 1..500")
+        return store.recent(limit, offset).filter { row ->
+            val mime = AttachmentMimeTypes.normalize(row.mimeType)
+            !mime.startsWith("audio/") && (AttachmentMimeTypes.isText(mime) || AttachmentMimeTypes.isBinary(mime))
+        }.distinctBy { it.filename to it.size }.map { AttachmentRef(it.id, it.filename, it.mimeType, it.relativePath, it.size) }
+    }
+
+    /**
+     * Attachment [id] sent again in session [chatId], by reference: no copy is made. Deleting a session never
+     * deletes its files, so the reference stays good.
+     */
+    suspend fun reuse(chatId: String, id: String): AttachmentRef {
+        if (chats.getSession(chatId) == null) throw StError.NotFound("attachment chat missing")
+        if (!copySource(id).isFile) throw StError.NotFound("attachment file missing")
+        return references(listOf(id)).single()
+    }
+
     suspend fun read(id: String): ContextMedia {
         val ref = references(listOf(id)).single()
         return MessageAttachmentReader(store, paths).prepare(listOf(ContextMessage(ChatRole.user, "",

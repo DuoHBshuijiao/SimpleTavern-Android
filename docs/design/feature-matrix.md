@@ -62,7 +62,7 @@
 | S23 | 手动锚点截断（上下文起点 + 向前保留 N 条） | 上下文 | 有（`saveChat` 的 `contextStartMessageId`、`contextStartKeepBeforeMessages`） | 没有 | §13（封存的牌捆） | 中 | 作者的主要上下文管理方式（HANDOFF §2）作者：现在又在rikkahub上面习惯古法管理了，还是加上吧 |
 | S24 | 手工追加一条消息（不生成） | 消息 | 有（`appendMessage`） | 没有 |  | 低 | 桌面没有单独入口 |
 | S25 | 回到最新 | 消息 | 前端 | 牌桌已有（上滑把翻开的牌盖回） | §9 | 高 |  |
-| S26 | 消息上的缓存读 / 写、Fast 未生效标记 | 消息 | 有（候选的 usage / 生成元数据） | 没有 |  | 中 | 作者：便于对API消费心里有数 |
+| S26 | 消息上的缓存读 / 写、Fast 未生效标记 | 消息 | 有（候选的 usage / 生成元数据） | 没有 |  | 中 | 作者：便于对API消费心里有数。作者（2026-11-03）：牌下方用更小的字写思考 token、正文 token、整体 token，括号里是已缓存 token，再加 tps；默认不全显示，哪几项显示可以选；按字数还是按 token 统计也可以选，只影响显示。优先级不高（M2）。 |
 | S27 | 缓存命中率（全会话汇总） | 用量 | 有（`usageSummary`） | 没有 |  | 低 | 有意只做汇总（HANDOFF §10）作者：偶尔看，不刚需 |
 | S28 | 本局模型：换预设和模型 | 模型 | 有（`saveChat` 的 `presetId`、`paramsJson.model`） | 牌桌已有（模型面板）；旧前端有（选预设） |  | 高 |  |
 | S29 | 本局思考深度 | 模型 | 有（`paramsJson.reasoning_effort`） | 牌桌已有（模型面板） |  | 高 |  |
@@ -147,7 +147,7 @@
 | Me04 | 自动总结（每 N 条；静默或先问） | 记忆 | 有（`autoMemorySummaryEveryN`、`pendingMemorySummary`、`confirmMemorySummary`） | 没有 |  | 低 | 作者从不开自动总结（HANDOFF §2）作者：被rikkahub所迫，现在手工总结比较多，后期打磨使用连续性的时候需要有 |
 | Me05 | 从已存记忆处截断 / 恢复完整上下文 | 记忆 | 有（`saveChat` 的 `contextStartMessageId`，与 S23 同一组字段） | 没有 | §13 | 低 | 桌面「当前会话」页里的按钮。作者：暂时不做，我需要一点时间重新习惯所有上下文在一条会话内积累的情况。 |
 | Me06 | 压缩历史：总结后删掉旧消息，或建新分支再压缩 | 记忆 | 部分（有总结 + `branchChat` + 锚点截断，没有「总结后删历史并把总结插在开头」） | 没有 | §15（「压缩历史」，保留原文） | 中 | R-03：作者在 rikkahub 里恢复并扩展过这个功能 |
-| Me07 | 情景关联记忆：挂到某条消息上 | 记忆 | 无 | 没有 | §14（牌面装饰封线） | 高 | 见文末待确认。作者：这个是新功能。情景用于隔离同一角色下的不同故事线。 |
+| Me07 | 情景关联记忆：挂到某条消息上 | 记忆 | 有（stage-m1c2：`Scenario`、`mountScenario` 等） | 有（本局 → 记忆） | §14（牌面装饰封线） | 高 | 见文末待确认。作者：这个是新功能。情景用于隔离同一角色下的不同故事线。2026-11-04 作者定：一局最多挂一个情景，不挂没有记忆；整局挂，不按消息切；新局挂上一局的情景；旧数据一个有记忆的会话一个情景，名字用会话名，没记忆的不建。 |
 | Me08 | 在会话设置里「挂载记忆」 | 记忆 | 部分（记忆是每个会话一份，没有可挂载的记忆库；助手另有记忆池 `getAssistantMemoryPool`） | 没有 | §15（盖章） | ？ | 见文末待确认。作者：我感觉和情景重叠了。不挂载情景就是没有记忆，挂载对应情景就用对应情景关联记忆 |
 
 ## 7. 导入、导出、备份
@@ -178,7 +178,7 @@
 | F03 | 发图片：选图、移除、发送 | 附件 | 有（`importChatAttachment`、`startGeneration(attachmentIds)`） | 没有 | §14（蜡封） | 高 |  |
 | F04 | 聊天图片预览 | 附件 | 有（`getChatAttachmentContent`） | 没有 |  | 高 |  |
 | F05 | 发 txt 等文件 | 附件 | 有（`importChatAttachment`，按 MIME） | 没有 | §14（蜡封）、§15（上传） | 高 | 桌面只有图片 |
-| F06 | 从已存过的附件里再选一次 | 附件 | 无（没有列出已有附件的接口） | 没有 |  | 高 | R-12 |
+| F06 | 从已存过的附件里再选一次 | 附件 | 有（stage-m1c1） | 有（「用过的…」） |  | 高 | R-12。作者（2026-11-04）：引用，不复制。 |
 | F07 | 从工作区选文件当附件 | 附件 | 有（`exportSandboxFileToChatAttachment`） | 没有 |  | 中 | R-05；工作区本身是 [暂不露出]。作者：目前工作区用的多，但我并不急着把所有活动都搬回这个软件，可以延后 |
 | F08 | 网络搜索开关（打开后每次发送都搜） | 搜索 | 有（`startGeneration(webSearch = WebSearchOptions)`） | 没有 | §15（开关） | 低 | 作者：不急着做。需要网络搜索或者深度研究给出报告或者资料总结的话，我大概会先考虑GPT，claude，Gemini这些外部软件在云端执行 |
 | F09 | Gemini 搜索来源：原生 Google Search / 第三方 | 搜索 | 有（`WebSearchOptions`） | 没有 |  | 低 |  |
@@ -220,11 +220,11 @@ HANDOFF §3 里这些都是 [暂不露出]。如果其中某项你其实常用�
 | X08 | 会话 TTS：自动朗读、文本后处理、情绪标签、音色 | TTS | 有（`overrides.ttsJson`、`preprocessSpeech`） | 没有 |  | 不用 | [暂不露出] |
 | X09 | TTS 缓存统计与清空 | TTS | 有（`getSpeechCacheStats`、`clearSpeechCache`） | 没有 |  | 不用 |  |
 | X10 | 聊天助手（记忆写入、网络搜索、破坏性工具开关；重写、编辑、删除助手消息） | 助手 | 有（`startAssistantGeneration`、`saveAssistantConfig`、助手记忆接口） | 没有 |  | 不用 | [暂不露出]。作者：暂不接内置agent系统，暂缓开发。作者（2026-11-02 澄清）：「内置助手」指帮忙配置软件、辅助写卡、聊天时侧边提问、整理聊天写入记忆的陪伴型 Agent，不用。rikkahub 里助手就是角色，之前混淆了说法。 |
-| X11 | 工作区（沙箱）：挂载、更换、文件读写、shell | 助手 | 有（`createSandbox`、`sandboxRead`、`runShell` 等） | 没有 | §15（工作区） | 高 | [暂不露出]。作者（2026-11-02 澄清）：每个角色挂上工作区、开了工具，本身就是一个 Agent；提问（ask_user）是给角色用的普通工具，可选开不开。放进 M1c。现在后端只有从 RikkaHub 导入的角色带工具配置，桌面和手机上新建的角色还开不了，要先补。 |
+| X11 | 工作区（沙箱）：挂载、更换、文件读写、shell | 助手 | 有（`createSandbox`、`sandboxRead`、`runShell` 等；stage-m1c2 补了角色自己的工具开关 `CharacterSettings`、`setChatWorkspace`） | 有（角色卡「工具」、本局 → 工作区） | §15（工作区） | 高 | 工作区要 arm64 的 PRoot，只能在手机上用。作者（2026-11-02 澄清）：每个角色挂上工作区、开了工具，本身就是一个 Agent；提问（ask_user）是给角色用的普通工具，可选开不开。放进 M1c。现在后端只有从 RikkaHub 导入的角色带工具配置，桌面和手机上新建的角色还开不了，要先补。 |
 | X12 | MCP 服务器 | 助手 | 有（`configureAssistantMcpServers` 等） | 没有 |  | 低 | [暂不露出] |
 | X13 | Skill：安装、编辑、启用 | 助手 | 有（`installAssistantSkill`、`setAssistantEnabledSkills` 等） | 没有 | §15（skill） | 低 | [暂不露出] |
-| X14 | 工具调用审批、模型向用户提问（ask_user） | 助手 | 有（`pendingApprovals`、`approve`、`reject`、`getUserQuestion`、`submitUserAnswers`） | 没有 |  | 高 | R-07。作者（2026-11-02 澄清）：每个角色挂上工作区、开了工具，本身就是一个 Agent；提问（ask_user）是给角色用的普通工具，可选开不开。放进 M1c。现在后端只有从 RikkaHub 导入的角色带工具配置，桌面和手机上新建的角色还开不了，要先补。 |
-| X15 | 提示词注入（rikkahub 的模式注入） | 提示词 | 部分（导入时转成常驻世界书条目，没有单独的数据和接口） | 没有 | §15（拓展） | 高 | 见文末待确认 |
+| X14 | 工具调用审批、模型向用户提问（ask_user） | 助手 | 有（`pendingApprovals`、`approve`、`reject`、`getUserQuestion`、`submitUserAnswers`） | 有（stage-m1c2：牌桌上翻出提问页、审批页） |  | 高 | R-07。作者（2026-11-02 澄清）：每个角色挂上工作区、开了工具，本身就是一个 Agent；提问（ask_user）是给角色用的普通工具，可选开不开。放进 M1c。现在后端只有从 RikkaHub 导入的角色带工具配置，桌面和手机上新建的角色还开不了，要先补。 |
+| X15 | 提示词注入（rikkahub 的模式注入） | 提示词 | 有（stage-m1c2：`PromptInjection` 全局库，角色选用；RikkaHub 导入时仍转成常驻世界书条目） | 有（设置 → 提示词注入、角色卡） | §15（拓展） | 高 | 见文末待确认 |
 | X16 | Gemini 显式缓存管理 | 缓存 | 有（`startGeminiCacheCreate`、`geminiCacheResourcesPage` 等） | 没有 |  | 低 | 作者：Gemini4系列又不让显式设置缓存断点了 |
 | X17 | 清理会话：删除全部思考内容和工具调用 | 会话 | 无 | 没有 | §15（「清理会话」，警示确认）、§17 | 高 | R-06。作者：节约token |
 | X18 | 报错演出：单张牌像素化、全屏滤镜 | 诊断 | 前端 | 没有 | §17 | 低 | 作者：锦上添花 |

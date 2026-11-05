@@ -149,6 +149,10 @@ interface MessageDao {
     @Query("SELECT c.* FROM message_nodes n JOIN message_candidates c ON c.nodeId = n.id AND c.chatId = n.chatId WHERE n.chatId = :chatId AND c.content LIKE '%' || :q || '%' ESCAPE '\\' ORDER BY n.orderIndex ASC, c.candidateIndex ASC, c.id ASC LIMIT :limit OFFSET :offset")
     suspend fun search(chatId: String, q: String, limit: Int, offset: Int): List<MessageCandidateEntity>
 
+    /** Every session's messages, newest first (feature F02). */
+    @Query("SELECT c.* FROM message_candidates c JOIN message_nodes n ON c.nodeId = n.id AND c.chatId = n.chatId WHERE c.content LIKE '%' || :q || '%' ESCAPE '\\' ORDER BY c.createdAt DESC, c.id ASC LIMIT :limit OFFSET :offset")
+    suspend fun searchAll(q: String, limit: Int, offset: Int): List<MessageCandidateEntity>
+
     @Query("DELETE FROM message_nodes WHERE chatId = :chatId")
     suspend fun deleteNodesForChat(chatId: String)
 
@@ -239,6 +243,9 @@ interface MemoryDao {
     @Query("SELECT * FROM long_term_memories WHERE chatId = :chatId")
     suspend fun getMemory(chatId: String): LongTermMemoryEntity?
 
+    @Query("SELECT * FROM long_term_memories WHERE length(content) > 0")
+    suspend fun withContent(): List<LongTermMemoryEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSummaryJob(entity: MemorySummaryJobEntity)
 
@@ -303,6 +310,10 @@ interface AttachmentDao {
 
     @Query("SELECT * FROM attachments WHERE chatId = :chatId")
     suspend fun forChat(chatId: String): List<AttachmentEntity>
+
+    /** Files sent in sessions, newest first (feature F06). */
+    @Query("SELECT * FROM attachments WHERE chatId IS NOT NULL ORDER BY createdAt DESC LIMIT :limit OFFSET :offset")
+    suspend fun recent(limit: Int, offset: Int): List<AttachmentEntity>
 }
 
 @Dao

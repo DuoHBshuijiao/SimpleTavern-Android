@@ -53,7 +53,7 @@ object ReaderPrefs {
 }
 
 /** Where the settings page sends the player. */
-enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH, PRESETS, WORLD_BOOKS, DATA }
+enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH, PRESETS, WORLD_BOOKS, DATA, SEARCH, HTTP_LOG, INJECTIONS }
 
 /**
  * The settings page (feature G14): from the 「设置」 chip on the floor, or this session's page: model presets,
@@ -64,6 +64,9 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     var scale by remember { mutableFloatStateOf(CardPrint.textScale) }
     LedgerPage("设置", null, onClose) {
+        LedgerSection("搜索")
+        LedgerRow("搜索全部会话…", "点结果直接打开那一局、翻到那张牌") { onGo(SettingsGo.SEARCH) }
+
         LedgerSection("模型")
         LedgerRow("模型预设…", "新建（可从供应商目录选）、编辑、复制、测试、删除；Vertex 服务账号") { onGo(SettingsGo.PRESETS) }
         LedgerNote("每一局用哪个模型，在会话里右下角的模型按钮选。")
@@ -73,6 +76,9 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
 
         LedgerSection("世界书")
         LedgerRow("世界书…", "书库、导入、看条目") { onGo(SettingsGo.WORLD_BOOKS) }
+
+        LedgerSection("提示词注入")
+        LedgerRow("提示词注入…", "固定放进请求的提示词片段；在角色卡上选用") { onGo(SettingsGo.INJECTIONS) }
 
         LedgerSection("牌面字号")
         LedgerButtons {
@@ -88,6 +94,10 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
 
         LedgerSection("数据")
         LedgerRow("导入与备份…", "从桌面或 RikkaHub 导入；备份、恢复") { onGo(SettingsGo.DATA) }
+        LedgerNote("把一个文件（这里导出的 Markdown、TXT、JSON、JSONL 或请求 JSON）导成一局：在牌桌上长按角色牌组，选「导入一局…」。")
+
+        LedgerSection("诊断")
+        LedgerRow("HTTP 日志…", "最近的模型请求和返回，key 已遮住") { onGo(SettingsGo.HTTP_LOG) }
 
         if (DevTools.enabled) {
             LedgerSection("测试")
@@ -106,8 +116,11 @@ sealed interface SessionGo {
     data object Deleted : SessionGo
     data object WorldBooks : SessionGo
     data object Memory : SessionGo
+    data object Workspace : SessionGo
     /** Only from the session being played, whose cards a hit goes to. */
     data object Search : SessionGo
+    /** Its messages changed in place (cleaned): the session being played reads them again. */
+    data object Cleaned : SessionGo
 }
 
 /**
@@ -121,11 +134,19 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
     var savedTitle by remember { mutableStateOf("") }
     var characterId by remember { mutableStateOf("") }
     var persona by remember { mutableStateOf<String?>(null) }
+    var scenario by remember { mutableStateOf<String?>(null) }
+    var workspace by remember { mutableStateOf<String?>(null) }
     var messages by remember { mutableStateOf(0L) }
     var line by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     var branched by remember { mutableStateOf<String?>(null) }
+    var cleanReasoning by remember { mutableStateOf(true) }
+    var cleanTools by remember { mutableStateOf(false) }
+    var cleaning by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var exporting by remember { mutableStateOf<SessionFormat?>(null) }
+    var withReasoning by remember { mutableStateOf(false) }
     LaunchedEffect(chatId) {
         runCatching {
             withContext(Dispatchers.IO) {
@@ -135,6 +156,13 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
             }
         }.onSuccess { (t, c, who, n) -> title = t as String; savedTitle = title; characterId = c as String; persona = who as String?; messages = n as Long }
             .onFailure { e -> line = (e.message ?: "读不出这一局") to true }
+        runCatching {
+            withContext(Dispatchers.IO) {
+                val chat = core.getChat(chatId)
+                chat.overrides.scenarioId?.let { runCatching { core.getScenario(it).name }.getOrNull() } to
+                    chat.sandboxId?.let { id -> core.listSandboxes().firstOrNull { it.id == id }?.name ?: "工作区" }
+            }
+        }.onSuccess { (s, w) -> scenario = s; workspace = w }
     }
     fun work(block: suspend () -> Unit) {
         if (busy) return
@@ -151,6 +179,16 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
             savedTitle = title; line = "改好了" to false
         }
     }
+    val writeFile = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val format = exporting
+        exporting = null
+        if (uri != null && format != null) work {
+            val text = withContext(Dispatchers.IO) { exportText(core, chatId, format, withReasoning) }
+                ?: throw com.simpletavern.core.model.StError.NotFound("这次打开应用以来，这一局还没发过请求。先发一句，再导出。")
+            withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray(Charsets.UTF_8)) } }
+            line = "导出好了（${format.label}）。" to false
+        }
+    }
     LedgerPage("这一局", "$messages 条消息", onClose, dirty = title != savedTitle, onSave = { saveTitle() }) {
         line?.let { (text, bad) -> BasicText(text, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
         LedgerField("名称", title, { title = it }, singleLine = true)
@@ -161,8 +199,34 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
 
         LedgerSection("资料")
         LedgerRow("世界书…", "这一局正在用的书，卸下或加挂") { onGo(SessionGo.WorldBooks) }
-        LedgerRow("记忆…", "看、改长期记忆，手动总结") { onGo(SessionGo.Memory) }
+        LedgerRow("记忆…", scenario?.let { "情景「$it」 · 换情景、改记忆、手动总结" } ?: "没挂情景 · 挂一个情景、改记忆、手动总结") { onGo(SessionGo.Memory) }
+        LedgerRow("工作区…", workspace?.let { "「$it」 · 角色的文件和命令工具在这里用" } ?: "没挂 · 角色开了工作区工具时挂一个") { onGo(SessionGo.Workspace) }
         if (playing) LedgerRow("搜索这一局…", "找到的消息点一下就翻到那张牌") { onGo(SessionGo.Search) }
+
+        LedgerSection("清理")
+        LedgerNote("从这一局每条消息的每个版本里删掉思考内容、工具调用和工具结果，之后的请求就不再带上它们，省 token。删了找不回来；想留底先「创建分支」。")
+        LedgerRow(if (cleanReasoning) "【删思考内容】" else "删思考内容", "点一下切换") { cleanReasoning = !cleanReasoning }
+        LedgerRow(if (cleanTools) "【删工具调用和结果】" else "删工具调用和结果", "点一下切换") { cleanTools = !cleanTools }
+        if (cleaning) LedgerConfirm("清理「$savedTitle」：" + listOfNotNull("思考内容".takeIf { cleanReasoning }, "工具调用和结果".takeIf { cleanTools }).joinToString("、") + "。删了就找不回来。",
+            yes = "清理", onYes = {
+                cleaning = false
+                work {
+                    val r = withContext(Dispatchers.IO) { core.cleanChat(chatId, cleanReasoning, cleanTools) }
+                    line = (if (r.versionsCleared + r.messagesRemoved == 0) "没有可清理的。" else "清理了 ${r.versionsCleared} 个版本" + if (r.messagesRemoved > 0) "，删掉 ${r.messagesRemoved} 条工具消息。" else "。") to false
+                    onGo(SessionGo.Cleaned)
+                }
+            }, onNo = { cleaning = false })
+        else LedgerButtons { LedgerButton("清理这一局…", danger = true, enabled = !busy && (cleanReasoning || cleanTools)) { cleaning = true } }
+
+        LedgerSection("导出")
+        LedgerNote("只导出每条消息正在显示的那个版本。请求 JSON 是这一局最近一次发给模型的请求体（key 已遮住），只有这次打开应用以来发过请求才有。")
+        LedgerRow(if (withReasoning) "【Markdown 带思考内容】" else "Markdown 不带思考内容", "点一下切换") { withReasoning = !withReasoning }
+        LedgerButtons {
+            for (f in SessionFormat.entries) LedgerButton(f.label, enabled = !busy) {
+                exporting = f
+                writeFile.launch("${savedTitle.ifBlank { "会话" }.replace(Regex("[\\\\/:*?\"<>|]"), "_")}${if (f == SessionFormat.REQUEST) "-请求" else ""}.${f.ext}")
+            }
+        }
 
         LedgerSection("分支")
         LedgerNote("把这一局整个复制一份，带全部历史、记忆和设置；原来的一局不变。只想从某条消息分出去，长按那张牌选「从这里分叉」。")
@@ -181,6 +245,26 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
 
         LedgerSection("其他")
         LedgerRow("设置…") { onGo(SessionGo.Settings) }
+    }
+}
+
+/** Session [chatId] in [format]: its messages, or (for the request) the latest one it sent; null when there is none. */
+suspend fun exportText(core: SimpleTavernCore, chatId: String, format: SessionFormat, withReasoning: Boolean): String? {
+    if (format == SessionFormat.REQUEST) return SessionExport.lastRequest(core, chatId)
+    val chat = core.getChat(chatId)
+    val nodes = buildList {
+        var offset = 0
+        while (true) { val page = core.pageMessages(chatId, 500, offset); addAll(page); if (page.size < 500) break; offset += 500 }
+    }
+    val character = runCatching { core.getCharacter(chat.characterId).name }.getOrDefault("角色")
+    val player = (chat.userPersonaId ?: core.getSettings().selectedPersonaId)?.let { id -> runCatching { core.getPersona(id).name }.getOrNull() } ?: "用户"
+    val messages = SessionExport.messages(nodes, character, player)
+    return when (format) {
+        SessionFormat.MARKDOWN -> SessionExport.markdown(chat.title, messages, withReasoning)
+        SessionFormat.TXT -> SessionExport.txt(chat.title, messages)
+        SessionFormat.JSON -> SessionExport.json(chat.title, character, messages)
+        SessionFormat.JSONL -> SessionExport.jsonl(messages)
+        SessionFormat.REQUEST -> null
     }
 }
 

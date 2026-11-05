@@ -161,6 +161,8 @@ object ModelSettings {
         val key: String,
         /** A Vertex AI preset: no key or address of its own (the service account and [location] give them). */
         val vertex: Boolean = false,
+        /** Send earlier replies' reasoning back (feature M10); null leaves the preset as it is. */
+        val replayReasoning: Boolean? = null,
     )
 
     /** Saves [d] (the connection fields only; other configuration a preset carries is kept); returns its id. */
@@ -175,6 +177,7 @@ object ModelSettings {
         d.protocol?.let { config.put("protocol", it) }
         // A Vertex preset's address is worked out from its project and region when it is configured.
         if (!d.vertex || config.text("baseUrl").isBlank()) config.put("baseUrl", d.baseUrl.trim().trimEnd('/').ifBlank { "https://aiplatform.googleapis.com" })
+        d.replayReasoning?.let { if (it) config.put("replayReasoningContent", true) else config.remove("replayReasoningContent") }
         config.put("model", models.first())
         config.put("models", JSONArray(models))
         val id = old?.id ?: UUID.randomUUID().toString().replace("-", "")
@@ -362,13 +365,14 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
     var busy by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var vertex by remember { mutableStateOf(preset?.vertex == true) }
+    var replay by remember { mutableStateOf(preset?.config?.optBoolean("replayReasoningContent") == true) }
     var location by remember { mutableStateOf(preset?.config?.optJSONObject("googleVertex")?.text("location")?.ifBlank { null } ?: "global") }
     /** The service account file picked: its e-mail and its text. */
     var account by remember { mutableStateOf<Pair<String, String>?>(null) }
     var catalog by remember { mutableStateOf<List<ProviderCatalogEntry>?>(null) }
     var catalogQuery by remember { mutableStateOf("") }
     LaunchedEffect(preset?.id) { if (preset != null && !preset.vertex) key = ModelSettings.keyOf(core, preset) }
-    fun draft() = ModelSettings.Draft(preset?.id, name, protocol, base, models.lines(), key, vertex)
+    fun draft() = ModelSettings.Draft(preset?.id, name, protocol, base, models.lines(), key, vertex, replay)
     fun work(block: suspend () -> Unit) {
         if (busy) return
         busy = true
@@ -445,6 +449,10 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
             Pill("Vertex 服务账号", vertex) { vertex = true; if (protocol == null || protocol == ModelSettings.PROTOCOLS.first().first) protocol = "gemini_generate_content" }
         }
         if (!vertex) Field("API 地址", base, { base = it })
+        if (protocol == ModelSettings.PROTOCOLS.first().first) {
+            FlowRow(Modifier.padding(top = 12.dp)) { Pill(if (replay) "回传思考内容：开" else "回传思考内容：关", replay) { replay = !replay } }
+            Small("开了就把之前回复的思考作为 reasoning_content 发回去。DeepSeek 思考模式带工具时必须开；有的模型收到会报错。", modifier = Modifier.padding(top = 4.dp))
+        }
         Field("模型（一行一个，第一个是默认）", models, { models = it }, single = false)
         if (fetched.isNotEmpty()) {
             Small("点一下加入：", modifier = Modifier.padding(top = 6.dp, bottom = 4.dp))

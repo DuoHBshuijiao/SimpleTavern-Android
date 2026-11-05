@@ -694,7 +694,7 @@ class ConversationService(
                     val toolMessage = current.flush("awaiting_tools")
                     val projected = memory.previewMessageContentRegex(chatId, toolMessage.id)
                     messages += contextBuilder.renderContinuation(session, ContextMessage(ChatRole.assistant, projected.content,
-                        toolCallsJson = toolCalls, providerTurn = current.providerTurn,
+                        toolCallsJson = toolCalls, providerTurn = current.providerTurn, reasoningContent = toolMessage.reasoningContent,
                         attachments = toolMessage.images + toolMessage.attachments, sourceCreatedAt = toolMessage.createdAt))
                     for ((callIndex, call) in calls.withIndex()) {
                         currentCoroutineContext().ensureActive()

@@ -37,7 +37,8 @@ class FakeLlmServer(
         HANG("fake-hang", "迟迟不出字"),
         ERROR_500("fake-500", "报错 500"),
         ERROR_401("fake-401", "报错 401（key 无效）"),
-        ERROR_429("fake-429", "报错 429（限流）");
+        ERROR_429("fake-429", "报错 429（限流）"),
+        TOOL("fake-tool", "先调一个工具再回复");
 
         companion object {
             fun of(model: String?): Mode = entries.firstOrNull { it.model == model } ?: THINK
@@ -137,14 +138,26 @@ class FakeLlmServer(
             out.flush()
         }
         send(JSONObject().put("role", "assistant"))
-        val think = mode != Mode.FAST && req.optString("reasoning_effort") != "none"
+        val call = if (mode == Mode.TOOL) toolCall(req) else null
+        if (call != null) {
+            val (name, arguments) = call
+            send(JSONObject().put("tool_calls", JSONArray().put(JSONObject().put("index", 0).put("id", "call_$n").put("type", "function")
+                .put("function", JSONObject().put("name", name).put("arguments", arguments.toString())))))
+            send(JSONObject(), "tool_calls")
+            val tail = JSONObject().put("id", "fake-$n").put("object", "chat.completion.chunk").put("choices", JSONArray()).put("usage", usage())
+            out.write(("data: $tail\n\ndata: [DONE]\n\n").toByteArray(Charsets.UTF_8))
+            out.flush()
+            return
+        }
+        val think = mode != Mode.FAST && mode != Mode.TOOL && req.optString("reasoning_effort") != "none"
         if (think) for (i in REASONING.indices step step) {
             send(JSONObject().put("reasoning_content", REASONING.substring(i, minOf(i + step, REASONING.length))))
             if (pause > 0) Thread.sleep(pause)
         }
-        val end = if (mode == Mode.CUT) reply.length / 2 else reply.length
+        val said = toolResult(req)?.let { "（第 $n 次回复）工具返回：${it.take(80)}\n\n" + REPLY } ?: reply
+        val end = if (mode == Mode.CUT) said.length / 2 else said.length
         for (i in 0 until end step step) {
-            send(JSONObject().put("content", reply.substring(i, minOf(i + step, end))))
+            send(JSONObject().put("content", said.substring(i, minOf(i + step, end))))
             if (pause > 0) Thread.sleep(pause)
         }
         if (mode == Mode.CUT) {
@@ -157,6 +170,43 @@ class FakeLlmServer(
         val tail = JSONObject().put("id", "fake-$n").put("object", "chat.completion.chunk").put("choices", JSONArray()).put("usage", usage())
         out.write(("data: $tail\n\ndata: [DONE]\n\n").toByteArray(Charsets.UTF_8))
         out.flush()
+    }
+
+    /**
+     * For `fake-tool`: the call to make, or null once a tool has answered. It calls the declared tool whose name
+     * the player's last message mentions, else ask_user, else get_time_info, else the first one declared.
+     */
+    private fun toolCall(req: JSONObject): Pair<String, JSONObject>? {
+        val declared = req.optJSONArray("tools") ?: return null
+        val names = (0 until declared.length()).mapNotNull { declared.optJSONObject(it)?.optJSONObject("function")?.optString("name") }
+        if (names.isEmpty() || toolResult(req) != null) return null
+        val messages = req.optJSONArray("messages") ?: JSONArray()
+        val said = (messages.length() - 1 downTo 0).map { messages.getJSONObject(it) }.firstOrNull { it.optString("role") == "user" }
+            ?.let { m -> m.optJSONArray("content")?.let { parts -> (0 until parts.length()).joinToString(" ") { parts.getJSONObject(it).optString("text") } }
+                ?: m.optString("content") }.orEmpty()
+        val name = names.filter { it in said }.maxByOrNull { it.length } ?: listOf("ask_user", "get_time_info").firstOrNull { it in names } ?: names.first()
+        val note = "假模型写的一行字\n"
+        return name to when (name) {
+            "ask_user" -> JSONObject().put("questions", JSONArray()
+                .put(JSONObject().put("id", "q1").put("question", "今晚想吃什么？").put("options", JSONArray().put("包子").put("面条")).put("selection_type", "single"))
+                .put(JSONObject().put("id", "q2").put("question", "还有什么想说的？").put("selection_type", "text")))
+            "eval_javascript" -> JSONObject().put("code", "[1, 2, 3].map(x => x * 2).join(',')")
+            "clipboard_tool" -> JSONObject().put("action", "read")
+            "shell" -> JSONObject().put("command", "ls -la")
+            "list_dir" -> JSONObject().put("path", ".")
+            "read_file", "delete_file" -> JSONObject().put("path", "note.txt")
+            "create_file" -> JSONObject().put("path", "note.txt").put("content", note)
+            "edit_file" -> JSONObject().put("path", "note.txt").put("content", "改过的一行字\n").put("expected", note)
+            "rename_file" -> JSONObject().put("from", "note.txt").put("to", "note2.txt")
+            else -> JSONObject()
+        }
+    }
+
+    /** The text of a tool result that ends the conversation so far, if one does. */
+    private fun toolResult(req: JSONObject): String? {
+        val messages = req.optJSONArray("messages") ?: return null
+        val last = messages.optJSONObject(messages.length() - 1) ?: return null
+        return if (last.optString("role") == "tool") last.optString("content") else null
     }
 
     private fun models() = JSONObject().put("object", "list").put("data", JSONArray().apply {

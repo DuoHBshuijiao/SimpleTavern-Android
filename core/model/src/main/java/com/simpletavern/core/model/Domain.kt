@@ -43,6 +43,68 @@ data class MessageCandidate(
     val extraJson: String? = null,
 )
 
+/** What cleaning a session did (feature X17): versions that lost reasoning or tool calls, and messages removed. */
+data class CleanReport(val versionsCleared: Int, val messagesRemoved: Int)
+
+/** A message found by a search across sessions: the session and the message node it is in. */
+data class MessageHit(val chatId: String, val nodeId: String, val candidate: MessageCandidate)
+
+/**
+ * One story line of a character (feature Me07) and its long-term memory. A session mounts at most one
+ * ([ChatOverrides.scenarioId]); several sessions may share one, and a summary in any of them adds to it.
+ */
+@Serializable
+data class Scenario(
+    val id: String,
+    val characterId: String,
+    val name: String,
+    val content: String = "",
+    val version: Long = 0,
+    val createdAt: String,
+    val updatedAt: String,
+)
+
+/**
+ * A prompt snippet placed in every request at a fixed position (feature X15, RikkaHub's mode injection). The
+ * library is global; a character turns on the ones it uses ([CharacterSettings.promptInjectionIds]).
+ */
+@Serializable
+data class PromptInjection(
+    val id: String,
+    val name: String = "",
+    val enabled: Boolean = true,
+    val priority: Int = 0,
+    val position: String = "after_system_prompt",
+    val content: String = "",
+    val injectDepth: Int = 4,
+    val role: ChatRole = ChatRole.user,
+    val createdAt: String,
+    val updatedAt: String,
+) {
+    companion object {
+        val POSITIONS = listOf("before_system_prompt", "after_system_prompt", "top_of_chat", "bottom_of_chat", "at_depth")
+    }
+}
+
+/**
+ * What a character brings to its sessions beyond its card: prompt injections (X15) and tools (X11, X14). A
+ * character imported from RikkaHub keeps the tools of its imported configuration instead.
+ */
+@Serializable
+data class CharacterSettings(
+    val promptInjectionIds: List<String> = emptyList(),
+    /** Portable tool switches: time_info, javascript_engine, ask_user, clipboard. */
+    val localTools: List<String> = emptyList(),
+    /** File and shell tools in the session's workspace, when one is mounted. */
+    val workspaceTools: Boolean = false,
+    /** Also offer deleting and renaming files in the workspace. */
+    val destructiveTools: Boolean = false,
+) {
+    companion object {
+        val LOCAL_TOOLS = listOf("time_info", "javascript_engine", "ask_user", "clipboard")
+    }
+}
+
 @Serializable
 data class MessageNode(
     val id: String,
@@ -113,6 +175,8 @@ data class ChatOverrides(
     val contextMessageLimit: Int? = null, // null/0: no message-count limit; positive: stepped history cutoff
     val messageTemplate: String? = null,
     val groupMvuTemplateCharacterId: String? = null,
+    /** The mounted [Scenario], whose memory this session reads and adds to; none means no long-term memory. */
+    val scenarioId: String? = null,
 )
 
 @Serializable
@@ -447,6 +511,8 @@ data class ContextMessage(
     @kotlinx.serialization.Transient val media: List<ContextMedia> = emptyList(),
     @kotlinx.serialization.Transient val sourceCreatedAt: String? = null,
     @kotlinx.serialization.Transient val sourceSenderName: String? = null,
+    /** An earlier reply's reasoning, sent back only when the preset sets replayReasoningContent. */
+    @kotlinx.serialization.Transient val reasoningContent: String? = null,
 )
 
 /** Request-local file contents; never serialized into task records, messages or backups. */

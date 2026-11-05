@@ -6,6 +6,9 @@ import com.simpletavern.app.stage.ledger.FullEditor
 import com.simpletavern.app.stage.ledger.MenuItem
 import com.simpletavern.app.stage.ledger.OptionMenu
 import com.simpletavern.app.stage.pages.CharacterPage
+import com.simpletavern.app.stage.pages.PromptInjectionLibraryPage
+import com.simpletavern.app.stage.pages.ToolRequestPage
+import com.simpletavern.app.stage.pages.WorkspacePage
 import com.simpletavern.app.stage.pages.ErrorPage
 import com.simpletavern.app.stage.pages.PersonaFor
 import com.simpletavern.app.stage.pages.PersonaPage
@@ -17,9 +20,14 @@ import com.simpletavern.app.stage.pages.SettingsPage
 import com.simpletavern.app.stage.pages.AttachmentBar
 import com.simpletavern.app.stage.pages.Attachments
 import com.simpletavern.app.stage.pages.AttachmentsPage
+import com.simpletavern.app.stage.pages.ReuseFilesPage
 import com.simpletavern.app.stage.pages.DataPage
 import com.simpletavern.app.stage.pages.MemoryPage
 import com.simpletavern.app.stage.pages.SearchPage
+import com.simpletavern.app.stage.pages.GlobalSearchPage
+import com.simpletavern.app.stage.pages.HttpLogPage
+import com.simpletavern.app.stage.pages.SessionImport
+import com.simpletavern.app.stage.pages.SessionSearch
 import com.simpletavern.app.stage.pages.SessionWorldBooksPage
 import com.simpletavern.app.stage.pages.WelcomePage
 import com.simpletavern.app.stage.pages.WorldBookLibraryPage
@@ -256,6 +264,12 @@ private sealed interface Page {
     data class Memory(val chatId: String) : Page
     data class Search(val chatId: String) : Page
     data class Files(val title: String, val files: List<AttachmentRef>) : Page
+    data object GlobalSearch : Page
+    data object HttpLog : Page
+    data object Injections : Page
+    data class Workspace(val chatId: String) : Page
+    /** Files sent before, to send with the message being written in session [chatId]. */
+    data class ReuseFiles(val chatId: String) : Page
 }
 
 /** The options a long press brought up. */
@@ -333,6 +347,8 @@ private fun StageScreen(
     var copying by remember { mutableStateOf(false) }
     /** The first open was offered once already (this run). */
     var welcomed by remember { mutableStateOf(false) }
+    /** A search hit to go to once its session stands: the session and the message version. */
+    var jump by remember { mutableStateOf<Pair<String, String>?>(null) }
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val prefs = LocalContext.current.getSharedPreferences("stage", android.content.Context.MODE_PRIVATE)
@@ -489,6 +505,23 @@ private fun StageScreen(
         scope.launch { runCatching { block() }.onFailure { e -> notice = e.message ?: e.javaClass.simpleName } }
     }
 
+    /** A file to read in as a new session of this character (features I08, I09). */
+    var importFor by remember { mutableStateOf<String?>(null) }
+    val pickSessionFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val character = importFor
+        importFor = null
+        if (uri != null && character != null) change {
+            val name = runCatching {
+                context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }.getOrNull() ?: "导入的会话"
+            val id = withContext(Dispatchers.IO) {
+                val text = context.contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) }
+                SessionImport.create(core, character, name.substringBeforeLast('.'), SessionImport.parse(name.lowercase(), text))
+            }
+            raise(id)
+        }
+    }
+
     /** A long press on the deck at [slot] (dev-plan M1): what can be done with that character or session. */
     fun deckMenu(slot: TableScene.Slot) {
         val t = floor ?: return
@@ -499,6 +532,7 @@ private fun StageScreen(
             MenuItem("开新的一局") { dealAsking(row.characterId, row.name) },
             MenuItem("换个身份开一局…") { page = Page.Personas(PersonaFor.NewSession(row.characterId)) },
             MenuItem("编辑角色…", "名称、设定、首句和额外首句") { page = Page.Character(row.characterId) },
+            MenuItem("导入一局…", "Markdown、TXT、JSON、JSONL 或请求 JSON") { importFor = row.characterId; pickSessionFile.launch(arrayOf("text/*", "application/json", "application/octet-stream", "*/*")) },
             MenuItem("新建角色…") { page = Page.Character(null) },
         )) else {
             val e = t.rowEntries.getOrNull(slot.row)?.getOrNull(slot.col - 1) ?: return
@@ -578,6 +612,19 @@ private fun StageScreen(
             }
         }
         p.notices.collect { notice = it }
+    }
+    // A hit from searching every session: once that session stands, its card (and version) comes up.
+    LaunchedEffect(jump, playing, scene) {
+        val (chat, candidate) = jump ?: return@LaunchedEffect
+        val p = playing ?: return@LaunchedEffect
+        val sc = scene ?: return@LaunchedEffect
+        if (p.chatId != chat) return@LaunchedEffect
+        while (!renderer.standing) withFrameNanos { }
+        jump = null
+        SessionSearch.locate(p.cards.value, candidate)?.let { (i, v) ->
+            sc.goTo(i)
+            if (v != p.cards.value.getOrNull(i)?.version) p.swipe(i, v)
+        } ?: run { info = "那条消息不在牌上（工具或隐藏的消息）" }
     }
     LaunchedEffect(notice) { if (notice != null) { kotlinx.coroutines.delay(5000); notice = null } }
     LaunchedEffect(info) { if (info != null) { kotlinx.coroutines.delay(2500); info = null } }
@@ -694,6 +741,7 @@ private fun StageScreen(
                 }
             }
             if (writing && !play.fake) AttachmentBar(files, copying, onAdd = { pickFile.launch(arrayOf("image/*", "text/*", "application/pdf", "application/json", "*/*")) },
+                onReuse = { session?.id?.let { page = Page.ReuseFiles(it) } },
                 onRemove = { f -> files = files - f }, modifier = Modifier.align(Alignment.BottomStart).navigationBarsPadding().imePadding())
             // Full-screen reading's text, at the screen's own resolution; and the switch to the card's reasoning.
             FullText(sc.overlay)
@@ -762,7 +810,19 @@ private fun StageScreen(
                     SettingsGo.PRESETS -> Page.Presets
                     SettingsGo.WORLD_BOOKS -> Page.WorldBooks
                     SettingsGo.DATA -> Page.Data
+                    SettingsGo.SEARCH -> Page.GlobalSearch
+                    SettingsGo.HTTP_LOG -> Page.HttpLog
+                    SettingsGo.INJECTIONS -> Page.Injections
                 }
+            }, onClose = { page = null })
+            Page.Injections -> PromptInjectionLibraryPage(core, onClose = { page = null })
+            is Page.Workspace -> WorkspacePage(core, pg.chatId, onClose = { page = Page.Session(pg.chatId) })
+            is Page.ReuseFiles -> ReuseFilesPage(core, pg.chatId, onPick = { f -> files = files + f; page = null }, onClose = { page = null })
+            Page.HttpLog -> HttpLogPage(core, onClose = { page = null })
+            Page.GlobalSearch -> GlobalSearchPage(core, onGo = { chat, candidate ->
+                page = null
+                jump = chat to candidate
+                if (session?.id != chat) switchTo(chat)
             }, onClose = { page = null })
             Page.Welcome -> WelcomePage(onGo = { go ->
                 page = when (go) {
@@ -807,7 +867,9 @@ private fun StageScreen(
                     SessionGo.Deleted -> { page = null; if (session?.id == pg.chatId) collect() else scope.launch { reload() } }
                     SessionGo.WorldBooks -> page = Page.SessionBooks(pg.chatId)
                     SessionGo.Memory -> page = Page.Memory(pg.chatId)
+                    SessionGo.Workspace -> page = Page.Workspace(pg.chatId)
                     SessionGo.Search -> page = Page.Search(pg.chatId)
+                    SessionGo.Cleaned -> playing?.takeIf { it.chatId == pg.chatId }?.let { p -> change { p.refresh() } }
                 }
             }, onClose = { page = null; if (session == null) scope.launch { reload() } }, playing = playing?.chatId == pg.chatId)
             is Page.Error -> ErrorPage(pg.text, onModel = if (inSession) ({ panel = true }) else null, onClose = { page = null })
@@ -816,6 +878,13 @@ private fun StageScreen(
                 val p = playing
                 if (p != null && text != pg.text) change { p.edit(pg.index, text) }
             }, onClose = { page = null })
+        }
+        // A tool call waiting on the player (X14) comes up over everything, until answered or put away.
+        val asking = session?.id
+        if (asking != null) {
+            val waiting by remember(asking) { core.observePendingApprovals(asking) }.collectAsState(emptyList())
+            var later by remember(asking) { mutableStateOf<String?>(null) }
+            waiting.firstOrNull()?.takeIf { it.id != later }?.let { r -> ToolRequestPage(core, r, onLater = { later = r.id }) }
         }
         notice?.let { n -> Notice(n) { notice = null; page = Page.Error(n) } } ?: info?.let { Notice(it) }
         val devBusy by DevTools.busy.collectAsState()

@@ -581,12 +581,74 @@ class SimpleTavernCore private constructor(
     suspend fun getChat(id: String) = chats.getSession(id) ?: throw StError.NotFound(id)
     suspend fun saveChat(session: ChatSession) = writeData { chats.saveSession(session) }
     suspend fun deleteChat(id: String) = writeData { chats.deleteSession(id) }
+    /** A new session mounts the scenario of the character's last played session (feature Me07), if it had one. */
     suspend fun createChat(characterId: String, title: String = "新对话", isGroup: Boolean = false, memberIds: List<String> = emptyList(),
         sandboxId: String? = null, openingMessageIndex: Int = 0, userPersonaId: String? = null, useDefaultPersona: Boolean = true,
         firstMessageCharacterId: String? = null, useOpeningMessage: Boolean = !isGroup || firstMessageCharacterId != null,
-        pureAiMode: Boolean? = null, groupMvuPreset: String = "off", groupMvuPresetCharacterId: String? = null) =
-        writeData { conversation.createChat(characterId, title, isGroup, memberIds, sandboxId, openingMessageIndex, userPersonaId,
-            useDefaultPersona, firstMessageCharacterId, useOpeningMessage, pureAiMode, groupMvuPreset, groupMvuPresetCharacterId) }
+        pureAiMode: Boolean? = null, groupMvuPreset: String = "off", groupMvuPresetCharacterId: String? = null): ChatSession =
+        writeData {
+            val last = chats.listSessions().filter { it.characterId == characterId && it.isGroup == isGroup }.maxByOrNull { it.updatedAt }
+            val created = conversation.createChat(characterId, title, isGroup, memberIds, sandboxId, openingMessageIndex, userPersonaId,
+                useDefaultPersona, firstMessageCharacterId, useOpeningMessage, pureAiMode, groupMvuPreset, groupMvuPresetCharacterId)
+            val scenario = last?.overrides?.scenarioId?.takeIf { memoryStore.getScenario(it)?.characterId == characterId }
+            if (scenario == null) created else chats.transaction {
+                val current = chats.getSession(created.id) ?: throw StError.NotFound(created.id)
+                current.copy(overrides = current.overrides.copy(scenarioId = scenario)).also { chats.saveSession(it) }
+            }
+        }
+
+    // ---- scenarios (feature Me07) ----
+    suspend fun listScenarios(characterId: String): List<Scenario> = memoryStore.listScenarios(characterId)
+    suspend fun getScenario(id: String): Scenario = memoryStore.getScenario(id) ?: throw StError.NotFound("scenario $id")
+    suspend fun createScenario(characterId: String, name: String, content: String = ""): Scenario = writeData {
+        getCharacter(characterId)
+        val at = Instant.now().toString()
+        Scenario(UUID.randomUUID().toString(), characterId, name.trim().ifBlank { "新情景" }, content, if (content.isEmpty()) 0 else 1, at, at)
+            .also { memoryStore.putScenario(it) }
+    }
+    /** Renames a scenario or rewrites its memory; [expectedVersion] guards against a summary landing meanwhile. */
+    suspend fun saveScenario(id: String, name: String, content: String, expectedVersion: Long): Scenario = writeData {
+        chats.transaction {
+            val current = getScenario(id)
+            if (current.version != expectedVersion) throw StError.Conflict("scenario memory changed", mapOf("actual" to current.version.toString()))
+            val next = current.copy(name = name.trim().ifBlank { current.name }, content = content,
+                version = if (content == current.content) current.version else current.version + 1, updatedAt = Instant.now().toString())
+            memoryStore.putScenario(next)
+            next
+        }
+    }
+    suspend fun deleteScenario(id: String) = writeData { memoryStore.deleteScenario(id) }
+    /** Mounts [scenarioId] on a session, or none; the session then reads and adds to that scenario's memory. */
+    suspend fun mountScenario(chatId: String, scenarioId: String?): ChatSession = writeData {
+        chats.transaction {
+            val session = getChat(chatId)
+            if (scenarioId != null && getScenario(scenarioId).characterId != session.characterId)
+                throw StError.Validation("a scenario belongs to one character")
+            session.copy(overrides = session.overrides.copy(scenarioId = scenarioId), updatedAt = Instant.now().toString())
+                .also { chats.saveSession(it) }
+        }
+    }
+
+    // ---- prompt injections (X15) and character settings (X11, X14) ----
+    suspend fun listPromptInjections(): List<PromptInjection> = content.listPromptInjections()
+    suspend fun savePromptInjection(injection: PromptInjection) = writeData { content.savePromptInjection(injection) }
+    suspend fun deletePromptInjection(id: String) = writeData { content.deletePromptInjection(id) }
+    suspend fun getCharacterSettings(characterId: String): CharacterSettings = content.characterSettings(characterId)
+    suspend fun saveCharacterSettings(characterId: String, settings: CharacterSettings) =
+        writeData { content.saveCharacterSettings(characterId, settings) }
+    /** Whether the character's tools come from an imported RikkaHub configuration rather than its own switches. */
+    suspend fun characterHasImportedTools(characterId: String): Boolean =
+        getCharacter(characterId).let { it.sourceNamespace?.substringBefore(':') == "rikka_hub" }
+
+    /** Mounts workspace [sandboxId] on a session (feature X11), or none. */
+    suspend fun setChatWorkspace(chatId: String, sandboxId: String?): ChatSession = writeData {
+        sandboxId?.let { sandbox.requireSandbox(it) }
+        chats.transaction {
+            val session = getChat(chatId)
+            if (tasks.activeGeneration(chatId).isNotEmpty()) throw StError.Conflict("wait for the session's work to finish before changing its workspace")
+            session.copy(sandboxId = sandboxId, updatedAt = Instant.now().toString()).also { chats.saveSession(it) }
+        }
+    }
 
     // ---- messages ----
     /** Oldest first: [offset] counts from the first message (observeMessages runs newest first). */
@@ -623,8 +685,15 @@ class SimpleTavernCore private constructor(
         chats.editSelectedAndTruncate(nodeId, managedMessageMedia(edited, selected))
     }
     suspend fun deleteMessageNode(nodeId: String) = writeData { chats.deleteMessageNode(nodeId) }
+    /** Clears reasoning and/or tool exchanges from every message of a session (feature X17). */
+    suspend fun cleanChat(chatId: String, reasoning: Boolean, tools: Boolean): CleanReport = writeData { chats.clean(chatId, reasoning, tools) }
     suspend fun deleteCandidate(nodeId: String, candidateId: String): MessageNode? = writeData { chats.deleteCandidate(nodeId, candidateId) }
     suspend fun searchMessages(chatId: String, query: String) = chats.search(chatId, query)
+    /** The latest model requests and what came back (feature G10), newest first, credentials masked; this run only. */
+    fun httpLog(): List<com.simpletavern.core.llm.HttpLog.Entry> = com.simpletavern.core.llm.HttpLog.entries()
+    fun clearHttpLog() = com.simpletavern.core.llm.HttpLog.clear()
+    /** Every session's messages (feature F02), newest first. */
+    suspend fun searchAllMessages(query: String, limit: Int = 100, offset: Int = 0): List<MessageHit> = chats.searchAll(query, limit, offset)
     suspend fun searchMessages(chatId: String, query: String, limit: Int, offset: Int = 0) =
         chats.search(chatId, query, limit, offset)
 
@@ -667,6 +736,10 @@ class SimpleTavernCore private constructor(
     suspend fun importChatAttachment(chatId: String, source: Uri, filename: String, mimeType: String): AttachmentRef = writeData {
         chatAttachments.importUri(chatId, source, filename, mimeType)
     }
+    /** Files sent in sessions before, newest first, to send again (feature F06). */
+    suspend fun listRecentChatAttachments(limit: Int = 60, offset: Int = 0): List<AttachmentRef> = chatAttachments.recent(limit, offset)
+    /** A copy of an earlier attachment for session [chatId], to send with its next message. */
+    suspend fun reuseChatAttachment(chatId: String, attachmentId: String): AttachmentRef = writeData { chatAttachments.reuse(chatId, attachmentId) }
     /** Explicitly select fetched bytes (for example MCP media) as a new chat input. */
     suspend fun importChatAttachment(chatId: String, bytes: ByteArray, filename: String, mimeType: String): AttachmentRef = writeData {
         chatAttachments.import(chatId, filename, mimeType) { bytes.inputStream() }
@@ -1388,6 +1461,7 @@ class SimpleTavernCore private constructor(
             val assistantSpeech = AssistantSpeechService(contentRepo, chatRepo, speechPlayback, dataGate)
             val assistants = AssistantService(contentRepo, chatRepo, memory, contextBuilder, providerResolver, dataGate, workspace, mcp, skills, context.applicationContext, deviceTools, assistantSpeech)
             val conversationReferences = AssistantConversationService(contentRepo, chatRepo)
+            val characterTools = CharacterTools(contentRepo, chatRepo, dataGate, context.applicationContext, deviceTools, assistantSpeech)
             val conversation = ConversationService(
                 chatRepo, contentRepo, memory, contextBuilder, llm, tools, taskStore, usageStore, scope,
                 resolveSearch = { chat, protocol, options -> dataGate.write { searchResolver.forGeneration(chat, protocol, options) } },
@@ -1396,10 +1470,13 @@ class SimpleTavernCore private constructor(
                 saveGeneratedMedia = chatAttachments::saveGeneratedMedia,
                 applyExplicitModes = { session, member, provider -> dataGate.write { providerResolver.applyExplicitModes(session, member, provider) } },
                 prepareAssistant = assistants::prepare,
-                prepareSourceTools = { session, member ->
+                prepareSourceTools = source@{ session, member ->
                     val actorId = member ?: session.characterId
                     val actor = contentRepo.getCharacter(actorId)?.takeIf { it.sourceNamespace == session.sourceNamespace }
                     val config = actor?.let { contentRepo.sourceAssistant(it) }
+                    // A character not imported with an assistant configuration brings the tools it turned on itself.
+                    if (config == null && actor != null && session.overrides.assistant == null)
+                        return@source characterTools.prepare(session, actorId, member)
                     val pool = config?.let { contentRepo.assistantMemoryPool(it) }?.takeIf { it.enabled }
                     config?.let { config ->
                         val memoryTools = pool?.let { AssistantMemoryTools(contentRepo, dataGate, it, allowWrite = true, allowDelete = true) }
@@ -1455,6 +1532,7 @@ class SimpleTavernCore private constructor(
                 speechUsage.interruptPending()
                 usageStore.interruptPendingTokenRequests()
                 importer.onProcessStart()
+                dataGate.write { memoryStore.settleLegacyMemories() }
                 importTasks.onProcessStart()
                 copyTasks.onProcessStart()
                 memory.markSummariesInterruptedOnProcessStart()

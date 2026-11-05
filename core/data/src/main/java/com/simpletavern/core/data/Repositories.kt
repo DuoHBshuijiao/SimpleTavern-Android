@@ -18,6 +18,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
+/** Source-blob namespaces of the prompt-injection library (X15) and per-character settings (X11, X14, X15). */
+const val PROMPT_INJECTIONS = "prompt-injections"
+const val CHARACTER_SETTINGS = "character-settings"
+
 class ChatRepository(private val db: AppDatabase) {
     fun observeSessions() = db.chats().observeList().map { rows -> rows.map(Mappers::toDomain) }
 
@@ -395,6 +399,52 @@ class ChatRepository(private val db: AppDatabase) {
         }
     }
 
+    /**
+     * Cleans every version of every message of [chatId] (feature X17, to spend fewer tokens): with [reasoning] the
+     * reasoning goes; with [tools] the tool results go, and replies lose their tool calls (a reply left with
+     * nothing in it goes too). A reply's saved native turn goes with either, since it carries both.
+     */
+    suspend fun clean(chatId: String, reasoning: Boolean, tools: Boolean): CleanReport = db.withTransaction {
+        if (db.chats().get(chatId) == null) throw StError.NotFound("chat $chatId")
+        var cleared = 0
+        var removed = 0
+        if (!reasoning && !tools) return@withTransaction CleanReport(0, 0)
+        val nodes = buildList {
+            var offset = 0
+            while (true) {
+                val page = pageMessages(chatId, 500, offset)
+                addAll(page)
+                if (page.size < 500) break
+                offset += 500
+            }
+        }
+        for (node in nodes) {
+            val entity = db.messages().getNode(node.id) ?: continue
+            val rows = db.messages().candidatesForNode(node.id)
+            if (tools && node.candidates.all { it.role == ChatRole.tool }) { removeMessageNode(entity, rows); removed++; continue }
+            val next = rows.map { row ->
+                val c = Mappers.toDomain(row)
+                var n = c
+                if (reasoning) n = n.copy(reasoningContent = null, reasoningDurationSec = null)
+                if (tools) n = n.copy(toolCallsJson = null, toolRecordJson = null)
+                if (n != c) n = n.copy(generationMetadataJson = c.generationMetadataJson?.let { raw ->
+                    Jsonx.decodeOrNull<GenerationMetadata>(raw)?.let { Jsonx.encode(it.copy(providerTurn = null)) } ?: raw })
+                row to n
+            }
+            val changed = next.filter { (row, n) -> Mappers.toDomain(row) != n }
+            if (tools && node.candidates.any { !it.toolCallsJson.isNullOrBlank() } && next.all { (_, n) ->
+                    n.role == ChatRole.assistant && n.content.isBlank() && n.reasoningContent.isNullOrBlank() && n.images.isEmpty() && n.attachments.isEmpty() }) {
+                removeMessageNode(entity, rows); removed++; continue
+            }
+            if (changed.isNotEmpty()) {
+                db.messages().upsertCandidates(changed.map { (row, n) -> Mappers.fromDomain(row.nodeId, row.chatId, row.candidateIndex, n) })
+                cleared += changed.size
+            }
+        }
+        db.chats().touch(chatId, java.time.Instant.now().toString())
+        CleanReport(cleared, removed)
+    }
+
     suspend fun deleteMessageNode(nodeId: String) = db.withTransaction {
         val node = db.messages().getNode(nodeId) ?: throw StError.NotFound("node $nodeId")
         removeMessageNode(node, db.messages().candidatesForNode(nodeId))
@@ -507,6 +557,14 @@ class ChatRepository(private val db: AppDatabase) {
     suspend fun search(chatId: String, query: String, limit: Int = 50): List<MessageCandidate> =
         search(chatId, query, limit, 0)
 
+    /** [query] in every session's messages, newest first; each hit with the session and message it is in. */
+    suspend fun searchAll(query: String, limit: Int, offset: Int = 0): List<MessageHit> {
+        if (limit <= 0 || offset < 0) throw StError.Validation("search limit must be positive and offset nonnegative")
+        val q = query.trim().takeIf { it.isNotEmpty() } ?: return emptyList()
+        val escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return db.messages().searchAll(escaped, limit, offset).map { MessageHit(it.chatId, it.nodeId, Mappers.toDomain(it)) }
+    }
+
     suspend fun search(chatId: String, query: String, limit: Int, offset: Int): List<MessageCandidate> {
         if (limit <= 0 || offset < 0) throw StError.Validation("search limit must be positive and offset nonnegative")
         val trimmedQuery = query.trim()
@@ -533,6 +591,28 @@ class ContentRepository(private val db: AppDatabase) {
     suspend fun listCharacters() = db.characters().list().map(Mappers::toDomain)
     suspend fun getCharacter(id: String) = db.characters().get(id)?.let(Mappers::toDomain)
     suspend fun saveCharacter(c: CharacterCard) = db.characters().upsert(Mappers.fromDomain(c))
+
+    // ---- prompt injections (X15) and character settings, kept as source blobs: no schema change ----
+    suspend fun listPromptInjections(): List<PromptInjection> = db.imports().sourceBlobs(PROMPT_INJECTIONS)
+        .mapNotNull { Jsonx.decodeOrNull<PromptInjection>(it.contentJson) }
+        .sortedWith(compareByDescending<PromptInjection> { it.priority }.thenBy { it.name }.thenBy { it.id })
+    suspend fun savePromptInjection(p: PromptInjection) {
+        if (p.position !in PromptInjection.POSITIONS) throw StError.Validation("unknown prompt injection position ${p.position}")
+        if (p.role != ChatRole.user && p.role != ChatRole.assistant) throw StError.Validation("prompt injection role must be user or assistant")
+        if (p.injectDepth !in 1..1000) throw StError.Validation("prompt injection depth must be 1..1000")
+        db.imports().upsertBlob(SourceBlobEntity("prompt-injection:${p.id}", PROMPT_INJECTIONS, p.id, Jsonx.encode(p), p.updatedAt))
+    }
+    suspend fun deletePromptInjection(id: String) = db.imports().deleteBlob("prompt-injection:$id")
+
+    suspend fun characterSettings(characterId: String): CharacterSettings = db.imports().getBlob("character-settings:$characterId")
+        ?.let { Jsonx.decodeOrNull<CharacterSettings>(it.contentJson) } ?: CharacterSettings()
+    suspend fun saveCharacterSettings(characterId: String, settings: CharacterSettings) {
+        if (db.characters().get(characterId) == null) throw StError.NotFound("character $characterId")
+        if (settings.localTools.any { it !in CharacterSettings.LOCAL_TOOLS }) throw StError.Validation("unknown character tool")
+        db.imports().upsertBlob(SourceBlobEntity("character-settings:$characterId", CHARACTER_SETTINGS, characterId,
+            Jsonx.encode(settings.copy(localTools = settings.localTools.distinct(), promptInjectionIds = settings.promptInjectionIds.distinct())),
+            java.time.Instant.now().toString()))
+    }
 
     fun mergeGroupContentRegexRules(characters: List<CharacterCard>): List<ContentRegexRule> {
         val seenTriples = mutableSetOf<Triple<String, String, String>>()
@@ -982,22 +1062,94 @@ class MemoryStore(private val db: AppDatabase) {
     private fun summaryToDomain(row: MemorySummaryJobEntity) = MemorySummaryJob(row.id, row.chatId,
         TaskStatus.valueOf(row.status), row.coveredThroughMessageId, Jsonx.decode(row.sourceMessageIdsJson),
         row.resultText, row.failureReason, row.expectedMemoryVersion, row.createdAt, row.updatedAt)
-    suspend fun getMemory(chatId: String) = db.memory().getMemory(chatId)?.let(Mappers::toDomain)
+    /**
+     * A session's long-term memory. The text and version are those of its mounted [Scenario] (feature Me07);
+     * which of the session's own messages a summary has covered stays the session's. With no scenario mounted
+     * there is no memory, except text written before scenarios existed and not yet moved into one.
+     */
+    suspend fun getMemory(chatId: String): LongTermMemory? = db.withTransaction {
+        val row = db.memory().getMemory(chatId)?.let(Mappers::toDomain)
+        val scenario = mountedScenario(chatId) ?: return@withTransaction row
+        LongTermMemory(chatId, scenario.content, scenario.version, row?.anchorMessageId,
+            maxOf(scenario.updatedAt, row?.updatedAt.orEmpty()), row?.source ?: "user")
+    }
 
+    /**
+     * Writes [mem]'s text to the session's scenario and its coverage to the session. Memory written in a
+     * session with no scenario starts one named after the session, so a summary or an import never loses it.
+     */
     suspend fun saveMemory(mem: LongTermMemory, expectedVersion: Long? = null): LongTermMemory = db.withTransaction {
-        val current = db.memory().getMemory(mem.chatId)
+        val current = getMemory(mem.chatId)
         if (expectedVersion != null && (current?.version ?: 0L) != expectedVersion) {
             throw StError.Conflict("memory version mismatch", mapOf(
                 "expected" to expectedVersion.toString(),
                 "actual" to (current?.version ?: 0L).toString(),
             ))
         }
-        val next = if (current == null) mem.copy(version = 1) else mem.copy(version = current.version + 1)
-        db.memory().upsertMemory(
-            LongTermMemoryEntity(next.chatId, next.content, next.version, next.anchorMessageId, next.updatedAt, next.source),
-        )
-        next
+        val row = db.memory().getMemory(mem.chatId)
+        val chat = db.chats().get(mem.chatId)?.let(Mappers::toDomain)
+        val scenario = mountedScenario(mem.chatId) ?: if (chat != null && mem.content.isNotBlank()) startScenario(chat) else null
+        if (scenario == null) {
+            val next = if (row == null) mem.copy(version = 1) else mem.copy(version = row.version + 1)
+            db.memory().upsertMemory(
+                LongTermMemoryEntity(next.chatId, next.content, next.version, next.anchorMessageId, next.updatedAt, next.source),
+            )
+            return@withTransaction next
+        }
+        val written = if (scenario.content == mem.content) scenario
+            else scenario.copy(content = mem.content, version = scenario.version + 1, updatedAt = mem.updatedAt)
+        if (written != scenario) putScenario(written)
+        db.memory().upsertMemory(LongTermMemoryEntity(mem.chatId, "", (row?.version ?: 0) + 1, mem.anchorMessageId, mem.updatedAt, mem.source))
+        LongTermMemory(mem.chatId, written.content, written.version, mem.anchorMessageId, mem.updatedAt, mem.source)
     }
+
+    // ---- scenarios (feature Me07), kept as source blobs so backups carry them without a schema change ----
+    suspend fun listScenarios(characterId: String): List<Scenario> =
+        db.imports().sourceBlobs(scenarioNamespace(characterId)).mapNotNull { Jsonx.decodeOrNull<Scenario>(it.contentJson) }
+            .sortedByDescending { it.updatedAt }
+    suspend fun getScenario(id: String): Scenario? = db.imports().getBlob(scenarioBlob(id))?.let { Jsonx.decodeOrNull<Scenario>(it.contentJson) }
+    suspend fun putScenario(scenario: Scenario) = db.imports().upsertBlob(SourceBlobEntity(scenarioBlob(scenario.id),
+        scenarioNamespace(scenario.characterId), scenario.id, Jsonx.encode(scenario), scenario.updatedAt))
+
+    /** Deletes a scenario; the sessions that mounted it are left with none. */
+    suspend fun deleteScenario(id: String) = db.withTransaction {
+        val scenario = getScenario(id) ?: throw StError.NotFound("scenario $id")
+        val at = java.time.Instant.now().toString()
+        db.chats().list().map(Mappers::toDomain).filter { it.overrides.scenarioId == id }.forEach { chat ->
+            db.chats().upsert(Mappers.fromDomain(chat.copy(overrides = chat.overrides.copy(scenarioId = null), updatedAt = at)))
+        }
+        db.imports().deleteBlob(scenarioBlob(scenario.id))
+    }
+
+    /**
+     * Moves memory written before scenarios into them: each session with memory text gets a scenario named
+     * after it, holding that text; a session with none gets none. Safe to run again.
+     */
+    suspend fun settleLegacyMemories(): Int = db.withTransaction {
+        var moved = 0
+        for (row in db.memory().withContent()) {
+            val chat = db.chats().get(row.chatId)?.let(Mappers::toDomain) ?: continue
+            if (chat.overrides.scenarioId?.let { getScenario(it) } != null) continue
+            startScenario(chat, row.content, row.updatedAt)
+            db.memory().upsertMemory(row.copy(content = "", version = row.version + 1))
+            moved++
+        }
+        moved
+    }
+
+    private suspend fun mountedScenario(chatId: String): Scenario? =
+        db.chats().get(chatId)?.let(Mappers::toDomain)?.overrides?.scenarioId?.let { getScenario(it) }
+
+    private suspend fun startScenario(chat: ChatSession, content: String = "", at: String = java.time.Instant.now().toString()): Scenario {
+        val scenario = Scenario(UUID.randomUUID().toString(), chat.characterId, chat.title.ifBlank { "情景" }, content,
+            if (content.isEmpty()) 0 else 1, at, at)
+        putScenario(scenario)
+        db.chats().upsert(Mappers.fromDomain(chat.copy(overrides = chat.overrides.copy(scenarioId = scenario.id))))
+        return scenario
+    }
+
+    private fun scenarioBlob(id: String) = "scenario:$id"
+    private fun scenarioNamespace(characterId: String) = "scenario:$characterId"
 
     suspend fun upsertSummaryJob(job: MemorySummaryJob) {
         db.memory().upsertSummaryJob(
@@ -1376,7 +1528,8 @@ class ImportStore(private val db: AppDatabase) {
     suspend fun sourceBlobs(ns: String) = db.imports().sourceBlobs(ns)
     suspend fun sourceNamespaces() = db.imports().sourceNamespaces().filterNot {
         it.startsWith("assistant-workspace:") || it.startsWith("assistant-workspace-assets:") ||
-            it.startsWith("skill-catalog:") || it.startsWith("skill-files:") || it == "tool-user-answers"
+            it.startsWith("skill-catalog:") || it.startsWith("skill-files:") || it == "tool-user-answers" ||
+            it.startsWith("scenario:") || it == PROMPT_INJECTIONS || it == CHARACTER_SETTINGS
     }
     suspend fun retainBlob(id: String, ns: String, path: String, content: String, at: String) =
         db.imports().upsertBlob(SourceBlobEntity(id, ns, path, content, at))
@@ -1389,5 +1542,6 @@ class AttachmentStore(private val db: AppDatabase, private val paths: StoragePat
     suspend fun upsert(e: AttachmentEntity) = db.attachments().upsert(e)
     suspend fun get(id: String) = db.attachments().get(id)
     suspend fun forChat(chatId: String) = db.attachments().forChat(chatId)
+    suspend fun recent(limit: Int, offset: Int) = db.attachments().recent(limit, offset)
     fun resolveFile(relativePath: String) = paths.attachmentFile(relativePath)
 }
