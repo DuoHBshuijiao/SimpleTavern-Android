@@ -87,8 +87,8 @@
 | M0 | 测试底座：测试台（存档与读档、测试数据重置）、应用内假模型、门面层与会话层自动测试（`gradlew unitTests`）、全屏斜体变淡修好 | 待真机验收（`build/SimpleTavern-stage-m0-profile.apk`，说明 [builds/stage-m0.md](builds/stage-m0.md)） | f34a29a（桌面端 d36078f） |
 | M1a | 日常操作：长按牌组和牌的选项、「设置」「本局」按钮、角色卡编辑、身份（Persona）、消息编辑删除与从这里重新生成、分叉、整局分支、全屏编辑与查找、报错详情、牌面字号、选开场 | 真机大部分正常；测到的三个问题（断流多一张牌、思考中停止丢牌、报错后一直省略号）在 stage-m1a2 修了，待真机复测（`build/SimpleTavern-stage-m1a2-profile.apk`，说明 [builds/stage-m1a2.md](builds/stage-m1a2.md)） | 6a41446 |
 | M1b | 资料与连接：预设复制、供应商目录、Vertex 服务账号；世界书书库与本局挂载（作者裁定的「跟着角色、单独记」）；记忆与手动总结；会话内搜索；附件发送与查看；导入、备份、恢复；开张页；删旧前端 | 真机全部正常（作者 2026-11-03） | 5cb756c |
-| M1c 前一半 | 回传思考、全局搜索、附件复用、清理会话、导出与导入一局、HTTP 日志 | 待真机验收（`build/SimpleTavern-stage-m1c1-profile.apk`，说明 [builds/stage-m1c1.md](builds/stage-m1c1.md)） | 未提交 |
-| M1c 后一半 | 情景记忆（一局挂一个情景，旧记忆一局一个情景）、提示词注入库、角色的工具开关与每局工作区、审批与提问页、附件复用改引用、假模型 fake-tool | 待真机验收（`build/SimpleTavern-stage-m1c2-profile.apk`，说明 [builds/stage-m1c2.md](builds/stage-m1c2.md)）；模拟器上看过除工作区外的页面 | 未提交 |
+| M1c 前一半 | 回传思考、全局搜索、附件复用、清理会话、导出与导入一局、HTTP 日志 | 真机全部正常（作者 2026-11-04；说明 [builds/stage-m1c1.md](builds/stage-m1c1.md)） | 667529e |
+| M1c 后一半 | 情景记忆（一局挂一个情景，旧记忆一局一个情景）、提示词注入库、角色的工具开关与每局工作区、审批与提问页、附件复用改引用、假模型 fake-tool | 待真机验收（`build/SimpleTavern-stage-m1c2-profile.apk`，说明 [builds/stage-m1c2.md](builds/stage-m1c2.md)）；模拟器上看过除工作区外的页面 | 667529e |
 
 stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的修正：
 - 牌组升到离地 55 cm，会话就站在那里。进场 3.4 秒，收牌 2.6 秒。
