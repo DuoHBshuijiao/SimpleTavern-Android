@@ -19,6 +19,21 @@ class AssistantToolSession(
 ) {
     fun approvalCategory(name: String, arguments: JsonObject): ApprovalCategory? =
         categoryResolver?.invoke(name, arguments) ?: categories[name]
+
+    /** These tools and [other]'s together; a tool both offer stays this one's. */
+    operator fun plus(other: AssistantToolSession): AssistantToolSession {
+        fun nameOf(spec: JsonElement) = spec.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content
+        val offered = definitions.map(::nameOf).toSet() + categories.keys
+        return AssistantToolSession(identity, JsonArray(definitions + other.definitions.filter { nameOf(it) !in offered }),
+            categories + other.categories.filterKeys { it !in offered },
+            beforeCall = { beforeCall(); other.beforeCall() },
+            remoteSchemaTools = remoteSchemaTools + (other.remoteSchemaTools - offered),
+            forceApprovalTools = forceApprovalTools + (other.forceApprovalTools - offered),
+            onClose = { try { onClose() } finally { other.onClose() } },
+            beforeUserQuestion = beforeUserQuestion ?: other.beforeUserQuestion,
+            categoryResolver = { name, args -> if (name in offered) categoryResolver?.invoke(name, args) else other.categoryResolver?.invoke(name, args) },
+        ) { name, args -> if (name in categories) dispatch(name, args) else other.dispatch(name, args) }
+    }
     private val schemas = definitions.associate { spec ->
         val fn = spec.jsonObject["function"]!!.jsonObject
         fn["name"]!!.jsonPrimitive.content to fn["parameters"]!!.jsonObject

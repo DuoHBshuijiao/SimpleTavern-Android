@@ -256,8 +256,8 @@ fun CharacterPage(core: SimpleTavernCore, characterId: String?, onClose: () -> U
         } else LedgerButtons { LedgerButton("选一段…", enabled = injections.isNotEmpty()) { choosingInjection = true } }
 
         LedgerSection("工具")
-        if (importedTools) LedgerNote("这个角色从 RikkaHub 导入，用的是导入时带来的工具设置，这里的开关不起作用。")
-        else LedgerNote("开了工具，模型在回复中途可以调用它们；开了「工作区」，再在「本局 → 工作区」挂一个，就能读写文件、运行命令。")
+        LedgerNote("开了工具，模型在回复中途可以调用它们；在「本局 → 工作区」挂一个，「工作区」会自动打开，就能读写文件、运行命令。")
+        if (importedTools) LedgerNote("这个角色从 RikkaHub 导入，导入时带来的工具照常能用，这里开的会加上去。")
         AgentWords.tools.forEach { (key, words) ->
             val on = key in settings.localTools
             LedgerRow((if (on) "开 · " else "关 · ") + words.first, words.second, picked = on) {

@@ -24,6 +24,7 @@ import com.simpletavern.app.stage.ledger.LedgerRow
 import com.simpletavern.app.stage.ledger.LedgerSection
 import com.simpletavern.core.api.SimpleTavernCore
 import com.simpletavern.core.model.ApprovalRequest
+import com.simpletavern.core.model.CharacterSettings
 import com.simpletavern.core.model.ChatRole
 import com.simpletavern.core.model.PromptInjection
 import com.simpletavern.core.model.UserQuestionAnswer
@@ -177,6 +178,16 @@ fun WorkspacePage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) {
         runCatching { withContext(Dispatchers.IO) { core.getChat(chatId).sandboxId to core.listSandboxes().map { it.id to it.name } } }
             .onSuccess { (m, b) -> mounted = m; boxes = b }.onFailure { line = DataWords.readable(it) to true; boxes = emptyList() }
     }
+    var user by remember { mutableStateOf<WorkspaceUser?>(null) }
+    LaunchedEffect(reloads) {
+        runCatching {
+            withContext(Dispatchers.IO) {
+                val chat = core.getChat(chatId)
+                WorkspaceUser(chat.characterId, core.getCharacter(chat.characterId).name, core.getCharacterSettings(chat.characterId),
+                    chat.isGroup, chat.overrides.assistant != null)
+            }
+        }.onSuccess { user = it }
+    }
     fun act(done: String, block: suspend () -> Unit) = scope.launch {
         runCatching { withContext(Dispatchers.IO) { block() } }
             .onSuccess { line = done to false }
@@ -190,11 +201,22 @@ fun WorkspacePage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) {
     val current = list?.firstOrNull { it.first == mounted }
     LedgerPage("工作区", current?.second ?: "没挂工作区", onClose) {
         line?.let { (t, bad) -> BasicText(t, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
-        LedgerNote("工作区是一个文件夹，角色在角色卡上开了「工作区」工具，就能在这里读写文件、运行命令（Linux 环境，只有 arm64 的手机上能用）。新建和改文件默认要你同意。")
+        LedgerNote("工作区是一个文件夹，挂上以后，角色就能在这里读写文件、运行命令（Linux 环境，只有 arm64 的手机上能用）。新建和改文件默认要你同意。")
         if (list == null) { LedgerNote("正在读…"); return@LedgerPage }
         LedgerSection("这一局")
         if (current == null) LedgerNote("没挂工作区。") else {
             LedgerRow(current.second, "正挂着")
+            user?.let { u ->
+                when {
+                    u.assistantChat -> LedgerNote("这一局是助手会话，工具按助手自己的设置走，角色卡上的开关管不到。")
+                    u.group -> LedgerNote("群聊里每个角色看自己角色卡上的「工作区」开关，开着的才能用。")
+                    u.settings.workspaceTools -> LedgerNote("「${u.name}」的「工作区」工具开着，模型能用这个工作区。")
+                    else -> {
+                        BasicText("「${u.name}」角色卡上的「工作区」工具还关着，模型用不了这个工作区。", style = Ledger.error, modifier = Modifier.padding(top = 6.dp))
+                        LedgerButtons { LedgerButton("替它打开") { act("开好了。") { core.saveCharacterSettings(u.id, u.settings.copy(workspaceTools = true)) } } }
+                    }
+                }
+            }
             LedgerButtons { LedgerButton("卸下") { act("卸下了。") { core.setChatWorkspace(chatId, null) } } }
         }
         LedgerSection("挂一个")
@@ -290,3 +312,6 @@ fun ToolRequestPage(core: SimpleTavernCore, request: ApprovalRequest, onLater: (
         }
     }
 }
+
+/** Who would use a workspace mounted on this session. */
+private class WorkspaceUser(val id: String, val name: String, val settings: CharacterSettings, val group: Boolean, val assistantChat: Boolean)

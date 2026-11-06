@@ -220,7 +220,7 @@ HANDOFF §3 里这些都是 [暂不露出]。如果其中某项你其实常用�
 | X08 | 会话 TTS：自动朗读、文本后处理、情绪标签、音色 | TTS | 有（`overrides.ttsJson`、`preprocessSpeech`） | 没有 |  | 不用 | [暂不露出] |
 | X09 | TTS 缓存统计与清空 | TTS | 有（`getSpeechCacheStats`、`clearSpeechCache`） | 没有 |  | 不用 |  |
 | X10 | 聊天助手（记忆写入、网络搜索、破坏性工具开关；重写、编辑、删除助手消息） | 助手 | 有（`startAssistantGeneration`、`saveAssistantConfig`、助手记忆接口） | 没有 |  | 不用 | [暂不露出]。作者：暂不接内置agent系统，暂缓开发。作者（2026-11-02 澄清）：「内置助手」指帮忙配置软件、辅助写卡、聊天时侧边提问、整理聊天写入记忆的陪伴型 Agent，不用。rikkahub 里助手就是角色，之前混淆了说法。 |
-| X11 | 工作区（沙箱）：挂载、更换、文件读写、shell | 助手 | 有（`createSandbox`、`sandboxRead`、`runShell` 等；stage-m1c2 补了角色自己的工具开关 `CharacterSettings`、`setChatWorkspace`） | 有（角色卡「工具」、本局 → 工作区） | §15（工作区） | 高 | 工作区要 arm64 的 PRoot，只能在手机上用。作者（2026-11-02 澄清）：每个角色挂上工作区、开了工具，本身就是一个 Agent；提问（ask_user）是给角色用的普通工具，可选开不开。放进 M1c。现在后端只有从 RikkaHub 导入的角色带工具配置，桌面和手机上新建的角色还开不了，要先补。 |
+| X11 | 工作区（沙箱）：挂载、更换、文件读写、shell | 助手 | 有（`createSandbox`、`sandboxRead`、`runShell` 等；stage-m1c2 补了角色自己的工具开关 `CharacterSettings`、`setChatWorkspace`） | 有（角色卡「工具」、本局 → 工作区） | §15（工作区） | 高 | 工作区要 arm64 的 PRoot，只能在手机上用。stage-m1c3 起角色卡的开关对 RikkaHub 导入的角色也生效，和导入带来的工具合并。作者（2026-11-02 澄清）：每个角色挂上工作区、开了工具，本身就是一个 Agent；提问（ask_user）是给角色用的普通工具，可选开不开。放进 M1c。现在后端只有从 RikkaHub 导入的角色带工具配置，桌面和手机上新建的角色还开不了，要先补。 |
 | X12 | MCP 服务器 | 助手 | 有（`configureAssistantMcpServers` 等） | 没有 |  | 低 | [暂不露出] |
 | X13 | Skill：安装、编辑、启用 | 助手 | 有（`installAssistantSkill`、`setAssistantEnabledSkills` 等） | 没有 | §15（skill） | 低 | [暂不露出] |
 | X14 | 工具调用审批、模型向用户提问（ask_user） | 助手 | 有（`pendingApprovals`、`approve`、`reject`、`getUserQuestion`、`submitUserAnswers`） | 有（stage-m1c2：牌桌上翻出提问页、审批页） |  | 高 | R-07。作者（2026-11-02 澄清）：每个角色挂上工作区、开了工具，本身就是一个 Agent；提问（ask_user）是给角色用的普通工具，可选开不开。放进 M1c。现在后端只有从 RikkaHub 导入的角色带工具配置，桌面和手机上新建的角色还开不了，要先补。 |

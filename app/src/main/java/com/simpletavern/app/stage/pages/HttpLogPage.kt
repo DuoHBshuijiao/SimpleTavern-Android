@@ -22,6 +22,7 @@ import com.simpletavern.app.stage.ledger.LedgerRow
 import com.simpletavern.app.stage.ledger.LedgerSection
 import com.simpletavern.core.api.SimpleTavernCore
 import com.simpletavern.core.llm.HttpLog
+import com.simpletavern.core.llm.StreamedResponse
 import org.json.JSONObject
 import java.time.Instant
 import java.time.ZoneId
@@ -29,7 +30,8 @@ import java.time.format.DateTimeFormatter
 
 /**
  * The HTTP log (feature G10): the latest requests to the model since the app started, newest first, keys
- * masked. Each opens to its address, headers, body and the start of what came back, all selectable and copyable.
+ * masked. Each opens to its address, headers, body and the response, with a stream put back together into the
+ * one response it amounts to; all selectable and copyable.
  */
 @Composable
 fun HttpLogPage(core: SimpleTavernCore, onClose: () -> Unit) {
@@ -55,6 +57,10 @@ private fun HttpEntryPage(e: HttpLog.Entry, onClose: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf<String?>(null) }
     val body = remember(e.id) { runCatching { JSONObject(e.requestBody).toString(2) }.getOrDefault(e.requestBody) }
+    val events = remember(e.id) { e.response }
+    val whole = remember(e.id) { StreamedResponse.assemble(events) }
+    var showEvents by remember { mutableStateOf(false) }
+    val shown = whole?.takeUnless { showEvents } ?: events
     LedgerPage(HttpWords.title(e), HttpWords.detail(e), onClose) {
         copied?.let { BasicText("已复制$it", style = Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
         LedgerSection("地址")
@@ -67,8 +73,13 @@ private fun HttpEntryPage(e: HttpLog.Entry, onClose: () -> Unit) {
         SelectionContainer { BasicText(body.take(30_000) + if (body.length > 30_000) "\n…（页面上只显示前 30000 字，复制是全部）" else "", style = Ledger.note) }
         LedgerSection("返回")
         e.error?.let { BasicText(it, style = Ledger.error) }
-        LedgerButtons { LedgerButton("复制返回", enabled = e.response.isNotEmpty()) { clipboard.setText(AnnotatedString(e.response)); copied = "返回" } }
-        SelectionContainer { BasicText(e.response.ifEmpty { "（没有内容）" }.take(30_000), style = Ledger.note) }
+        if (e.responseCut) LedgerNote("返回太长，只留了前面一部分。")
+        if (whole != null) LedgerNote(if (showEvents) "原样收到的内容，流式的每行一个事件。" else "完整响应，流式返回已经拼好。")
+        LedgerButtons {
+            LedgerButton("复制返回", enabled = shown.isNotEmpty()) { clipboard.setText(AnnotatedString(shown)); copied = "返回" }
+            if (whole != null) LedgerButton(if (showEvents) "看完整响应" else "看原始事件") { showEvents = !showEvents }
+        }
+        SelectionContainer { BasicText(shown.ifEmpty { "（没有内容）" }.take(30_000) + if (shown.length > 30_000) "\n…（页面上只显示前 30000 字，复制是全部）" else "", style = Ledger.note) }
     }
 }
 

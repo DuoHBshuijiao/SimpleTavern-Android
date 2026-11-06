@@ -11,7 +11,9 @@ import java.util.concurrent.atomic.AtomicLong
 object HttpLog {
     const val CAPACITY = 40
     private const val MAX_BODY = 2_000_000
-    private const val MAX_RESPONSE = 65_536
+    private const val MAX_RESPONSE = 2_000_000
+    /** Past this much in all, the oldest requests go early. */
+    private const val MAX_TOTAL = 16_000_000
 
     class Entry(
         val id: Long,
@@ -25,14 +27,20 @@ object HttpLog {
         /** The request body as sent, cut at [MAX_BODY] characters. */
         val requestBody: String,
         val status: Int? = null,
-        /** The start of what came back: the stream's events, or an error's body. */
-        val response: String = "",
+        private val received: StringBuilder = StringBuilder(),
         val error: String? = null,
         val durationMs: Long? = null,
     ) {
         val bodyCut get() = requestBody.length >= MAX_BODY
-        internal fun copy(status: Int? = this.status, response: String = this.response, error: String? = this.error, durationMs: Long? = this.durationMs) =
-            Entry(id, at, taskId, method, url, model, requestHeaders, requestBody, status, response, error, durationMs)
+        /** What came back so far: the stream's events one per line, or an error's body. */
+        val response: String get() = synchronized(received) { received.toString() }
+        val responseCut get() = synchronized(received) { received.length >= MAX_RESPONSE }
+        internal val size get() = requestBody.length + synchronized(received) { received.length }
+        internal fun append(text: String) = synchronized(received) {
+            if (received.length < MAX_RESPONSE) received.append(text.take(MAX_RESPONSE - received.length)).append('\n')
+        }
+        internal fun copy(status: Int? = this.status, error: String? = this.error, durationMs: Long? = this.durationMs) =
+            Entry(id, at, taskId, method, url, model, requestHeaders, requestBody, status, received, error, durationMs)
     }
 
     private val ids = AtomicLong()
@@ -51,14 +59,15 @@ object HttpLog {
         val entry = Entry(id, Instant.now().toString(), taskId, method, p.redact(url), model, masked, p.redact(body.take(MAX_BODY)))
         synchronized(entries) {
             entries.addLast(entry)
-            while (entries.size > CAPACITY) entries.removeFirst()
+            while (entries.size > CAPACITY || (entries.size > 1 && entries.sumOf { it.size } > MAX_TOTAL)) entries.removeFirst()
         }
         return id
     }
 
     /** Adds to what came back for request [id] (a stream's events, as they arrive), up to [MAX_RESPONSE]. */
-    internal fun received(p: ProviderConfig, id: Long, text: String) = update(id) { e ->
-        if (e.response.length >= MAX_RESPONSE) e else e.copy(response = (e.response + p.redact(text) + "\n").take(MAX_RESPONSE))
+    internal fun received(p: ProviderConfig, id: Long, text: String) {
+        val entry = synchronized(entries) { entries.firstOrNull { it.id == id } } ?: return
+        if (!entry.responseCut) entry.append(p.redact(text))
     }
 
     internal fun finish(p: ProviderConfig, id: Long, status: Int?, error: String?, startedNanos: Long) = update(id) { e ->

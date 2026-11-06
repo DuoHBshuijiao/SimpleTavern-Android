@@ -337,6 +337,10 @@
 - **角色工具（X11、X14）**：`CharacterSettings` 存成 source blob（`character-settings`）：四个本地工具（时间、计算、问你、剪贴板）、工作区工具、允许删除改名。`CharacterTools` 给不是从 RikkaHub 导入的角色组出工具会话：本地工具走 `AssistantLocalTools`（加了 `reload` 参数，不再要求助手配置行），工作区工具只给定义，由 `ToolRuntime` 自己执行，所以审批照 `ApprovalPolicy` 走（新建、改文件、运行命令默认要同意）。每局工作区就是 `ChatSession.sandboxId`，`setChatWorkspace` 换挂。审批和提问在牌桌上用 `observePendingApprovals` 接，翻出 `ToolRequestPage`。
 - **假模型 `fake-tool`**：先调一个工具（用户最后一句里写了哪个工具名就调哪个，否则 ask_user，否则 get_time_info），拿到结果再回复，回复开头写「工具返回：…」。
 
+#### 进度（stage-m1c3）
+
+2026-11-06 修 stage-m1c2 真机测到的问题，`gradlew unitTests` 126 个全过。作者反馈挂了工作区、请求体里却没有工具。`prepareSourceTools` 原来只给没有导入助手配置的角色用角色卡开关，RikkaHub 导入的角色因此拿不到；现在 `imported + own`，同名工具留导入的。工作区页加了开关状态和「替它打开」。HTTP 日志的返回上限提到 2MB（改用 `StringBuilder`，整体约 1600 万字封顶），`StreamedResponse` 按四种协议拼出完整响应，页面默认看拼好的，可切回原始事件。工作区真正运行工具仍待手机验证。
+
 ### M2：功能补齐
 
 - **功能对照表** `docs/design/feature-matrix.md`：每个功能一行，列出：

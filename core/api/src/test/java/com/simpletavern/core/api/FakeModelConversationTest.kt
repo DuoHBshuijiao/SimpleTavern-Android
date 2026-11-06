@@ -5,6 +5,9 @@ import android.content.Intent
 import android.os.Looper
 import android.os.ResultReceiver
 import com.simpletavern.core.data.db.AppDatabase
+import com.simpletavern.core.data.db.AssistantEntity
+import com.simpletavern.core.data.db.IdMapEntity
+import com.simpletavern.core.data.db.SandboxEntity
 import com.simpletavern.core.model.*
 import com.simpletavern.testing.fakes.FakeAndroidKeyStore
 import com.simpletavern.testing.fakes.FakeLlmServer
@@ -313,6 +316,10 @@ class FakeModelConversationTest {
         assertEquals(200, e.status)
         assertTrue(e.requestBody.contains("第一句"))
         assertTrue("the stream's events are kept", e.response.contains("chat.completion.chunk"))
+        val whole = JSONObject(com.simpletavern.core.llm.StreamedResponse.assemble(e.response)!!)
+        assertEquals("chat.completion", whole.getString("object"))
+        assertEquals("the stream reads as one reply", FakeLlmServer.REPLY, whole.getJSONArray("choices").getJSONObject(0)
+            .getJSONObject("message").getString("content").substringAfter("）"))
         assertTrue("no key anywhere", listOf(e.url, e.requestBody, e.response, e.requestHeaders.toString()).none { FakeLlmServer.KEY in it })
         assertNotNull(e.durationMs)
         useModel(chat.id, "fake-500")
@@ -469,6 +476,66 @@ class FakeModelConversationTest {
         assertEquals(listOf("shell", "read_file", "list_dir", "create_file", "edit_file"), names(false))
         assertEquals(names(false) + listOf("delete_file", "rename_file"), names(true))
         assertTrue("each is one ToolRuntime runs itself", names(true).all { it in com.simpletavern.core.tools.ToolRuntime.SUPPORTED })
+    }
+
+    private fun toolNames(body: JSONObject): List<String> {
+        val tools = body.optJSONArray("tools") ?: return emptyList()
+        return (0 until tools.length()).map { tools.getJSONObject(it).getJSONObject("function").getString("name") }
+    }
+
+    /** A character as RikkaHub's import leaves it, with [localTools] brought along in its assistant configuration. */
+    private suspend fun importedCharacter(localTools: String = ""): String {
+        val ns = "rikka_hub:backup"
+        val db = AppDatabase.get(RuntimeEnvironment.getApplication())
+        db.config().upsertAssistant(AssistantEntity("imported-config", """{"id":"a1","chatDefaults":{},"localTools":[$localTools]}""", at, ns))
+        db.imports().upsertIdMap(IdMapEntity("${ns.length}:$ns:assistant", "0::a1", "imported-config", "assistant"))
+        core.saveCharacter(CharacterCard("imported", "导入的角色", createdAt = at, updatedAt = at, sourceNamespace = ns, sourceId = "a1"))
+        return "imported"
+    }
+
+    @Test fun aMountedWorkspaceIsOfferedInTheRequest() = drive {
+        core.saveCharacterSettings(HERO, CharacterSettings(workspaceTools = true))
+        val chat = newChat("fake-fast")
+        core.saveChat(core.getChat(chat.id).copy(sandboxId = "w1"))
+        send(chat.id, "随便聊聊")
+        assertEquals(listOf("shell", "read_file", "list_dir", "create_file", "edit_file"), toolNames(fake.requests.last().body))
+    }
+
+    @Test fun mountingAWorkspaceTurnsOnTheCharactersSwitch() = drive {
+        val app = RuntimeEnvironment.getApplication()
+        com.simpletavern.core.data.StoragePaths(app).sandboxRoot("w1").mkdirs()
+        AppDatabase.get(app).sandboxes().upsert(SandboxEntity("w1", "工作区", "sandboxes/w1", at, at, null))
+        assertFalse(core.getCharacterSettings(HERO).workspaceTools)
+        val chat = newChat("fake-fast")
+        core.setChatWorkspace(chat.id, "w1")
+        assertTrue(core.getCharacterSettings(HERO).workspaceTools)
+        send(chat.id, "随便聊聊")
+        assertEquals(listOf("shell", "read_file", "list_dir", "create_file", "edit_file"), toolNames(fake.requests.last().body))
+        core.setChatWorkspace(chat.id, null)
+        assertTrue("unmounting leaves the switch", core.getCharacterSettings(HERO).workspaceTools)
+        send(chat.id, "再聊聊")
+        assertTrue("no workspace, no tools", toolNames(fake.requests.last().body).isEmpty())
+    }
+
+    @Test fun anImportedCharacterAlsoUsesTheToolsOnItsCard() = drive {
+        val id = importedCharacter()
+        core.saveCharacterSettings(id, CharacterSettings(workspaceTools = true))
+        val chat = core.createChat(id)
+        useModel(chat.id, "fake-fast")
+        core.saveChat(core.getChat(chat.id).copy(sandboxId = "w1"))
+        send(chat.id, "随便聊聊")
+        assertEquals(listOf("shell", "read_file", "list_dir", "create_file", "edit_file"), toolNames(fake.requests.last().body))
+    }
+
+    @Test fun theToolsOnACardAddToTheOnesImportedWithIt() = drive {
+        val id = importedCharacter("""{"type":"time_info"}""")
+        core.saveCharacterSettings(id, CharacterSettings(localTools = listOf("time_info", "javascript_engine"), workspaceTools = true))
+        val chat = core.createChat(id)
+        useModel(chat.id, "fake-fast")
+        core.saveChat(core.getChat(chat.id).copy(sandboxId = "w1"))
+        send(chat.id, "随便聊聊")
+        assertEquals(listOf("get_time_info", "eval_javascript", "shell", "read_file", "list_dir", "create_file", "edit_file"),
+            toolNames(fake.requests.last().body))
     }
 
     companion object {

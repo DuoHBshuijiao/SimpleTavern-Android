@@ -640,12 +640,19 @@ class SimpleTavernCore private constructor(
     suspend fun characterHasImportedTools(characterId: String): Boolean =
         getCharacter(characterId).let { it.sourceNamespace?.substringBefore(':') == "rikka_hub" }
 
-    /** Mounts workspace [sandboxId] on a session (feature X11), or none. */
+    /**
+     * Mounts workspace [sandboxId] on a session (feature X11), or none. Mounting one says the character is to use
+     * it, so its switch goes on; a group's members and an assistant keep their own settings. Unmounting leaves it.
+     */
     suspend fun setChatWorkspace(chatId: String, sandboxId: String?): ChatSession = writeData {
         sandboxId?.let { sandbox.requireSandbox(it) }
         chats.transaction {
             val session = getChat(chatId)
             if (tasks.activeGeneration(chatId).isNotEmpty()) throw StError.Conflict("wait for the session's work to finish before changing its workspace")
+            if (sandboxId != null && !session.isGroup && session.overrides.assistant == null) {
+                val settings = content.characterSettings(session.characterId)
+                if (!settings.workspaceTools) content.saveCharacterSettings(session.characterId, settings.copy(workspaceTools = true))
+            }
             session.copy(sandboxId = sandboxId, updatedAt = Instant.now().toString()).also { chats.saveSession(it) }
         }
     }
@@ -1470,15 +1477,15 @@ class SimpleTavernCore private constructor(
                 saveGeneratedMedia = chatAttachments::saveGeneratedMedia,
                 applyExplicitModes = { session, member, provider -> dataGate.write { providerResolver.applyExplicitModes(session, member, provider) } },
                 prepareAssistant = assistants::prepare,
-                prepareSourceTools = source@{ session, member ->
+                prepareSourceTools = { session, member ->
                     val actorId = member ?: session.characterId
-                    val actor = contentRepo.getCharacter(actorId)?.takeIf { it.sourceNamespace == session.sourceNamespace }
+                    val character = contentRepo.getCharacter(actorId)
+                    // The tools a character turned on itself, on top of any an import brought along.
+                    val own = if (character != null && session.overrides.assistant == null) characterTools.prepare(session, actorId, member) else null
+                    val actor = character?.takeIf { it.sourceNamespace == session.sourceNamespace }
                     val config = actor?.let { contentRepo.sourceAssistant(it) }
-                    // A character not imported with an assistant configuration brings the tools it turned on itself.
-                    if (config == null && actor != null && session.overrides.assistant == null)
-                        return@source characterTools.prepare(session, actorId, member)
                     val pool = config?.let { contentRepo.assistantMemoryPool(it) }?.takeIf { it.enabled }
-                    config?.let { config ->
+                    val imported = config?.let { config ->
                         val memoryTools = pool?.let { AssistantMemoryTools(contentRepo, dataGate, it, allowWrite = true, allowDelete = true) }
                         val referencesEnabled = conversationReferences.enabled(config)
                         val localTools = AssistantLocalTools(contentRepo, dataGate, config, context.applicationContext, deviceTools, assistantSpeech, session.id)
@@ -1506,6 +1513,7 @@ class SimpleTavernCore private constructor(
                             else dataGate.write { conversationReferences.dispatch(config, name, args) }
                         }
                     }
+                    if (imported != null && own != null) imported + own else imported ?: own
                 },
             ) { session, member -> providerResolver.resolve(session, member) }
             val importer = ImportService(paths, chatRepo, contentRepo, memoryStore, importStore, attachmentStore, dataGate)
