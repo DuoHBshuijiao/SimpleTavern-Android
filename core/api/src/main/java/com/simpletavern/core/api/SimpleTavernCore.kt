@@ -744,6 +744,9 @@ class SimpleTavernCore private constructor(
         chatAttachments.importUri(chatId, source, filename, mimeType)
     }
     /** Files sent in sessions before, newest first, to send again (feature F06). */
+    /** What [cleanUnusedAttachments] would remove (feature I13). */
+    suspend fun findUnusedAttachments(everything: Boolean): AttachmentCleanReport = writeData { AttachmentCleaner(db, paths).find(everything) }
+    suspend fun cleanUnusedAttachments(everything: Boolean): AttachmentCleanReport = writeData { AttachmentCleaner(db, paths).clean(everything) }
     suspend fun listRecentChatAttachments(limit: Int = 60, offset: Int = 0): List<AttachmentRef> = chatAttachments.recent(limit, offset)
     /** A copy of an earlier attachment for session [chatId], to send with its next message. */
     suspend fun reuseChatAttachment(chatId: String, attachmentId: String): AttachmentRef = writeData { chatAttachments.reuse(chatId, attachmentId) }

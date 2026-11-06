@@ -28,6 +28,7 @@ import com.simpletavern.app.stage.ledger.LedgerPage
 import com.simpletavern.app.stage.ledger.LedgerRow
 import com.simpletavern.app.stage.ledger.LedgerSection
 import com.simpletavern.app.stage.scene.CardPrint
+import com.simpletavern.app.stage.session.CardStats
 import com.simpletavern.core.api.SimpleTavernCore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -38,12 +39,25 @@ import java.time.Instant
 object ReaderPrefs {
     private const val PREFS = "stage"
     private const val KEY_SCALE = "text_scale"
+    private const val KEY_STATS = "card_stats"
     /** Body type sizes offered, 1 being the card's own (feature G06). */
     val SCALES = listOf(0.85f to "小", 1f to "标准", 1.15f to "大", 1.3f to "特大")
 
     /** Puts the stored type size into effect; at start-up. */
     fun load(context: Context) {
-        CardPrint.textScale = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getFloat(KEY_SCALE, 1f)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        CardPrint.textScale = prefs.getFloat(KEY_SCALE, 1f)
+        prefs.getString(KEY_STATS, null)?.let { saved ->
+            val on = saved.split(',').toSet()
+            CardStats.show = CardStats.Show("reasoning" in on, "answer" in on, "total" in on, "cached" in on, "speed" in on, "chars" in on)
+        }
+    }
+
+    fun setStats(context: Context, show: CardStats.Show) {
+        CardStats.show = show
+        val on = listOfNotNull("reasoning".takeIf { show.reasoning }, "answer".takeIf { show.answer }, "total".takeIf { show.total },
+            "cached".takeIf { show.cached }, "speed".takeIf { show.speed }, "chars".takeIf { show.inChars })
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_STATS, on.joinToString(",")).apply()
     }
 
     fun setScale(context: Context, scale: Float) {
@@ -53,7 +67,7 @@ object ReaderPrefs {
 }
 
 /** Where the settings page sends the player. */
-enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH, PRESETS, WORLD_BOOKS, DATA, SEARCH, HTTP_LOG, INJECTIONS }
+enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH, PRESETS, WORLD_BOOKS, DATA, SEARCH, HTTP_LOG, INJECTIONS, USAGE, CLEAN_FILES }
 
 /**
  * The settings page (feature G14): from the 「设置」 chip on the floor, or this session's page: model presets,
@@ -63,6 +77,7 @@ enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH, PRESETS, WORLD_BOOK
 fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     var scale by remember { mutableFloatStateOf(CardPrint.textScale) }
+    var stats by remember { mutableStateOf(CardStats.show) }
     LedgerPage("设置", null, onClose) {
         LedgerSection("搜索")
         LedgerRow("搜索全部会话…", "点结果直接打开那一局、翻到那张牌") { onGo(SettingsGo.SEARCH) }
@@ -88,15 +103,38 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
         }
         LedgerNote("牌上的正文、全屏阅读和输入牌都跟着变。")
 
+        LedgerSection("牌下小字")
+        fun stat(label: String, detail: String?, on: Boolean, next: CardStats.Show) =
+            Triple(if (on) "开 · $label" else "关 · $label", detail, on) to next
+        listOf(
+            stat("思考", null, stats.reasoning, stats.copy(reasoning = !stats.reasoning)),
+            stat("正文", null, stats.answer, stats.copy(answer = !stats.answer)),
+            stat("整体", "这次请求一共用了多少 token", stats.total, stats.copy(total = !stats.total)),
+            stat("已缓存", "写在整体后面的括号里", stats.cached, stats.copy(cached = !stats.cached)),
+            stat("速度", "每秒多少 token 或字", stats.speed, stats.copy(speed = !stats.speed)),
+        ).forEach { (row, next) ->
+            LedgerRow(row.first, row.second, picked = row.third) { stats = next; ReaderPrefs.setStats(context, next) }
+        }
+        LedgerButtons {
+            for ((chars, label) in listOf(false to "按 token 算", true to "按字算")) {
+                LedgerButton(if (stats.inChars == chars) "【$label】" else label) {
+                    stats = stats.copy(inChars = chars); ReaderPrefs.setStats(context, stats)
+                }
+            }
+        }
+        LedgerNote("只影响显示。供应商没报 token 时，思考和正文按字算。")
+
         LedgerSection("角色")
         LedgerRow("新建角色…", "写好后出现在牌桌最后一行") { onGo(SettingsGo.NEW_CHARACTER) }
         LedgerNote("编辑已有角色：在牌桌上长按它的角色牌组（每行最左边那副）。")
 
         LedgerSection("数据")
         LedgerRow("导入与备份…", "从桌面或 RikkaHub 导入；备份、恢复") { onGo(SettingsGo.DATA) }
+        LedgerRow("清理附件…", "删掉没人用的文件，腾出空间") { onGo(SettingsGo.CLEAN_FILES) }
         LedgerNote("把一个文件（这里导出的 Markdown、TXT、JSON、JSONL 或请求 JSON）导成一局：在牌桌上长按角色牌组，选「导入一局…」。")
 
         LedgerSection("诊断")
+        LedgerRow("用量…", "用了多少 token，花了多少钱") { onGo(SettingsGo.USAGE) }
         LedgerRow("HTTP 日志…", "最近的模型请求和返回，key 已遮住") { onGo(SettingsGo.HTTP_LOG) }
 
         if (DevTools.enabled) {
@@ -117,6 +155,8 @@ sealed interface SessionGo {
     data object WorldBooks : SessionGo
     data object Memory : SessionGo
     data object Workspace : SessionGo
+    data object Context : SessionGo
+    data object Usage : SessionGo
     /** Only from the session being played, whose cards a hit goes to. */
     data object Search : SessionGo
     /** Its messages changed in place (cleaned): the session being played reads them again. */
@@ -201,6 +241,8 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
         LedgerRow("世界书…", "这一局正在用的书，卸下或加挂") { onGo(SessionGo.WorldBooks) }
         LedgerRow("记忆…", scenario?.let { "情景「$it」 · 换情景、改记忆、手动总结" } ?: "没挂情景 · 挂一个情景、改记忆、手动总结") { onGo(SessionGo.Memory) }
         LedgerRow("工作区…", workspace?.let { "「$it」 · 角色的文件和命令工具在这里用" } ?: "没挂 · 角色开了工作区工具时挂一个") { onGo(SessionGo.Workspace) }
+        LedgerRow("系统提示和上下文…", "这一局自己的提示；上下文从哪张牌算起") { onGo(SessionGo.Context) }
+        LedgerRow("用量…", "这一局用了多少 token，花了多少钱") { onGo(SessionGo.Usage) }
         if (playing) LedgerRow("搜索这一局…", "找到的消息点一下就翻到那张牌") { onGo(SessionGo.Search) }
 
         LedgerSection("清理")

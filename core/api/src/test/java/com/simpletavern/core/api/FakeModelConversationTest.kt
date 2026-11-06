@@ -284,6 +284,115 @@ class FakeModelConversationTest {
         assertEquals("the same file is listed once", 1, core.listRecentChatAttachments().size)
     }
 
+    private suspend fun makeOld(id: String) {
+        val attachments = AppDatabase.get(RuntimeEnvironment.getApplication()).attachments()
+        attachments.upsert(attachments.get(id)!!.copy(createdAt = "2020-01-01T00:00:00Z"))
+    }
+
+    @Test fun onlyAttachmentsNothingUsesAreCleaned() = drive {
+        val a = newChat("fake-fast")
+        val b = newChat("fake-fast")
+        val left = core.importChatAttachment(a.id, "删掉的会话留下的".toByteArray(), "留下的.txt", "text/plain")
+        val shared = core.importChatAttachment(a.id, "另一局还在用".toByteArray(), "共用的.txt", "text/plain")
+        val fresh = core.importChatAttachment(b.id, "刚选的，还没发".toByteArray(), "刚选的.txt", "text/plain")
+        val inTool = core.importChatAttachment(b.id, "工具结果提到的".toByteArray(), "工具.txt", "text/plain")
+        val avatar = core.importChatAttachment(b.id, "头像".toByteArray(), "头像.png", "text/plain")
+        val loose = core.importChatAttachment(b.id, "导出的".toByteArray(), "导出.txt", "text/plain")
+        core.startGeneration(a.id, "看看", attachmentIds = listOf(left.id, shared.id)).let { awaitTask(it.id) }
+        core.startGeneration(b.id, "再看看", attachmentIds = listOf(core.reuseChatAttachment(b.id, shared.id).id)).let { awaitTask(it.id) }
+        core.appendMessage(b.id, MessageCandidate("t1", ChatRole.tool, "结果", toolRecordJson = """{"saved":"${inTool.id}"}""", createdAt = at))
+        val db = AppDatabase.get(RuntimeEnvironment.getApplication())
+        // Two files outside any session: one an avatar a character shows, one nothing refers to.
+        db.attachments().upsert(db.attachments().get(avatar.id)!!.copy(chatId = null))
+        db.attachments().upsert(db.attachments().get(loose.id)!!.copy(chatId = null))
+        core.saveCharacter(core.getCharacter(HERO).copy(avatarRelativePath = avatar.relativePath))
+        core.deleteChat(a.id)
+        listOf(left, shared, inTool, avatar, loose).forEach { makeOld(it.id) }
+
+        val found = core.findUnusedAttachments(everything = false)
+        assertEquals("only what the deleted session left", 1, found.files)
+        assertEquals(left.size, found.bytes)
+        assertTrue("finding removes nothing", core.paths.attachmentFile(left.relativePath).isFile)
+        assertEquals(1, core.cleanUnusedAttachments(everything = false).files)
+        assertFalse(core.paths.attachmentFile(left.relativePath).exists())
+        assertNull(db.attachments().get(left.id))
+        for (kept in listOf(shared, fresh, inTool, avatar, loose)) assertTrue(kept.filename, core.paths.attachmentFile(kept.relativePath).isFile)
+        assertEquals("the shared one still reads", "另一局还在用", core.getChatAttachmentContent(shared.id).text)
+
+        assertEquals("then the one outside any session", 1, core.cleanUnusedAttachments(everything = true).files)
+        assertFalse(core.paths.attachmentFile(loose.relativePath).exists())
+        assertTrue("the avatar stays", core.paths.attachmentFile(avatar.relativePath).isFile)
+        assertEquals(0, core.findUnusedAttachments(everything = true).files)
+    }
+
+    @Test fun aContextStartLeavesEarlierMessagesOutOfTheRequest() = drive {
+        val chat = newChat("fake-fast")
+        send(chat.id, "第一句")
+        send(chat.id, "第二句")
+        val nodes = messages(chat.id)
+        val second = nodes.first { it.selected!!.content == "第二句" }
+        fun sent() = fake.requests.last().body.getJSONArray("messages").toString()
+        suspend fun anchor(id: String?, keep: Int?) = core.getChat(chat.id).let {
+            core.saveChat(it.copy(overrides = it.overrides.copy(contextStartMessageId = id, contextStartKeepBeforeMessages = keep)))
+        }
+        anchor(second.id, null)
+        send(chat.id, "第三句")
+        assertFalse("before the start", sent().contains("第一句"))
+        assertTrue(sent().contains("第二句"))
+        anchor(second.id, 2)
+        send(chat.id, "第四句")
+        assertTrue("kept before the start", sent().contains("第一句"))
+        anchor(null, null)
+        send(chat.id, "第五句")
+        assertTrue(sent().contains("第一句"))
+    }
+
+    @Test fun aSessionPromptAddsToOrReplacesTheCharacters() = drive {
+        core.saveCharacter(core.getCharacter(HERO).copy(systemPrompt = "角色自己的设定"))
+        val chat = newChat("fake-fast")
+        fun system() = fake.requests.last().body.getJSONArray("messages").getJSONObject(0).getString("content")
+        suspend fun prompt(mode: String, on: Boolean = true) = core.getChat(chat.id).let {
+            core.saveChat(it.copy(overrides = it.overrides.copy(prompt = "这一局用第一人称", sessionSystemPromptMode = mode, sessionSystemPromptEnabled = on)))
+        }
+        prompt("append")
+        send(chat.id, "第一句")
+        assertTrue(system().contains("这一局用第一人称"))
+        assertTrue(system().contains("角色自己的设定"))
+        prompt("override")
+        send(chat.id, "第二句")
+        assertTrue(system().contains("这一局用第一人称"))
+        assertFalse(system().contains("角色自己的设定"))
+        prompt("override", on = false)
+        send(chat.id, "第三句")
+        assertFalse(system().contains("这一局用第一人称"))
+        assertTrue(system().contains("角色自己的设定"))
+    }
+
+    @Test fun usageIsCountedForTheSessionAndTheRange() = drive {
+        val a = newChat("fake-fast")
+        val b = newChat("fake-fast")
+        send(a.id, "第一句")
+        send(a.id, "第二句")
+        send(b.id, "第一句")
+        assertEquals(2, core.usageSummary(UsageFilter(chatId = a.id)).eventCount)
+        assertEquals(3, core.usageSummary(UsageFilter()).eventCount)
+        assertEquals("300", core.usageSummary(UsageFilter(chatId = b.id)).reportedOutputTokens)
+        assertEquals(0, core.usageSummary(UsageFilter(since = "2999-01-01T00:00:00Z")).eventCount)
+    }
+
+    @Test fun editingAndSendingReplacesTheTextAndDropsWhatCameAfter() = drive {
+        val chat = newChat("fake-fast")
+        send(chat.id, "第一句")
+        send(chat.id, "第二句")
+        val first = messages(chat.id).first { it.selected!!.content == "第一句" }
+        core.editSelectedAndTruncate(first.id, "改过的第一句")
+        awaitTask(core.startGeneration(chat.id, null).id)
+        val texts = messages(chat.id).map { it.selected!!.content }
+        assertTrue(texts.contains("改过的第一句"))
+        assertFalse(texts.contains("第二句"))
+        assertTrue(fake.requests.last().body.getJSONArray("messages").toString().contains("改过的第一句"))
+    }
+
     @Test fun cleaningASessionDropsReasoningAndToolExchanges() = drive {
         val chat = newChat("fake-think")
         send(chat.id, "第一句")

@@ -5,6 +5,7 @@ import com.simpletavern.app.stage.scene.CardPrint.Suit
 import com.simpletavern.core.api.SimpleTavernCore
 import com.simpletavern.core.model.AttachmentRef
 import com.simpletavern.core.model.ChatRole
+import com.simpletavern.core.model.MessageCandidate
 import com.simpletavern.core.model.MessageNode
 import com.simpletavern.core.model.StError
 import com.simpletavern.core.model.StreamEvent
@@ -48,8 +49,28 @@ class StageCard(
     val candidateIds: List<String> = emptyList(),
     /** Images and files sent with the version showing (features F03–F05). */
     val attachments: List<AttachmentRef> = emptyList(),
+    /** What every version cost, in order (features S26). */
+    val usages: List<ReplyUsage?> = emptyList(),
+    /** The session's context starts at this card (feature S23). */
+    val contextStart: Boolean = false,
+    /** The reasoning, tool calls and text of the rounds that led to this reply, in order. */
+    val process: List<ProcessBlock> = emptyList(),
+    /** The messages of those rounds, which stand and fall with this card. */
+    val runNodes: List<String> = emptyList(),
+    /** A reply that stopped in the middle of its tool calls: it has no text of its own to edit or copy. */
+    val processOnly: Boolean = false,
 ) {
-    val stamp: Int = listOf(markdown, versions, version, live, thinking, number, suit, attachments.size).hashCode()
+    private val composed = HashMap<Pair<Int, Set<Int>>, String>()
+
+    /** The Markdown version [v] prints, with the boxes in [opened] open; null for a new version not begun. */
+    fun display(v: Int, opened: Set<Int>): String? {
+        val text = (if (v == version) markdown else texts.getOrNull(v)) ?: return null
+        val thought = reasonings.getOrNull(v).orEmpty()
+        if (process.isEmpty() && thought.isBlank()) return text
+        return composed.getOrPut(v to opened) { CardProcess.compose(process, thought, text, opened, live && thinking && v == version) }
+    }
+
+    val stamp: Int = listOf(markdown, versions, version, live, thinking, number, suit, attachments.size, contextStart).hashCode()
     val role get() = when (suit) { Suit.USER -> ChatRole.user; Suit.CHARACTER -> ChatRole.assistant; Suit.SYSTEM -> ChatRole.system }
 }
 
@@ -99,13 +120,24 @@ class LiveSession(
         val thinking get() = text.isEmpty()
         /** Something was written (an answer, or reasoning): the backend keeps it when the reply stops or is cut off. */
         val wrote get() = text.isNotEmpty() || reasoning.isNotBlank()
-        /** What the card shows: the answer, or while there is none the reasoning, set as a quote. */
-        val markdown get() = text.ifEmpty {
-            if (reasoning.isBlank()) "" else "*思考中*\n\n" + reasoning.trim().lines().joinToString("\n") { if (it.isBlank()) ">" else "> $it" }
-        }
+        val markdown get() = text
         fun with(text: String = this.text, reasoning: String = this.reasoning) = Live(text, reasoning, target, after, savedAs, doneAt)
     }
     private var live: Live? = null
+    /** The node or candidate the session's context starts at. */
+    private var contextStart: String? = null
+    /** Each candidate's figures with the record they came from, so a reply being written does not decode them all again. */
+    private val usageCache = HashMap<String, Pair<String?, ReplyUsage?>>()
+    private val callsCache = HashMap<String, Pair<String?, List<CardProcess.Call>>>()
+    private fun callsOf(c: MessageCandidate): List<CardProcess.Call> {
+        if (c.toolCallsJson.isNullOrBlank()) return emptyList()
+        callsCache[c.id]?.takeIf { it.first == c.toolCallsJson }?.let { return it.second }
+        return CardProcess.callsOf(c.toolCallsJson).also { callsCache[c.id] = c.toolCallsJson to it }
+    }
+    private fun usageOf(c: MessageCandidate): ReplyUsage? {
+        usageCache[c.id]?.takeIf { it.first == c.generationMetadataJson }?.let { return it.second }
+        return CardStats.usageOf(c).also { usageCache[c.id] = c.generationMetadataJson to it }
+    }
     /** Sent and not yet saved: the text, and the newest node when it was sent. */
     private var pending: Pair<String, String?>? = null
     /** What was sent with the pending text. */
@@ -139,6 +171,7 @@ class LiveSession(
 
     /** Reads every message again (after a change in the middle, which the watched tail does not see) and shows it. */
     private suspend fun readAll() {
+        contextStart = runCatching { core.getChat(chatId).overrides.contextStartMessageId }.getOrNull()
         nodes = buildList {
             var offset = 0
             while (true) {
@@ -173,6 +206,8 @@ class LiveSession(
                             else -> base
                         }
                     }
+                    // The round written so far is saved with this call: from here it shows as the saved round does.
+                    is StreamEvent.ToolCall -> live = live?.let { Live("", "", it.target, it.after) }
                     is StreamEvent.Done -> {
                         ev.assistantMessageId?.let { finished += it }
                         live = when {
@@ -238,31 +273,70 @@ class LiveSession(
         // A new version is written into a node of its own at the end, moved into the node it is a version of only
         // once it is done: until then everything after that node is the reply being written, not a new card.
         val targetAt = l?.target?.let { t -> nodes.indexOfFirst { it.id == t } } ?: -1
+        val results = HashMap<String, String>()
+        for (n in nodes) n.selected?.takeIf { it.role == ChatRole.tool }?.let { m -> m.toolCallId?.let { results[it] = m.content } }
+        // The rounds of a reply that used tools go on the card of the reply they lead to.
+        val run = ArrayList<ProcessBlock>()
+        val runNodes = ArrayList<String>()
+        val runFiles = ArrayList<AttachmentRef>()
+        var lastRound: MessageNode? = null
+        fun clearRun() { run.clear(); runNodes.clear(); runFiles.clear(); lastRound = null }
+        // Rounds that lead to no reply (stopped, or a call that failed) make a card of their own.
+        fun closeRun() {
+            val last = lastRound ?: return
+            out += StageCard(last.id, last.id, ++number, Suit.CHARACTER, "", 1, 0, live = false, thinking = false, process = run.toList(),
+                runNodes = runNodes.filter { it != last.id }, processOnly = true, attachments = runFiles.toList(),
+                contextStart = contextStart != null && contextStart in runNodes)
+            clearRun()
+        }
         for ((at, node) in nodes.withIndex()) {
             if (targetAt >= 0 && at > targetAt) break
             val m = node.selected ?: continue
+            if (m.role == ChatRole.tool) {
+                if (lastRound != null) { runNodes += node.id; runFiles += m.images + m.attachments }
+                continue
+            }
+            val calls = if (m.role == ChatRole.assistant) callsOf(m) else emptyList()
+            if (calls.isNotEmpty() && node.id != l?.target) {
+                m.reasoningContent?.takeIf { it.isNotBlank() }?.let { run += ProcessBlock.Thought(it) }
+                if (m.content.isNotBlank()) run += ProcessBlock.Said(m.content)
+                calls.forEach { run += ProcessBlock.ToolUse(it.name, it.arguments, results[it.id]) }
+                runNodes += node.id
+                runFiles += m.images + m.attachments
+                lastRound = node
+                continue
+            }
+            if (m.role != ChatRole.assistant) closeRun()
             val suit = suitOf(m.role) ?: continue
             val texts = node.candidates.map { it.content }
             val reasonings = node.candidates.map { it.reasoningContent.orEmpty() }
+            val usages = node.candidates.map(::usageOf)
+            val starts = contextStart != null && (contextStart == node.id || contextStart in runNodes || node.candidates.any { it.id == contextStart })
             if (l != null && l.target == node.id) {
-                out += StageCard(node.id, node.id, ++number, suit, l.markdown, node.candidates.size + 1, node.candidates.size, live = true, thinking = l.thinking, texts = texts + l.markdown, reasonings = reasonings + l.reasoning, candidateIds = node.candidates.map { it.id })
+                out += StageCard(node.id, node.id, ++number, suit, l.markdown, node.candidates.size + 1, node.candidates.size, live = true, thinking = l.thinking, texts = texts + l.markdown, reasonings = reasonings + l.reasoning, usages = usages, contextStart = starts, candidateIds = node.candidates.map { it.id }, process = run.toList(), runNodes = runNodes.toList())
+                clearRun()
                 continue
             }
             // The new reply's node, saved empty when it starts and filled in as it ends: the live card holds its place.
             if (l != null && node.id == slot) {
-                out += StageCard(node.id, node.id, ++number, suit, l.markdown, 1, 0, live = true, thinking = l.thinking, reasonings = listOf(l.reasoning))
+                out += StageCard(node.id, node.id, ++number, suit, l.markdown, 1, 0, live = true, thinking = l.thinking, reasonings = listOf(l.reasoning), process = run.toList(), runNodes = runNodes.toList())
+                clearRun()
                 continue
             }
             // Empty (a reply that failed before a word): no card. A reply stopped while thinking keeps its reasoning.
-            if (m.content.isBlank() && m.reasoningContent.isNullOrBlank() && m.images.isEmpty() && m.attachments.isEmpty()) continue
-            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts, reasonings = reasonings, candidateIds = node.candidates.map { it.id }, attachments = m.images + m.attachments)
+            if (run.isEmpty() && m.content.isBlank() && m.reasoningContent.isNullOrBlank() && m.images.isEmpty() && m.attachments.isEmpty()) continue
+            out += StageCard(node.id, node.id, ++number, suit, m.content, node.candidates.size, node.selectedIndex, live = false, thinking = false, texts = texts, reasonings = reasonings, usages = usages, contextStart = starts, candidateIds = node.candidates.map { it.id }, attachments = runFiles + m.images + m.attachments, process = run.toList(), runNodes = runNodes.toList())
+            clearRun()
         }
+        // The reply being written carries on from its saved rounds; anything else ends them here.
+        val liveAtEnd = l != null && l.target == null && slot == null && pending == null
+        if (!liveAtEnd) closeRun()
         fakeSaved.forEachIndexed { i, (suit, text) ->
             out += StageCard("fake-$i", null, ++number, suit, text, 1, 0, live = false, thinking = false, reasonings = listOf(if (suit == Suit.CHARACTER) FAKE_REASONING.repeat(6) else ""))
         }
         pending?.let { (text, _) -> out += StageCard("pending", null, ++number, Suit.USER, text, 1, 0, live = false, thinking = false, attachments = pendingFiles) }
         if (l != null && l.target == null && slot == null) {
-            out += StageCard("live", null, ++number, Suit.CHARACTER, l.markdown, 1, 0, live = true, thinking = l.thinking, reasonings = listOf(l.reasoning))
+            out += StageCard("live", null, ++number, Suit.CHARACTER, l.markdown, 1, 0, live = true, thinking = l.thinking, reasonings = listOf(l.reasoning), process = run.toList(), runNodes = runNodes.toList())
         }
         _cards.value = out
     }
@@ -274,7 +348,7 @@ class LiveSession(
     private fun slotOf(l: Live): String? {
         val node = nodes.lastOrNull() ?: return null
         val m = node.selected ?: return null
-        if (m.role != ChatRole.assistant || node.id == l.after || node.candidates.any { it.id in finished }) return null
+        if (m.role != ChatRole.assistant || callsOf(m).isNotEmpty() || node.id == l.after || node.candidates.any { it.id in finished }) return null
         if (l.after == null || nodes.none { it.id == l.after }) return node.id.takeIf { m.content.isBlank() }
         return node.id
     }
@@ -362,9 +436,27 @@ class LiveSession(
         readAll()
     }
 
+    /** Replaces the text of user card [index], deletes the cards after it and asks for a reply (feature S16). */
+    suspend fun editAndSend(index: Int, text: String) {
+        val card = saved(index) ?: throw IllegalStateException(BUSY)
+        core.editSelectedAndTruncate(card.nodeId!!, text)
+        readAll()
+        if (!regenerateFrom(index)) throw IllegalStateException(BUSY)
+    }
+
+    /** Makes the session's context start at card [index] (feature S23), or at the beginning. */
+    suspend fun setContextStart(index: Int?) {
+        val node = index?.let { i -> (saved(i) ?: throw IllegalStateException(BUSY)).let { it.runNodes.firstOrNull() ?: it.nodeId } }
+        val chat = core.getChat(chatId)
+        core.saveChat(chat.copy(overrides = chat.overrides.copy(contextStartMessageId = node,
+            contextStartKeepBeforeMessages = chat.overrides.contextStartKeepBeforeMessages.takeIf { node != null })))
+        readAll()
+    }
+
     /** Deletes card [index]'s message, every version of it; the cards after it stay. */
     suspend fun delete(index: Int) {
         val card = saved(index) ?: throw IllegalStateException(BUSY)
+        card.runNodes.forEach { core.deleteMessageNode(it) }
         core.deleteMessageNode(card.nodeId!!)
         readAll()
     }

@@ -6,7 +6,10 @@ import com.simpletavern.app.stage.ledger.FullEditor
 import com.simpletavern.app.stage.ledger.MenuItem
 import com.simpletavern.app.stage.ledger.OptionMenu
 import com.simpletavern.app.stage.pages.CharacterPage
+import com.simpletavern.app.stage.pages.AttachmentCleanPage
 import com.simpletavern.app.stage.pages.PromptInjectionLibraryPage
+import com.simpletavern.app.stage.pages.SessionContextPage
+import com.simpletavern.app.stage.pages.UsagePage
 import com.simpletavern.app.stage.pages.ToolRequestPage
 import com.simpletavern.app.stage.pages.WorkspacePage
 import com.simpletavern.app.stage.pages.ErrorPage
@@ -253,7 +256,8 @@ private sealed interface Page {
     data class Session(val chatId: String) : Page
     data class Error(val text: String) : Page
     /** Card [index] (numbered [number]) of the session being played, being edited from [text]. */
-    data class Edit(val index: Int, val number: Int, val text: String) : Page
+    /** [sendable]: a card of the player's, which can be saved and sent again; [after] cards follow it. */
+    data class Edit(val index: Int, val number: Int, val text: String, val sendable: Boolean, val after: Int) : Page
     /** The model presets, managed outside a session. */
     data object Presets : Page
     data object WorldBooks : Page
@@ -266,6 +270,10 @@ private sealed interface Page {
     data class Files(val title: String, val files: List<AttachmentRef>) : Page
     data object GlobalSearch : Page
     data object HttpLog : Page
+    data class SessionContext(val chatId: String) : Page
+    /** Spending in session [chatId], or everywhere. */
+    data class Usage(val chatId: String?) : Page
+    data object CleanFiles : Page
     data object Injections : Page
     data class Workspace(val chatId: String) : Page
     /** Files sent before, to send with the message being written in session [chatId]. */
@@ -561,8 +569,10 @@ private fun StageScreen(
         }
         menu = Menu("第 ${c.number} 张", sub, buildList {
             if (c.attachments.isNotEmpty()) add(MenuItem("看附件（${c.attachments.size}）") { page = Page.Files("第 ${c.number} 张的附件", c.attachments) })
-            add(MenuItem("编辑", enabled = !busy) { page = Page.Edit(i, c.number, c.markdown) })
-            add(MenuItem("复制正文") { clipboard.setText(AnnotatedString(c.markdown)); info = "已复制第 ${c.number} 张" })
+            if (!c.processOnly) {
+                add(MenuItem("编辑", enabled = !busy) { page = Page.Edit(i, c.number, c.markdown, c.suit == CardPrint.Suit.USER, after) })
+                add(MenuItem("复制正文") { clipboard.setText(AnnotatedString(c.markdown)); info = "已复制第 ${c.number} 张" })
+            }
             if (c.suit != CardPrint.Suit.SYSTEM) add(MenuItem(
                 if (c.suit == CardPrint.Suit.CHARACTER) "从这里重新生成" else "从这里要回复",
                 if (after > 0) "后面的 $after 张牌会先删掉" else null, enabled = !busy,
@@ -573,6 +583,10 @@ private fun StageScreen(
             })
             add(MenuItem("从这里分叉", "新开一局，带上到这张为止的历史", enabled = !busy) {
                 change { val id = p.fork(i); switchTo(id) }
+            })
+            add(MenuItem(if (c.contextStart) "取消上下文起点" else "从这张起算上下文",
+                if (c.contextStart) "前面的牌重新发给模型" else "前面的牌留着，不再发给模型", enabled = !busy) {
+                change { p.setContextStart(if (c.contextStart) null else i) }
             })
             if (c.versions > 1) add(MenuItem("删掉这个版本", danger = true, enabled = !busy, confirm = "确认删掉第 ${c.version + 1} 个版本") {
                 change { p.deleteVersion(i) }
@@ -685,7 +699,7 @@ private fun StageScreen(
                         onTap = { p ->
                             if (renderer.standing && scene?.handHit(p.x, p.y) == true) {
                                 if (playing?.generating?.value == true) playing?.stop() else collect()
-                            }
+                            } else if (renderer.standing) scene?.tapProcess(p.x, p.y)
                         },
                         onDoubleTap = { p -> scene?.let { if (renderer.standing && it.cardHit(p.x, p.y)) it.toggleFull() } },
                     )
@@ -743,29 +757,8 @@ private fun StageScreen(
             if (writing && !play.fake) AttachmentBar(files, copying, onAdd = { pickFile.launch(arrayOf("image/*", "text/*", "application/pdf", "application/json", "*/*")) },
                 onReuse = { session?.id?.let { page = Page.ReuseFiles(it) } },
                 onRemove = { f -> files = files - f }, modifier = Modifier.align(Alignment.BottomStart).navigationBarsPadding().imePadding())
-            // Full-screen reading's text, at the screen's own resolution; and the switch to the card's reasoning.
+            // Full-screen reading's text, at the screen's own resolution.
             FullText(sc.overlay)
-            val hasReasoning by sc.hasReasoning.collectAsState()
-            val reasoning by sc.reasoning.collectAsState()
-            if (full && hasReasoning) {
-                Row(
-                    Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    for ((label, on) in listOf("正文" to false, "思考" to true)) {
-                        val picked = reasoning == on
-                        BasicText(
-                            label,
-                            style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 14.sp, color = if (picked) Color(0xFF15120F) else Color(0xFFE9E1CF)),
-                            modifier = Modifier
-                                .background(if (picked) Color(0xFFC9A354) else Color(0xCC15120F), RoundedCornerShape(18.dp))
-                                .border(1.dp, Color(0x88C9A354), RoundedCornerShape(18.dp))
-                                .clickable { sc.showReasoning(on) }
-                                .padding(horizontal = 18.dp, vertical = 10.dp),
-                        )
-                    }
-                }
-            }
             // The model, at the thumb, once the session stands; hidden while reading full screen or writing over the keyboard.
             var risen by remember(sc) { mutableStateOf(false) }
             LaunchedEffect(sc) { while (!renderer.standing) withFrameNanos { }; risen = true }
@@ -813,9 +806,17 @@ private fun StageScreen(
                     SettingsGo.SEARCH -> Page.GlobalSearch
                     SettingsGo.HTTP_LOG -> Page.HttpLog
                     SettingsGo.INJECTIONS -> Page.Injections
+                    SettingsGo.USAGE -> Page.Usage(null)
+                    SettingsGo.CLEAN_FILES -> Page.CleanFiles
                 }
             }, onClose = { page = null })
             Page.Injections -> PromptInjectionLibraryPage(core, onClose = { page = null })
+            is Page.SessionContext -> SessionContextPage(core, pg.chatId, onClose = {
+                page = Page.Session(pg.chatId)
+                playing?.takeIf { it.chatId == pg.chatId }?.let { p -> change { p.refresh() } }
+            })
+            is Page.Usage -> UsagePage(core, pg.chatId, onClose = { page = pg.chatId?.let { Page.Session(it) } ?: Page.Settings })
+            Page.CleanFiles -> AttachmentCleanPage(core, onClose = { page = Page.Settings })
             is Page.Workspace -> WorkspacePage(core, pg.chatId, onClose = { page = Page.Session(pg.chatId) })
             is Page.ReuseFiles -> ReuseFilesPage(core, pg.chatId, onPick = { f -> files = files + f; page = null }, onClose = { page = null })
             Page.HttpLog -> HttpLogPage(core, onClose = { page = null })
@@ -868,6 +869,8 @@ private fun StageScreen(
                     SessionGo.WorldBooks -> page = Page.SessionBooks(pg.chatId)
                     SessionGo.Memory -> page = Page.Memory(pg.chatId)
                     SessionGo.Workspace -> page = Page.Workspace(pg.chatId)
+                    SessionGo.Context -> page = Page.SessionContext(pg.chatId)
+                    SessionGo.Usage -> page = Page.Usage(pg.chatId)
                     SessionGo.Search -> page = Page.Search(pg.chatId)
                     SessionGo.Cleaned -> playing?.takeIf { it.chatId == pg.chatId }?.let { p -> change { p.refresh() } }
                 }
@@ -877,7 +880,17 @@ private fun StageScreen(
                 page = null
                 val p = playing
                 if (p != null && text != pg.text) change { p.edit(pg.index, text) }
-            }, onClose = { page = null })
+            }, onClose = { page = null },
+                sendLabel = if (pg.sendable) "保存并发送" else null,
+                sendConfirm = if (pg.after > 0) "保存，删掉后面 ${pg.after} 张牌，再要回复？" else null,
+                onSend = { text ->
+                    page = null
+                    val p = playing
+                    if (p != null) {
+                        if (presets.none { it.id == choice?.presetId } && !hasDefault) { panel = true; notice = "先选一个模型" }
+                        else change { p.editAndSend(pg.index, text) }
+                    }
+                })
         }
         // A tool call waiting on the player (X14) comes up over everything, until answered or put away.
         val asking = session?.id

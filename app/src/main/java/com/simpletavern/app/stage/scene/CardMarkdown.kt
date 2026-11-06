@@ -10,6 +10,7 @@ import android.text.TextPaint
 import android.text.style.AlignmentSpan
 import android.text.style.CharacterStyle
 import android.text.style.LeadingMarginSpan
+import android.text.style.LineBackgroundSpan
 import android.text.style.LineHeightSpan
 import android.text.style.MetricAffectingSpan
 import android.text.style.RelativeSizeSpan
@@ -41,6 +42,7 @@ import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.Text
 import org.commonmark.node.ThematicBreak
 import org.commonmark.parser.Parser
+import com.simpletavern.app.stage.session.CardProcess
 
 /**
  * Message Markdown to spans for printing on a card face, matching the desktop renderer's reading of the text
@@ -136,7 +138,27 @@ object CardMarkdown {
             }
         }
 
-        override fun visit(node: FencedCodeBlock) = code(node.literal)
+        override fun visit(node: FencedCodeBlock) {
+            val info = node.info.orEmpty().split(' ')
+            if (info.size == 4 && info[0] == CardProcess.FENCE_INFO) process(info[1], info[2].toIntOrNull() ?: 0, info[3] == "open", node.literal.trimEnd('\n'))
+            else code(node.literal)
+        }
+
+        /** A reply's reasoning or tool call (see [CardProcess]): its title line, and what is in it once open. */
+        private fun process(kind: String, id: Int, open: Boolean, literal: String) {
+            val tool = kind == CardProcess.TOOL
+            val title = literal.substringBefore('\n')
+            val body = literal.substringAfter('\n', "")
+            block(ProcessBox(id, tool, indent / 2, gapPx), RelativeSizeSpan(0.86f), Tint(if (tool) Role.CODE else Role.MUTED)) {
+                inline(Face(CardType.bold)) { out.append(title) }
+                if (open && body.isNotEmpty()) {
+                    out.append('\n')
+                    if (tool) inline(Face(Typeface.MONOSPACE), RelativeSizeSpan(0.9f)) { out.append(body) }
+                    else parser.parse(normalize(body)).accept(this)
+                }
+            }
+        }
+
         override fun visit(node: IndentedCodeBlock) = code(node.literal)
 
         private fun code(literal: String) = block(Rule(indent, Role.CODE, 1.2f), Face(Typeface.MONOSPACE), RelativeSizeSpan(0.82f), Tint(Role.CODE), GapAfter(gapPx)) {
@@ -191,6 +213,47 @@ object CardMarkdown {
             if (end == (text as Spanned).getSpanEnd(this)) { fm.descent += px; fm.bottom += px }
         }
     }
+
+    /**
+     * The box round a reply's reasoning or tool call: a tinted ground and a bar down its left, gold and framed for a
+     * tool call, plain ink for reasoning. Text never holds a colour here either: the tint comes from the ink pass.
+     */
+    class ProcessBox(val id: Int, private val tool: Boolean, private val inset: Int, private val gap: Int) : LeadingMarginSpan, LineBackgroundSpan, LineHeightSpan {
+        private val pad = (gap * 0.45f).toInt()
+
+        override fun getLeadingMargin(first: Boolean) = inset * 2
+        override fun drawLeadingMargin(c: Canvas, p: Paint, x: Int, dir: Int, top: Int, baseline: Int, bottom: Int, text: CharSequence, start: Int, end: Int, first: Boolean, layout: Layout?) {}
+
+        override fun chooseHeight(text: CharSequence, start: Int, end: Int, spanstartv: Int, lineHeight: Int, fm: Paint.FontMetricsInt) {
+            val s = text as Spanned
+            if (start == s.getSpanStart(this)) { fm.ascent -= pad; fm.top -= pad }
+            if (end == s.getSpanEnd(this)) { fm.descent += pad + gap; fm.bottom += pad + gap }
+        }
+
+        override fun drawBackground(c: Canvas, p: Paint, left: Int, right: Int, top: Int, baseline: Int, bottom: Int, text: CharSequence, start: Int, end: Int, lineNumber: Int) {
+            val s = text as Spanned
+            val last = end == s.getSpanEnd(this)
+            val first = start == s.getSpanStart(this)
+            val l = left.toFloat(); val r = right.toFloat(); val t = top.toFloat(); val b = (if (last) bottom - gap else bottom).toFloat()
+            val ink = Ink.current.of(if (tool) Role.FOIL else Role.MUTED)
+            val before = p.color; val style = p.style
+            p.style = Paint.Style.FILL
+            p.color = (ink and 0xFFFFFF) or ((if (tool) 0x2E else 0x1C) shl 24)
+            c.drawRect(l, t, r, b, p)
+            p.color = ink
+            c.drawRect(l, t, l + 3f, b, p)
+            if (tool) {
+                c.drawRect(r - 1.2f, t, r, b, p)
+                if (first) c.drawRect(l, t, r, t + 1.2f, p)
+                if (last) c.drawRect(l, b - 1.2f, r, b, p)
+            }
+            p.color = before; p.style = style
+        }
+    }
+
+    /** The box at [offset] of laid out text, if there is one. */
+    fun processAt(text: CharSequence, offset: Int): ProcessBox? =
+        (text as? Spanned)?.getSpans(offset, offset, ProcessBox::class.java)?.firstOrNull()
 
     /** A list item's marker, hung in the margin of its first line. */
     private class Marker(private val marker: String, private val width: Int) : LeadingMarginSpan {

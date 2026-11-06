@@ -311,6 +311,12 @@ interface AttachmentDao {
     @Query("SELECT * FROM attachments WHERE chatId = :chatId")
     suspend fun forChat(chatId: String): List<AttachmentEntity>
 
+    @Query("SELECT * FROM attachments")
+    suspend fun all(): List<AttachmentEntity>
+
+    @Query("DELETE FROM attachments WHERE id = :id")
+    suspend fun delete(id: String): Int
+
     /** Files sent in sessions, newest first (feature F06). */
     @Query("SELECT * FROM attachments WHERE chatId IS NOT NULL ORDER BY createdAt DESC LIMIT :limit OFFSET :offset")
     suspend fun recent(limit: Int, offset: Int): List<AttachmentEntity>

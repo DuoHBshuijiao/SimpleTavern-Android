@@ -355,6 +355,12 @@
   - `E:\Rikkahub` 的定制改动。
 - 按类别成批接入账簿纸页面，一批一版 APK。作者只需要在对照表上标频率，不用逐个提需求。
 
+#### 进度（M2 第一批）
+
+2026-11-06 做完，包 `build/SimpleTavern-stage-m2a-profile.apk`，说明 `docs/builds/stage-m2a.md`，`gradlew unitTests` 138 个全过。S26 牌下小字（`CardStats`，选择存手机上）、S23 上下文起点（牌的长按菜单 + `SessionContextPage`）、S16 保存并发送（`FullEditor` 的第二个出口，只给用户牌）、S32 本局系统提示、G09 用量（`UsagePage`，不按模型分）、I13 清理附件（`AttachmentCleaner`：id 或路径出现在任何表的任何文字列里就算在用，一天内的不动）。下一批从 G13 和「低」频开始排。
+
+作者加的一条（stage-m2b）：思考和工具调用用方框和正文分开，按发生顺序排在同一张牌上，点开查看。`LiveSession.publish` 把带 tool_calls 的轮次和 tool 消息收成 run，挂到它们引向的回复牌上（`StageCard.process`、`runNodes`），没有回复的 run 单独成牌。方框走 Markdown：`CardProcess.compose` 写成带 `st-process` 信息串的代码块，`CardMarkdown` 画成 `ProcessBox`，所以牌面、条带、全屏都一样；`SessionScene.tapProcess` 从屏幕坐标找到方框，原地重印不退全屏。全屏的「正文 / 思考」切换去掉了。
+
 ### M3 起：逐步换上演出
 
 按使用频率从高到低，把功能的入口从账簿纸换成 scene-spec 里的演出。底层逻辑不动，只换入口和过场：

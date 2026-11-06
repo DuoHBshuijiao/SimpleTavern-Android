@@ -89,6 +89,8 @@ object CardPrint {
     private val BODY_X = BODY.x
     private val BODY_W = BODY.w
     private val BODY_H = BODY.h
+    /** The small print under the body stops short of the index in the bottom-right corner. */
+    private const val HINT_W = 530f
     /** Height of the band at the bottom (and, once scrolled, the top) of the window over which text fades out. */
     const val FADE_BAND = 64f
     /**
@@ -188,7 +190,10 @@ object CardPrint {
             g.restore()
         }
         if (hint != null) {
-            val p = text(ART_INK.of(CardMarkdown.Role.MUTED), 22f, serif).apply { textAlign = Paint.Align.CENTER; letterSpacing = 0.4f }
+            // A long line (a reply's figures) is set smaller, and smaller still if that does not fit.
+            val p = text(ART_INK.of(CardMarkdown.Role.MUTED), if (hint.length > 16) 18f else 22f, serif).apply { textAlign = Paint.Align.CENTER; letterSpacing = 0.4f }
+            val wide = p.measureText(hint)
+            if (wide > HINT_W) p.textSize *= HINT_W / wide
             g.drawText(hint, 384f, 960f, p)
         }
         if (markdown.isNullOrEmpty()) return art
@@ -229,6 +234,14 @@ object CardPrint {
      */
     class Strip(val bitmap: Bitmap, val height: Float, val window: Window, private val size: Float, private val layout: StaticLayout) {
         val overflows get() = height > window.h
+
+        /** The id of the box (a reply's reasoning or tool call) [y] preview units down the strip, if one is there. */
+        fun processAt(y: Float): Int? = synchronized(layout) {
+            val at = y / size
+            if (at < 0f || at >= layout.height) return null
+            val line = layout.getLineForVertical(at.toInt())
+            CardMarkdown.processAt(layout.text, layout.getLineStart(line))?.id
+        }
         private val maxScroll get() = (height - window.h).coerceAtLeast(0f)
 
         /** Draws the body on [c] (any thread) as the strip has it, at [pxPerUnit] screen pixels a preview unit, in [ink]. */

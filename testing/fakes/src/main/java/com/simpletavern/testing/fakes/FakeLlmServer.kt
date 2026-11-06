@@ -138,6 +138,11 @@ class FakeLlmServer(
             out.flush()
         }
         send(JSONObject().put("role", "assistant"))
+        val think = mode != Mode.FAST && req.optString("reasoning_effort") != "none"
+        if (think) for (i in REASONING.indices step step) {
+            send(JSONObject().put("reasoning_content", REASONING.substring(i, minOf(i + step, REASONING.length))))
+            if (pause > 0) Thread.sleep(pause)
+        }
         val call = if (mode == Mode.TOOL) toolCall(req) else null
         if (call != null) {
             val (name, arguments) = call
@@ -148,11 +153,6 @@ class FakeLlmServer(
             out.write(("data: $tail\n\ndata: [DONE]\n\n").toByteArray(Charsets.UTF_8))
             out.flush()
             return
-        }
-        val think = mode != Mode.FAST && mode != Mode.TOOL && req.optString("reasoning_effort") != "none"
-        if (think) for (i in REASONING.indices step step) {
-            send(JSONObject().put("reasoning_content", REASONING.substring(i, minOf(i + step, REASONING.length))))
-            if (pause > 0) Thread.sleep(pause)
         }
         val said = toolResult(req)?.let { "（第 $n 次回复）工具返回：${it.take(80)}\n\n" + REPLY } ?: reply
         val end = if (mode == Mode.CUT) said.length / 2 else said.length

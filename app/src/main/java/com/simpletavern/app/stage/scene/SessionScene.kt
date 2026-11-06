@@ -6,6 +6,7 @@ import com.google.android.filament.Engine
 import com.google.android.filament.LightManager
 import com.google.android.filament.Scene
 import com.google.android.filament.TextureSampler
+import com.simpletavern.app.stage.session.CardStats
 import com.simpletavern.app.stage.session.StageCard
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -180,20 +181,26 @@ class SessionScene(
         return FaceOrder(c.number, c.suit, faceText(i, v), if (writtenNow(i, v)) Float.MAX_VALUE else readTo[i] ?: 0f, hintOf(i, v))
     }
 
-    /** Small print under a card's window: how long its reasoning is and where to read it, or that it is thinking. */
+    /** Small print under a card's window: where its context starts, its files and a reply's figures, or that it is thinking. */
     private fun hintOf(k: Int, v: Int): String? {
         val c = cards.getOrNull(k) ?: return null
         if (writtenNow(k, v)) return if (c.thinking) "思考中" else null
+        // Reading full screen the card shows bare paper, and a long line would stick out past it.
+        if (wantFull && k == textCard) return null
         if (canRetry(k)) return RETRY_HINT
-        val r = reasoningOf(k, v)
+        val figures = if (c.suit == CardPrint.Suit.CHARACTER) CardStats.line(c.usages.getOrNull(v), reasoningOf(k, v), c.texts.getOrNull(v).orEmpty()) else null
         // Files belong to the version showing; another version's are not known here.
         val files = if (v == c.version) c.attachments.size else 0
-        return when {
-            files > 0 && r.isNotBlank() -> "附件 $files 个 · 思考 ${r.length} 字"
-            files > 0 -> "附件 $files 个 · 长按查看"
-            r.isNotBlank() -> "思考 ${r.length} 字 · 双击全屏查看"
-            else -> null
-        }
+        val parts = listOfNotNull(
+            "上下文从这里起".takeIf { c.contextStart },
+            when {
+                files > 0 && figures == null && !c.contextStart -> "附件 $files 个 · 长按查看"
+                files > 0 -> "附件 $files 个"
+                else -> null
+            },
+            figures,
+        )
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
     }
 
     /** The reasoning of version [v] of card [k] (blank when there was none). */
@@ -214,19 +221,17 @@ class SessionScene(
     /** The text of version [v] of card [k]; null for a new version not begun. */
     private fun textOf(k: Int, v: Int): String? {
         val c = cards.getOrNull(k) ?: return null
-        return if (v == c.version) c.markdown else c.texts.getOrNull(v)
+        return c.display(v, opened[c.number].orEmpty())
     }
 
     /**
-     * What the face of version [v] of card [k] prints: its text, or [THINKING] before a reply has any, or
-     * [ONLY_THOUGHT] for a reply stopped while it was thinking.
+     * What the face of version [v] of card [k] prints: its text, or [THINKING] before a reply has any.
      */
     private fun faceText(k: Int, v: Int): String {
         val t = textOf(k, v) ?: return THINKING
         return when {
             t.isNotBlank() -> t
             writtenNow(k, v) -> THINKING
-            reasoningOf(k, v).isNotBlank() -> ONLY_THOUGHT
             v == cards[k].version && cards[k].attachments.isNotEmpty() -> "*（${cards[k].attachments.size} 个附件）*"
             else -> t
         }
@@ -283,7 +288,7 @@ class SessionScene(
     // The input card's draft is a strip too, so it shows the moment the text field leaves it.
     private val stripPainter = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "stage-strip") }
     private enum class Kind { NORMAL, FULL, DRAFT }
-    private class Painted(val index: Int, val stamp: Int, val kind: Kind, val strip: CardPrint.Strip, val reasoning: Boolean = false)
+    private class Painted(val index: Int, val stamp: Int, val kind: Kind, val strip: CardPrint.Strip)
     private val stripDone = java.util.concurrent.ConcurrentLinkedQueue<Painted>()
     @Volatile private var textCard = -1
     private var textStamp = 0
@@ -318,23 +323,29 @@ class SessionScene(
     val fullScreen: StateFlow<Boolean> = _fullScreen
     /** Full-screen text as the foreground draws it at the screen's own resolution. */
     val overlay = FullOverlay()
-    /** Full-screen reading shows the card's reasoning instead of its text. */
-    private var reasoningOn = false
-    private val _reasoning = MutableStateFlow(false)
-    /** Whether full-screen reading shows the reasoning (for the foreground's switch). */
-    val reasoning: StateFlow<Boolean> = _reasoning
-    private val _hasReasoning = MutableStateFlow(false)
-    /** Whether the card being read has reasoning to show. */
-    val hasReasoning: StateFlow<Boolean> = _hasReasoning
+    /** Which boxes (a reply's reasoning and tool calls) are open, per card number. */
+    private val opened = HashMap<Int, Set<Int>>()
 
-    /** Full screen: shows the card's reasoning ([on]) or its text again, from the top. */
-    fun showReasoning(on: Boolean) {
-        if (!wantFull || on == reasoningOn || textCard < 0) return
-        if (on && reasoningOf(textCard, shownVersion(textCard)).isBlank()) return
-        reasoningOn = on
-        _reasoning.value = on
+    /**
+     * A tap at ([x], [y]) on the text being read: opens or shuts the box there, reprinting the text where it is.
+     * False if there is no box there.
+     */
+    fun tapProcess(x: Float, y: Float): Boolean {
+        if (dragging || arrive < 1f || textCard < 0 || scrolling) return false
+        val layer = (if (wantFull) fullText else normal) ?: return false
+        val window = if (wantFull) CardPrint.FULL else CardPrint.BODY
+        val top = sy(window.v0); val bottom = sy(window.v1)
+        if (y !in top..bottom || x !in sx(window.u0)..sx(window.u1)) return false
+        val id = layer.strip.processAt((y - top) / (bottom - top) * window.h + layer.scroll) ?: return false
+        val c = cards.getOrNull(textCard) ?: return false
+        val now = opened[c.number].orEmpty()
+        opened[c.number] = if (id in now) now - id else now + id
+        normal?.let { readTo[textCard] = it.scroll }
         scrollVelocity = 0f
-        paintStrip(textCard, Kind.FULL)
+        textStamp = textStampOf(textCard)
+        paintStrip(textCard, Kind.NORMAL)
+        if (wantFull) paintStrip(textCard, Kind.FULL)
+        return true
     }
 
     // Writing: where the text field goes, and the keyboard.
@@ -557,9 +568,7 @@ class SessionScene(
         _fullScreen.value = false
         scrollVelocity = 0f
         val f = fullText; val n = normal
-        if (f != null && n != null && !reasoningOn) n.scroll = n.strip.scrollLike(f.strip, f.scroll)
-        reasoningOn = false
-        _reasoning.value = false
+        if (f != null && n != null) n.scroll = n.strip.scrollLike(f.strip, f.scroll)
     }
 
     // --- versions --------------------------------------------------------------------------------------------
@@ -729,13 +738,17 @@ class SessionScene(
             val layer = TextLayer(uploadTexture(engine, p.strip.bitmap, srgb = true), p.strip.height, p.strip.window, p.strip)
             p.strip.bitmap.recycle()
             if (p.kind == Kind.FULL) {
-                if (p.reasoning != reasoningOn) { engine.destroyTexture(layer.texture); continue }
-                fullText?.let { old -> for (b in bodies) b.showText(null, null, 0f, blank, sampler); engine.destroyTexture(old.texture) }
+                val before = fullText
+                before?.let { old -> for (b in bodies) b.showText(null, null, 0f, blank, sampler); engine.destroyTexture(old.texture) }
                 fullText = layer
-                if (!p.reasoning) normal?.let { n -> layer.scroll = layer.strip.scrollLike(n.strip, n.scroll) }
+                // Reprinted (a box opened or shut): the text above it did not move, so it stays where it was read to.
+                if (before != null) layer.scroll = before.scroll.coerceIn(0f, layer.maxScroll)
+                else normal?.let { n -> layer.scroll = layer.strip.scrollLike(n.strip, n.scroll) }
             } else {
+                val before = normal
+                before?.let { old -> for (b in bodies) b.showText(null, null, 0f, blank, sampler); engine.destroyTexture(old.texture) }
                 normal = layer
-                layer.scroll = (readTo[p.index] ?: 0f).coerceIn(0f, layer.maxScroll)
+                layer.scroll = (before?.scroll ?: readTo[p.index] ?: 0f).coerceIn(0f, layer.maxScroll)
             }
         }
         if (!inputOn && draftLayer != null) {
@@ -776,11 +789,10 @@ class SessionScene(
         val window = if (kind == Kind.FULL) CardPrint.FULL else CardPrint.BODY
         // Full screen shows the card at about the screen's pixel density, so its strip is printed that fine.
         val px = if (kind == Kind.FULL) heightPx / 1072f * FULL_FILL else 1024f / 768f
-        val thoughts = kind == Kind.FULL && reasoningOn
-        val markdown = if (thoughts) reasoningOf(k, shownVersion(k)) else textOf(k, shownVersion(k)).orEmpty()
+        val markdown = textOf(k, shownVersion(k)).orEmpty()
         val stamp = textStamp
         stripPainter.execute {
-            if (!closed && textCard == k) stripDone.add(Painted(k, stamp, kind, CardPrint.bodyStrip(markdown, window, px, if (kind == Kind.FULL) CardPrint.FULL_LINE else CardPrint.BODY.w), thoughts))
+            if (!closed && textCard == k) stripDone.add(Painted(k, stamp, kind, CardPrint.bodyStrip(markdown, window, px, if (kind == Kind.FULL) CardPrint.FULL_LINE else CardPrint.BODY.w)))
         }
     }
 
@@ -805,7 +817,6 @@ class SessionScene(
         normal = null; fullText = null
         normalAsked = false; fullAsked = false
         if (same) { wantFull = false; _fullScreen.value = false }
-        reasoningOn = false; _reasoning.value = false
         textCard = k
         textStamp = textStampOf(k)
         scrollVelocity = 0f; scrolling = false
@@ -886,8 +897,6 @@ class SessionScene(
         val over = ft != null && wantFull && f > 0.995f && frozenFull == null
         overlay.update(over, ft?.strip, sx(CardPrint.FULL.u0), sy(CardPrint.FULL.v0), sx(CardPrint.FULL.u1), sy(CardPrint.FULL.v1), cardPx() / 1072f, ft?.scroll ?: 0f, ft?.height ?: 0f)
         val mix = if (over) 2f else Motion.smooth(0.1f, 0.65f, f)
-        val has = textCard >= 0 && reasoningOf(textCard, shownVersion(textCard)).isNotBlank()
-        if (_hasReasoning.value != has) _hasReasoning.value = has
         val lo = (k - WINDOW).coerceAtLeast(0)
         val hi = (k + WINDOW + 1).coerceAtMost(n - 1)
         arriveLo = lo; arriveHi = hi
@@ -1311,7 +1320,6 @@ class SessionScene(
         private const val DEG = 180f / PI.toFloat()
         /** What a reply shows before its first words, and the line under the input card's window. */
         private const val THINKING = "*……*"
-        private const val ONLY_THOUGHT = "*（停在了思考里，还没写正文）*"
         private const val INPUT_HINT = "写好后上滑出牌"
         private const val RETRY_HINT = "没有回复 · 左滑重新请求"
 

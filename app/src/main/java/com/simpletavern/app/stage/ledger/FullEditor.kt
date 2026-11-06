@@ -37,7 +37,9 @@ import androidx.compose.ui.unit.dp
  * match. [onDone] gets the text when saved; closing with changes asks first, as every ledger page does.
  */
 @Composable
-fun FullEditor(title: String, initial: String, onDone: (String) -> Unit, onClose: () -> Unit, saveLabel: String = "保存") {
+fun FullEditor(title: String, initial: String, onDone: (String) -> Unit, onClose: () -> Unit, saveLabel: String = "保存",
+    sendLabel: String? = null, sendConfirm: String? = null, onSend: (String) -> Unit = {}) {
+    var confirming by remember { mutableStateOf(false) }
     var value by remember { mutableStateOf(TextFieldValue(initial, TextRange(initial.length))) }
     var finding by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -70,8 +72,20 @@ fun FullEditor(title: String, initial: String, onDone: (String) -> Unit, onClose
                     BasicText("${value.text.length} 字", style = Ledger.note)
                 }
                 BasicText("查找", style = Ledger.action.copy(color = if (finding) Ledger.ink else Ledger.muted), modifier = Modifier.clickable { finding = !finding }.padding(8.dp))
+                sendLabel?.let { label ->
+                    BasicText(label, style = Ledger.action.copy(color = Ledger.ink), modifier = Modifier.clickable {
+                        if (sendConfirm != null) confirming = true else onSend(value.text)
+                    }.padding(8.dp))
+                }
                 BasicText(saveLabel, style = Ledger.action.copy(color = Ledger.ink), modifier = Modifier.clickable { onDone(value.text) }.padding(8.dp))
                 BasicText("合上", style = Ledger.action, modifier = Modifier.clickable { close() }.padding(8.dp))
+            }
+            if (confirming) {
+                LedgerNote(sendConfirm.orEmpty())
+                LedgerButtons {
+                    LedgerButton(sendLabel.orEmpty(), danger = true) { confirming = false; onSend(value.text) }
+                    LedgerButton("接着写") { confirming = false }
+                }
             }
             if (asking) {
                 LedgerNote("还没保存。")
