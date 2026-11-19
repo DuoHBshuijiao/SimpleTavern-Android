@@ -287,6 +287,7 @@ class UsageStore(private val db: AppDatabase) {
         var through: Long? = null
         var events = 0L; var unknownInput = 0L; var unknownOutput = 0L; var unknownCost = 0L; var invalid = 0L; var invalidTime = 0L
         var input = BigInteger.ZERO; var output = BigInteger.ZERO; var read = BigInteger.ZERO; var write = BigInteger.ZERO
+        var fullInput = BigInteger.ZERO
         var unknownRead = 0L; var unknownWrite = 0L
         var searchEvents = 0L; var unknownCredits = 0L
         val credits = sortedMapOf<String, BigDecimal>()
@@ -322,7 +323,11 @@ class UsageStore(private val db: AppDatabase) {
                 val status = e.context?.status?.takeIf { it in setOf("prepared", "running", "completed", "succeeded", "failed", "stopped", "interrupted", "cancelled") } ?: "unknown"
                 statuses[status] = (statuses[status] ?: 0) + 1
                 if (e.kind == "llm") {
-                    count(e.usage?.inputTokens)?.let { input += it } ?: run { unknownInput++ }
+                    count(e.usage?.inputTokens)?.let { input += it; fullInput += it } ?: run { unknownInput++ }
+                    if (e.usage?.inputTokensIncludeCache == false) {
+                        count(e.usage?.cacheReadInputTokens)?.let { fullInput += it }
+                        count(e.usage?.cacheWriteInputTokens)?.let { fullInput += it }
+                    }
                     count(e.usage?.outputTokens)?.let { output += it } ?: run { unknownOutput++ }
                     count(e.usage?.cacheReadInputTokens)?.let { read += it } ?: run { unknownRead++ }
                     count(e.usage?.cacheWriteInputTokens)?.let { write += it } ?: run { unknownWrite++ }
@@ -398,7 +403,7 @@ class UsageStore(private val db: AppDatabase) {
                 cacheQuotes.map { (currency, quote) -> GeminiCacheQuoteTotal(currency, PricingEngine.money(quote.creation),
                     PricingEngine.money(quote.storage), quote.creationCount, quote.storageCount) },
                 unknownCacheCreationQuote, unknownCacheStorageQuote, cacheListings, listedResources.toString(), unknownListings,
-                voiceDesignEvents, voiceDesignInput.toString(), voiceCloneEvents, voiceCloneInput.toString())
+                voiceDesignEvents, voiceDesignInput.toString(), voiceCloneEvents, voiceCloneInput.toString()).copy(fullInputTokens = fullInput.toString())
     }
 
     companion object {

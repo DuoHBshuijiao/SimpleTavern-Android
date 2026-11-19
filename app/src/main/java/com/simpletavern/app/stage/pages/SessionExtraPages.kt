@@ -149,6 +149,7 @@ fun UsagePage(core: SimpleTavernCore, chatId: String?, onClose: () -> Unit) {
         LedgerRow("请求 ${s.eventCount} 次")
         LedgerRow("输入 ${s.reportedInputTokens} token", "缓存读 ${s.cacheReadInputTokens}，缓存写 ${s.cacheWriteInputTokens}")
         LedgerRow("输出 ${s.reportedOutputTokens} token")
+        UsageWords.cacheRate(s)?.let { LedgerRow("缓存命中 $it", "缓存读占全部输入的比例") }
         if (s.searchEventCount > 0) LedgerRow("搜索 ${s.searchEventCount} 次")
         if (s.speechEventCount > 0) LedgerRow("语音 ${s.speechEventCount} 次", "${s.speechInputCharacters} 字")
         LedgerSection("费用")
@@ -162,6 +163,13 @@ fun UsagePage(core: SimpleTavernCore, chatId: String?, onClose: () -> Unit) {
 }
 
 object UsageWords {
+    /** The share of all input read from the cache; null with no input to speak of. */
+    fun cacheRate(s: UsageSummary): String? {
+        val all = s.fullInputTokens.toBigDecimalOrNull()?.takeIf { it.signum() > 0 } ?: return null
+        val read = s.cacheReadInputTokens.toBigDecimalOrNull() ?: return null
+        return "%.1f%%".format(read.toDouble() / all.toDouble() * 100)
+    }
+
     val ranges = listOf("today" to "今天", "7" to "7 天", "30" to "30 天", "all" to "全部")
 
     fun since(range: String, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): String? = when (range) {

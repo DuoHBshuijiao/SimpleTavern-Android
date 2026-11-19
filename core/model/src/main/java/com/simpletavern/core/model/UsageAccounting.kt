@@ -127,4 +127,6 @@ data class UsageSummary(
     val voiceDesignInputCharacters: String = "0",
     val voiceCloneEventCount: Long = 0,
     val voiceCloneInputCharacters: String = "0",
+    /** All input, cached or not: providers differ on whether [reportedInputTokens] counts the cache. */
+    val fullInputTokens: String = "0",
 )
