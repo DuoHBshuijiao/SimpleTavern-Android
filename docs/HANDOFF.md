@@ -90,8 +90,9 @@
 | M1c 前一半 | 回传思考、全局搜索、附件复用、清理会话、导出与导入一局、HTTP 日志 | 真机全部正常（作者 2026-11-04；说明 [builds/stage-m1c1.md](builds/stage-m1c1.md)） | 667529e |
 | M1c 后一半 | 情景记忆（一局挂一个情景，旧记忆一局一个情景）、提示词注入库、角色的工具开关与每局工作区、审批与提问页、附件复用改引用、假模型 fake-tool | 待真机验收（`build/SimpleTavern-stage-m1c2-profile.apk`，说明 [builds/stage-m1c2.md](builds/stage-m1c2.md)）；模拟器上看过除工作区外的页面 | 667529e |
 | M1c 修正 | 角色卡的工具对 RikkaHub 导入的角色也生效（`AssistantToolSession.plus` 合并）；工作区页说明模型能不能用，挂工作区时自动打开开关；HTTP 日志把流式返回拼成完整响应（`StreamedResponse`） | 待真机验收（`build/SimpleTavern-stage-m1c4-profile.apk`，说明 [builds/stage-m1c4.md](builds/stage-m1c4.md)、[builds/stage-m1c3.md](builds/stage-m1c3.md)） | ae2efd6 |
-| M2 第一批 | 牌下小字（`session/CardStats.kt`）、上下文起点、保存并发送、本局系统提示、用量（`pages/SessionExtraPages.kt`）、清理附件（`core/api/AttachmentCleaner.kt`） | 待真机验收（`build/SimpleTavern-stage-m2a-profile.apk`，说明 [builds/stage-m2a.md](builds/stage-m2a.md)） | 未提交 |
-| 思考和工具方框 | 一次回复的思考、工具调用按顺序排在一张牌上，方框点开查看（`session/CardProcess.kt`、`CardMarkdown.ProcessBox`、`LiveSession.publish` 的 run、`SessionScene.tapProcess`） | 待真机验收（`build/SimpleTavern-stage-m2b-profile.apk`，说明 [builds/stage-m2b.md](builds/stage-m2b.md)） | 未提交 |
+| M2 第一批 | 牌下小字（`session/CardStats.kt`）、上下文起点、保存并发送、本局系统提示、用量（`pages/SessionExtraPages.kt`）、清理附件（`core/api/AttachmentCleaner.kt`） | 待真机验收（`build/SimpleTavern-stage-m2a-profile.apk`，说明 [builds/stage-m2a.md](builds/stage-m2a.md)） | 06ebcf9 |
+| 思考和工具方框 | 一次回复的思考、工具调用按顺序排在一张牌上，方框点开查看（`session/CardProcess.kt`、`CardMarkdown.ProcessBox`、`LiveSession.publish` 的 run、`SessionScene.tapProcess`） | 待真机验收（`build/SimpleTavern-stage-m2b-profile.apk`，说明 [builds/stage-m2b.md](builds/stage-m2b.md)） | 06ebcf9 |
+| M2 第二批 | 新局继承模型、上下文总长、缓存命中率、追加消息、快捷消息、导入角色卡、世界书条目编辑、通知、请求头、挑几条导出（`pages/MessagePages.kt`） | 待真机验收（`build/SimpleTavern-stage-m2c-profile.apk`，说明 [builds/stage-m2c.md](builds/stage-m2c.md)） | 未提交 |
 
 stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的修正：
 - 牌组升到离地 55 cm，会话就站在那里。进场 3.4 秒，收牌 2.6 秒。

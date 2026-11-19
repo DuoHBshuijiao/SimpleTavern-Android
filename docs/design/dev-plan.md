@@ -361,6 +361,10 @@
 
 作者加的一条（stage-m2b）：思考和工具调用用方框和正文分开，按发生顺序排在同一张牌上，点开查看。`LiveSession.publish` 把带 tool_calls 的轮次和 tool 消息收成 run，挂到它们引向的回复牌上（`StageCard.process`、`runNodes`），没有回复的 run 单独成牌。方框走 Markdown：`CardProcess.compose` 写成带 `st-process` 信息串的代码块，`CardMarkdown` 画成 `ProcessBox`，所以牌面、条带、全屏都一样；`SessionScene.tapProcess` 从屏幕坐标找到方框，原地重印不退全屏。全屏的「正文 / 思考」切换去掉了。
 
+#### 进度（M2 第二批）
+
+2026-11-06 做完，包 `build/SimpleTavern-stage-m2c-profile.apk`，说明 `docs/builds/stage-m2c.md`，`gradlew unitTests` 157 个全过。M12（`createChat` 继承角色上一局的预设和参数）、S31（`context_size` 预选）、S27（`UsageSummary.fullInputTokens`）、S24、S38（source blob `quick-messages`）、I05、W04、G13、M08（只做请求头）、I10。没做 C05、C06、W03、`maxTokenField`，原因见说明。
+
 ### M3 起：逐步换上演出
 
 按使用频率从高到低，把功能的入口从账簿纸换成 scene-spec 里的演出。底层逻辑不动，只换入口和过场：

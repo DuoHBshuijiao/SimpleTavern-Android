@@ -60,21 +60,21 @@
 | S21 | 分叉血缘：跳回源会话、查看某条消息的子分叉 | 会话 | 有（`forkLineage`） | 没有 |  | 不用 | 桌面顶部横幅和消息上的分叉数 |
 | S22 | 创建分支：完整复制整个会话 | 会话 | 有（`branchChat`） | 没有 |  | 高 | 和 S20 不同：带全部历史、记忆、MVU 快照 |
 | S23 | 手动锚点截断（上下文起点 + 向前保留 N 条） | 上下文 | 有（`saveChat` 的 `contextStartMessageId`、`contextStartKeepBeforeMessages`） | 有（牌的长按菜单；本局 → 系统提示和上下文） | §13（封存的牌捆） | 中 | 作者的主要上下文管理方式（HANDOFF §2）作者：现在又在rikkahub上面习惯古法管理了，还是加上吧 |
-| S24 | 手工追加一条消息（不生成） | 消息 | 有（`appendMessage`） | 没有 |  | 低 | 桌面没有单独入口 |
+| S24 | 手工追加一条消息（不生成） | 消息 | 有（`appendMessage`） | 有（本局 → 追加一条消息） |  | 低 | 桌面没有单独入口 |
 | S25 | 回到最新 | 消息 | 前端 | 牌桌已有（上滑把翻开的牌盖回） | §9 | 高 |  |
 | S26 | 消息上的缓存读 / 写、Fast 未生效标记 | 消息 | 有（候选的 usage / 生成元数据） | 有（牌下小字，设置里选） |  | 中 | 作者：便于对API消费心里有数。作者（2026-11-03）：牌下方用更小的字写思考 token、正文 token、整体 token，括号里是已缓存 token，再加 tps；默认不全显示，哪几项显示可以选；按字数还是按 token 统计也可以选，只影响显示。优先级不高（M2）。 |
-| S27 | 缓存命中率（全会话汇总） | 用量 | 有（`usageSummary`） | 没有 |  | 低 | 有意只做汇总（HANDOFF §10）作者：偶尔看，不刚需 |
+| S27 | 缓存命中率（全会话汇总） | 用量 | 有（`usageSummary`） | 有（用量页） |  | 低 | 有意只做汇总（HANDOFF §10）作者：偶尔看，不刚需 |
 | S28 | 本局模型：换预设和模型 | 模型 | 有（`saveChat` 的 `presetId`、`paramsJson.model`） | 牌桌已有（模型面板）；旧前端有（选预设） |  | 高 |  |
 | S29 | 本局思考深度 | 模型 | 有（`paramsJson.reasoning_effort`） | 牌桌已有（模型面板） |  | 高 |  |
 | S30 | Fast 模式（约 2 倍计费） | 模型 | 有（参数 `speed` / `service_tier`） | 没有 |  | 低 | 桌面模型面板里有。作者：能接受这个参数的模型很少 |
-| S31 | 会话生成参数：温度、top_p、最大输出、上下文长度、条数上限 | 会话设置 | 有（`saveChat` 的 `paramsJson`、`contextMessageLimit`） | 没有 | §15 | 低 | 作者：现在仅需要上下文总长了，而且给128，256，512，1M预选项就好。理由是越来越多的思考模型不再支持这些参数的传入。 |
+| S31 | 会话生成参数：温度、top_p、最大输出、上下文长度、条数上限 | 会话设置 | 有（`saveChat` 的 `paramsJson`、`contextMessageLimit`） | 有（只做上下文总长预选） | §15 | 低 | 作者：现在仅需要上下文总长了，而且给128，256，512，1M预选项就好。理由是越来越多的思考模型不再支持这些参数的传入。 |
 | S32 | 会话系统提示（追加 / 覆盖全局） | 会话设置 | 有（`overrides.prompt`、`sessionSystemPromptMode`） | 有（本局 → 系统提示和上下文） | §15 | 中 | 作者：有时有特殊要求，但是用的少 |
 | S33 | 纯 AI 模式 | 会话设置 | 有（`overrides.pureAiMode`、`createChat(pureAiMode)`） | 没有 |  | 低 | 作者：暂时不需要 |
 | S34 | 群聊：新建、群设置、成员设置（概率、延迟、成员模型） | 群聊 | 有（`createChat(isGroup, memberIds)`、`ChatSession.memberSettings`） | 没有 |  | 不用 | [暂不露出]；`LiveSession` 已按群聊写好但没跑过。作者：最近不用群聊 |
 | S35 | 群聊：暂停 / 继续轮次、让某个成员插话 | 群聊 | 有（`startGroupGeneration`、`startGeneration(interjectCharacterId)`、`stopTask`） | 没有 |  | 不用 | [暂不露出] |
 | S36 | 单聊复制成群聊 | 群聊 | 有（`promoteChatToGroup`） | 没有 |  | 不用 | [暂不露出] |
 | S37 | 写作辅助：帮我写、润色并扩写草稿 | 输入 | 无 | 没有 |  | 低 | 桌面输入区有。作者：我的写作水平提高了，这个功能有依赖性，先不要加 |
-| S38 | 快捷消息 | 输入 | 无 | 没有 | §15（拓展） | 低 | rikkahub 上游功能，作者加过长按编辑（R-08）作者：只解决一个场景：需要添加新角色信息，但不能使用提示词注入破坏缓存 |
+| S38 | 快捷消息 | 输入 | 无 | 有（设置和写消息时） | §15（拓展） | 低 | rikkahub 上游功能，作者加过长按编辑（R-08）作者：只解决一个场景：需要添加新角色信息，但不能使用提示词注入破坏缓存 |
 | S39 | 长消息全屏编辑、编辑框内查找 | 输入 | 前端 | 没有（牌桌输入牌只有普通输入框） |  | 高 | R-11 |
 | S40 | 离开会话 / 切后台时继续生成 | 消息 | 有（前台服务，`observeActiveTasks`） | 牌桌已有（后端自带通知） |  | 高 | rikkahub 另有悬浮窗进度。作者：轻度ADHD |
 
@@ -114,11 +114,11 @@
 | M05 | 从 API 拉模型列表、预设里增删多个模型 | 预设 | 有（`listProviderModels`） | 牌桌已有（模型面板） |  | 高 |  |
 | M06 | 复制预设 | 预设 | 前端（`savePreset` 存新 ID） | 没有 |  | 高 |  |
 | M07 | 供应商目录：名称下拉、按供应商分组搜索 | 预设 | 有（`getProviderCatalog`、`getModelCatalog`） | 没有 |  | 高 |  |
-| M08 | 高级连接字段（自定义头、`maxTokenField` 等） | 预设 | 有（预设 `configJson`） | 没有 |  | 低 | 作者：少用，一般习惯软件开发的时候设定了全局session头或者Xtitle或者各种各样的标记。但某些供应商可能需要特殊的头来实现稳定的缓存命中 |
+| M08 | 高级连接字段（自定义头、`maxTokenField` 等） | 预设 | 有（预设 `configJson`） | 部分（预设的请求头） |  | 低 | 作者：少用，一般习惯软件开发的时候设定了全局session头或者Xtitle或者各种各样的标记。但某些供应商可能需要特殊的头来实现稳定的缓存命中 |
 | M09 | Prompt 缓存设置：缓存模式、断点、显式缓存标记；缓存教学 | 预设 | 有（预设 `configJson`） | 没有 |  | 低 | 教学是桌面多步弹窗。作者：我自己知道各个厂商缓存原理和策略，后续慢慢添加 |
 | M10 | 回传思考内容（`reasoning_content`） | 预设 | 无（安卓后端发 OpenAI 兼容请求时不带 `reasoning_content`；2026-11-03 核对） | 没有 |  | 高 | DeepSeek 带工具时必须开。挪到 M1c，先补后端 |
 | M11 | 解析预览：看实际会用的协议、地址、模型能力 | 预设 | 有（`previewProvider`、`getModelCapabilities`） | 没有 |  | 不用 | 作者：我有点忘了。（看过解释后）没有必要，协议、地址、模型都是自己亲手选填的。 |
-| M12 | 全局默认连接（不走预设时的 URL / key / 模型） | 预设 | 有（`AppSettings.llm`） | 没有 |  | 低 | 牌桌只按预设选。作者：习惯了rikkahub那种，同角色内新建会话时默认继承已选模型和提示词注入等设置的方法 |
+| M12 | 全局默认连接（不走预设时的 URL / key / 模型） | 预设 | 有（`AppSettings.llm`） | 有（新局继承角色上一局的模型） |  | 低 | 牌桌只按预设选。作者：习惯了rikkahub那种，同角色内新建会话时默认继承已选模型和提示词注入等设置的方法 |
 | M13 | OAuth / 订阅登录（设备码、浏览器回调）、订阅用量 | 预设 | 有（`startProviderDeviceLogin`、`startProviderBrowserLogin`、`getProviderSubscriptionUsage` 等） | 没有 |  | 中 | [暂不露出]。作者：第一版不接，后面接进来测试登录和response接口响应这些 |
 | M14 | Vertex / Bedrock 凭据 | 预设 | 有（`configureGoogleVertexPreset`、`setBedrockAwsCredentials`） | 没有 |  | 高 | 作者：现在就在用vertex服务账号。用的是json密钥形式 |
 | M15 | 模型定价规则、成本目录 | 用量 | 有（`getPricingRules`、`installModelPricingCatalog`） | 没有 |  | 低 | 桌面也没有设置页入口。作者：属于大后期维护内容 |
@@ -130,7 +130,7 @@
 | W01 | 世界书列表 | 世界书 | 有（`observeWorldBooks`） | 没有 | §14、§15 | 高 | 世界书只在账簿纸上管理，不上牌桌 |
 | W02 | 导入世界书文件（SimpleTavern / SillyTavern lorebook JSON） | 世界书 | 有（`importWorldBook`） | 没有 |  | 高 | [不打磨]；导入后不自动启用 |
 | W03 | 新建、重命名、删除世界书 | 世界书 | 有（`saveWorldBook`、`deleteWorldBook`） | 没有 |  | 低 | 作者：最近没有手写世界书，都是找网友要现成的，先不急着接 |
-| W04 | 条目编辑：标题、关键词（正则）、内容、启用、顺序、复制、删除 | 世界书 | 有（`saveWorldBook`） | 没有 | §15（长按进管理界面） | 低 | [不打磨]，「做小改」。作者：有时会看条目文本内容质量 |
+| W04 | 条目编辑：标题、关键词（正则）、内容、启用、顺序、复制、删除 | 世界书 | 有（`saveWorldBook`） | 有（世界书 → 点开一条） | §15（长按进管理界面） | 低 | [不打磨]，「做小改」。作者：有时会看条目文本内容质量 |
 | W05 | 条目试匹配 | 世界书 | 无（桌面在前端本地算） | 没有 |  | 低 | 作者：同上，最近不手写了，所以暂时用不着 |
 | W06 | 挂到会话、卸下、排序、会话扫描深度 | 世界书 | 有（`attachWorldBook`、`detachWorldBook`、`reorderWorldBookAttachments`、`updateWorldBookAttachment`） | 没有 | §15（盖章） | 中 | [不打磨]；作者习惯进会话后按需手动挂。作者：一般都是默认设置，大概是沿用世界书自身设置 |
 | W07 | 设为全局、某会话里排除全局书 | 世界书 | 有（`saveWorldBook` 的 `globalActive`、`setWorldBookGlobalExclusion`） | 没有 |  | 低 | 作者：暂时没用到全局世界书 |
@@ -158,12 +158,12 @@
 | I02 | 原生备份导出（可选带凭据，另设密码） | 备份 | 有（`startBackup`、`exportBackup`） | 没有 |  | 高 | [必须有] |
 | I03 | 原生备份恢复 | 备份 | 有（`preflightNativeBackup`、`inspectNativeRestore`、`startNativeRestore`） | 没有 |  | 高 | [必须有] |
 | I04 | RikkaHub 备份导入 | 导入 | 有（`startImport`，来源 rikkahub） | 没有 |  | 高 | [暂不露出] |
-| I05 | SillyTavern 单张角色卡导入（PNG 内嵌 / JSON；可选只用头像） | 导入 | 有（`previewCharacterCardImport`、`commitCharacterCardImport`） | 没有 |  | 低 | 作者角色基本原创，可能用得少。作者：偶尔用网友发的角色 |
+| I05 | SillyTavern 单张角色卡导入（PNG 内嵌 / JSON；可选只用头像） | 导入 | 有（`previewCharacterCardImport`、`commitCharacterCardImport`） | 有（设置 → 导入角色卡） |  | 低 | 作者角色基本原创，可能用得少。作者：偶尔用网友发的角色 |
 | I06 | SillyTavern 整批数据导入 | 导入 | 无 | 没有 |  | 不用 | 桌面有。作者：我没有大量sillytavern数据 |
 | I07 | JanitorAI 聊天 / 角色抓取 | 导入 | 无 | 没有 |  | 不用 | 桌面有。作者：已经完全不用janitor了，重要聊天数据以前就导出过 |
 | I08 | 导出会话 TXT / JSON / JSONL | 导出 | 无 | 没有 |  | 高 | 桌面导出弹窗。作者：导出到第三方软件或者个人项目进行进一步加工 |
 | I09 | 导出会话 Markdown、导出供应商请求 JSON | 导出 | 无（`buildContext` 只给诊断，不给请求体） | 没有 |  | 高 | R-09。作者：用于排查各种问题 |
-| I10 | 消息多选、批量导出 | 导出 | 无 | 没有 |  | 低 | R-10 |
+| I10 | 消息多选、批量导出 | 导出 | 无 | 有（本局 → 挑几条导出） |  | 低 | R-10 |
 | I11 | 导出角色 JSON / 角色 + 世界书 ZIP | 导出 | 无 | 没有 |  | 不用 | 作者：暂不考虑社区生态 |
 | I12 | 启动时数据完整性扫描与修复 | 数据 | 无 | 没有 |  | 不用 | 桌面启动时自动跑。作者：意义不大 |
 | I13 | 清理附件文件（只清会话附件 / 全部） | 数据 | 有（stage-m2a：`AttachmentCleaner`） | 有（设置 → 清理附件，stage-m2a） |  | 中 | R-13。作者：用久了会占很多空间 |
@@ -200,7 +200,7 @@
 | G10 | HTTP 请求日志 | 诊断 | 无 | 没有 |  | 高 |  |
 | G11 | 报错详情：复制错误、跳到设置 | 诊断 | 前端 | 没有 | §17 | 高 |  |
 | G12 | 检查更新 | 应用 | 无 | 没有 |  | 低 | 安卓自己装包，可能不需要。作者：暂时不做 |
-| G13 | 后台任务通知权限提示 | 应用 | 有（`taskNotificationsEnabled`） | 没有 |  | 中 |  |
+| G13 | 后台任务通知权限提示 | 应用 | 有（`taskNotificationsEnabled`） | 有（设置 → 通知） |  | 中 |  |
 | G14 | 设置入口（手牌抽出一张挡在镜头前） | 应用 | 前端 | 没有（现在手牌只有「收牌」「停止」） | §1、§2 | 高 | scene-spec §22 待定 |
 | G15 | 首次打开（没有数据时的开场） | 应用 | 前端 | 没有 | §4 | 高 |  |
 
