@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 
 /** Source-blob namespaces of the prompt-injection library (X15) and per-character settings (X11, X14, X15). */
 const val PROMPT_INJECTIONS = "prompt-injections"
+const val QUICK_MESSAGES = "quick-messages"
 const val CHARACTER_SETTINGS = "character-settings"
 
 class ChatRepository(private val db: AppDatabase) {
@@ -603,6 +604,14 @@ class ContentRepository(private val db: AppDatabase) {
         db.imports().upsertBlob(SourceBlobEntity("prompt-injection:${p.id}", PROMPT_INJECTIONS, p.id, Jsonx.encode(p), p.updatedAt))
     }
     suspend fun deletePromptInjection(id: String) = db.imports().deleteBlob("prompt-injection:$id")
+
+    suspend fun listQuickMessages(): List<QuickMessage> = db.imports().sourceBlobs(QUICK_MESSAGES)
+        .mapNotNull { Jsonx.decodeOrNull<QuickMessage>(it.contentJson) }.sortedWith(compareBy<QuickMessage> { it.name }.thenBy { it.id })
+    suspend fun saveQuickMessage(q: QuickMessage) {
+        if (q.name.isBlank() || q.content.isBlank()) throw StError.Validation("a quick message needs a name and text")
+        db.imports().upsertBlob(SourceBlobEntity("quick-message:${q.id}", QUICK_MESSAGES, q.id, Jsonx.encode(q), q.updatedAt))
+    }
+    suspend fun deleteQuickMessage(id: String) = db.imports().deleteBlob("quick-message:$id")
 
     suspend fun characterSettings(characterId: String): CharacterSettings = db.imports().getBlob("character-settings:$characterId")
         ?.let { Jsonx.decodeOrNull<CharacterSettings>(it.contentJson) } ?: CharacterSettings()
@@ -1529,7 +1538,7 @@ class ImportStore(private val db: AppDatabase) {
     suspend fun sourceNamespaces() = db.imports().sourceNamespaces().filterNot {
         it.startsWith("assistant-workspace:") || it.startsWith("assistant-workspace-assets:") ||
             it.startsWith("skill-catalog:") || it.startsWith("skill-files:") || it == "tool-user-answers" ||
-            it.startsWith("scenario:") || it == PROMPT_INJECTIONS || it == CHARACTER_SETTINGS
+            it.startsWith("scenario:") || it == PROMPT_INJECTIONS || it == CHARACTER_SETTINGS || it == QUICK_MESSAGES
     }
     suspend fun retainBlob(id: String, ns: String, path: String, content: String, at: String) =
         db.imports().upsertBlob(SourceBlobEntity(id, ns, path, content, at))

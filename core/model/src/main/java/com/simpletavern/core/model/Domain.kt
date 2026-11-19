@@ -139,6 +139,10 @@ data class WorldBookAttachment(
     val insertDepth: Int = 5,
 )
 
+/** Text kept ready to drop into a message (feature S38). */
+@Serializable
+data class QuickMessage(val id: String, val name: String, val content: String, val createdAt: String, val updatedAt: String)
+
 @Serializable
 data class ChatOverrides(
     val prompt: String? = null,

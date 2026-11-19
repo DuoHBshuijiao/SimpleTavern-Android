@@ -166,7 +166,7 @@ private fun Thumb(core: SimpleTavernCore, a: AttachmentRef) {
  * removable, and 「附件」 to add one.
  */
 @Composable
-fun AttachmentBar(files: List<AttachmentRef>, busy: Boolean, onAdd: () -> Unit, onReuse: () -> Unit, onRemove: (AttachmentRef) -> Unit, modifier: Modifier = Modifier) {
+fun AttachmentBar(files: List<AttachmentRef>, busy: Boolean, onAdd: () -> Unit, onReuse: () -> Unit, onQuick: () -> Unit, onRemove: (AttachmentRef) -> Unit, modifier: Modifier = Modifier) {
     Row(
         modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -174,6 +174,7 @@ fun AttachmentBar(files: List<AttachmentRef>, busy: Boolean, onAdd: () -> Unit, 
     ) {
         Chip(if (busy) "正在放进来…" else "＋ 附件", onClick = if (busy) null else onAdd)
         if (!busy) Chip("用过的…", onClick = onReuse)
+        if (!busy) Chip("快捷…", onClick = onQuick)
         files.forEach { f -> Chip("${f.originalName ?: f.filename}  ×") { onRemove(f) } }
     }
 }

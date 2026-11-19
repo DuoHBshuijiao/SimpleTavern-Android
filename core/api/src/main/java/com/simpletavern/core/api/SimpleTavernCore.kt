@@ -635,6 +635,9 @@ class SimpleTavernCore private constructor(
     }
 
     // ---- prompt injections (X15) and character settings (X11, X14) ----
+    suspend fun listQuickMessages(): List<QuickMessage> = content.listQuickMessages()
+    suspend fun saveQuickMessage(q: QuickMessage) = writeData { content.saveQuickMessage(q) }
+    suspend fun deleteQuickMessage(id: String) = writeData { content.deleteQuickMessage(id) }
     suspend fun listPromptInjections(): List<PromptInjection> = content.listPromptInjections()
     suspend fun savePromptInjection(injection: PromptInjection) = writeData { content.savePromptInjection(injection) }
     suspend fun deletePromptInjection(id: String) = writeData { content.deletePromptInjection(id) }

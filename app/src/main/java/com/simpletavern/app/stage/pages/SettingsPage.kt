@@ -67,7 +67,7 @@ object ReaderPrefs {
 }
 
 /** Where the settings page sends the player. */
-enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH, PRESETS, WORLD_BOOKS, DATA, SEARCH, HTTP_LOG, INJECTIONS, USAGE, CLEAN_FILES }
+enum class SettingsGo { PERSONAS, NEW_CHARACTER, TEST_BENCH, PRESETS, WORLD_BOOKS, DATA, SEARCH, HTTP_LOG, INJECTIONS, USAGE, CLEAN_FILES, QUICK_MESSAGES, IMPORT_CARD }
 
 /**
  * The settings page (feature G14): from the 「设置」 chip on the floor, or this session's page: model presets,
@@ -107,6 +107,9 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
         LedgerSection("提示词注入")
         LedgerRow("提示词注入…", "固定放进请求的提示词片段；在角色卡上选用") { onGo(SettingsGo.INJECTIONS) }
 
+        LedgerSection("快捷消息")
+        LedgerRow("快捷消息…", "常用的一段话；写消息时点「快捷…」放进去") { onGo(SettingsGo.QUICK_MESSAGES) }
+
         LedgerSection("牌面字号")
         LedgerButtons {
             for ((s, label) in ReaderPrefs.SCALES) {
@@ -138,6 +141,7 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
 
         LedgerSection("角色")
         LedgerRow("新建角色…", "写好后出现在牌桌最后一行") { onGo(SettingsGo.NEW_CHARACTER) }
+        LedgerRow("导入角色卡…", "SillyTavern 的 PNG 或 JSON") { onGo(SettingsGo.IMPORT_CARD) }
         LedgerNote("编辑已有角色：在牌桌上长按它的角色牌组（每行最左边那副）。")
 
         LedgerSection("数据")
@@ -175,6 +179,8 @@ sealed interface SessionGo {
     data object Memory : SessionGo
     data object Workspace : SessionGo
     data object Context : SessionGo
+    data object Append : SessionGo
+    data object ExportSome : SessionGo
     data object Usage : SessionGo
     /** Only from the session being played, whose cards a hit goes to. */
     data object Search : SessionGo
@@ -261,6 +267,7 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
         LedgerRow("记忆…", scenario?.let { "情景「$it」 · 换情景、改记忆、手动总结" } ?: "没挂情景 · 挂一个情景、改记忆、手动总结") { onGo(SessionGo.Memory) }
         LedgerRow("工作区…", workspace?.let { "「$it」 · 角色的文件和命令工具在这里用" } ?: "没挂 · 角色开了工作区工具时挂一个") { onGo(SessionGo.Workspace) }
         LedgerRow("系统提示和上下文…", "这一局自己的提示；上下文总长、从哪张牌算起") { onGo(SessionGo.Context) }
+        if (playing) LedgerRow("追加一条消息…", "放到牌堆最后，不要回复") { onGo(SessionGo.Append) }
         LedgerRow("用量…", "这一局用了多少 token，花了多少钱") { onGo(SessionGo.Usage) }
         if (playing) LedgerRow("搜索这一局…", "找到的消息点一下就翻到那张牌") { onGo(SessionGo.Search) }
 
@@ -288,6 +295,7 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
                 writeFile.launch("${savedTitle.ifBlank { "会话" }.replace(Regex("[\\\\/:*?\"<>|]"), "_")}${if (f == SessionFormat.REQUEST) "-请求" else ""}.${f.ext}")
             }
         }
+        LedgerRow("挑几条导出…", "只导出选中的消息") { onGo(SessionGo.ExportSome) }
 
         LedgerSection("分支")
         LedgerNote("把这一局整个复制一份，带全部历史、记忆和设置；原来的一局不变。只想从某条消息分出去，长按那张牌选「从这里分叉」。")
@@ -310,8 +318,8 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
 }
 
 /** Session [chatId] in [format]: its messages, or (for the request) the latest one it sent; null when there is none. */
-suspend fun exportText(core: SimpleTavernCore, chatId: String, format: SessionFormat, withReasoning: Boolean): String? {
-    if (format == SessionFormat.REQUEST) return SessionExport.lastRequest(core, chatId)
+/** Session [chatId]'s messages as they are written out. */
+suspend fun sessionMessages(core: SimpleTavernCore, chatId: String): List<FileMessage> {
     val chat = core.getChat(chatId)
     val nodes = buildList {
         var offset = 0
@@ -319,7 +327,14 @@ suspend fun exportText(core: SimpleTavernCore, chatId: String, format: SessionFo
     }
     val character = runCatching { core.getCharacter(chat.characterId).name }.getOrDefault("角色")
     val player = (chat.userPersonaId ?: core.getSettings().selectedPersonaId)?.let { id -> runCatching { core.getPersona(id).name }.getOrNull() } ?: "用户"
-    val messages = SessionExport.messages(nodes, character, player)
+    return SessionExport.messages(nodes, character, player)
+}
+
+suspend fun exportText(core: SimpleTavernCore, chatId: String, format: SessionFormat, withReasoning: Boolean): String? {
+    if (format == SessionFormat.REQUEST) return SessionExport.lastRequest(core, chatId)
+    val chat = core.getChat(chatId)
+    val character = runCatching { core.getCharacter(chat.characterId).name }.getOrDefault("角色")
+    val messages = sessionMessages(core, chatId)
     return when (format) {
         SessionFormat.MARKDOWN -> SessionExport.markdown(chat.title, messages, withReasoning)
         SessionFormat.TXT -> SessionExport.txt(chat.title, messages)

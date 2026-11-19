@@ -6,7 +6,11 @@ import com.simpletavern.app.stage.ledger.FullEditor
 import com.simpletavern.app.stage.ledger.MenuItem
 import com.simpletavern.app.stage.ledger.OptionMenu
 import com.simpletavern.app.stage.pages.CharacterPage
+import com.simpletavern.app.stage.pages.AppendMessagePage
 import com.simpletavern.app.stage.pages.AttachmentCleanPage
+import com.simpletavern.app.stage.pages.CharacterCardImportPage
+import com.simpletavern.app.stage.pages.MessageExportPage
+import com.simpletavern.app.stage.pages.QuickMessagesPage
 import com.simpletavern.app.stage.pages.PromptInjectionLibraryPage
 import com.simpletavern.app.stage.pages.SessionContextPage
 import com.simpletavern.app.stage.pages.UsagePage
@@ -80,6 +84,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import com.simpletavern.app.stage.session.SessionSource
 import com.simpletavern.app.stage.scene.TableScene
 import com.simpletavern.app.stage.table.floorDrags
@@ -274,6 +279,11 @@ private sealed interface Page {
     /** Spending in session [chatId], or everywhere. */
     data class Usage(val chatId: String?) : Page
     data object CleanFiles : Page
+    data class Append(val chatId: String) : Page
+    data class ExportSome(val chatId: String) : Page
+    /** From settings, or while writing, where a tap puts one into the message. */
+    data class QuickMessages(val picking: Boolean) : Page
+    data object ImportCard : Page
     data object Injections : Page
     data class Workspace(val chatId: String) : Page
     /** Files sent before, to send with the message being written in session [chatId]. */
@@ -757,6 +767,7 @@ private fun StageScreen(
             }
             if (writing && !play.fake) AttachmentBar(files, copying, onAdd = { pickFile.launch(arrayOf("image/*", "text/*", "application/pdf", "application/json", "*/*")) },
                 onReuse = { session?.id?.let { page = Page.ReuseFiles(it) } },
+                onQuick = { page = Page.QuickMessages(true) },
                 onRemove = { f -> files = files - f }, modifier = Modifier.align(Alignment.BottomStart).navigationBarsPadding().imePadding())
             // Full-screen reading's text, at the screen's own resolution.
             FullText(sc.overlay)
@@ -809,6 +820,8 @@ private fun StageScreen(
                     SettingsGo.INJECTIONS -> Page.Injections
                     SettingsGo.USAGE -> Page.Usage(null)
                     SettingsGo.CLEAN_FILES -> Page.CleanFiles
+                    SettingsGo.QUICK_MESSAGES -> Page.QuickMessages(false)
+                    SettingsGo.IMPORT_CARD -> Page.ImportCard
                 }
             }, onClose = { page = null })
             Page.Injections -> PromptInjectionLibraryPage(core, onClose = { page = null })
@@ -818,6 +831,23 @@ private fun StageScreen(
             })
             is Page.Usage -> UsagePage(core, pg.chatId, onClose = { page = pg.chatId?.let { Page.Session(it) } ?: Page.Settings })
             Page.CleanFiles -> AttachmentCleanPage(core, onClose = { page = Page.Settings })
+            is Page.Append -> AppendMessagePage(core, pg.chatId, busy = playing?.generating?.value == true, onDone = {
+                page = null
+                playing?.takeIf { it.chatId == pg.chatId }?.let { p -> change { p.refresh() } }
+            }, onClose = { page = Page.Session(pg.chatId) })
+            is Page.ExportSome -> MessageExportPage(core, pg.chatId, onClose = { page = Page.Session(pg.chatId) })
+            is Page.QuickMessages -> QuickMessagesPage(core, onPick = if (!pg.picking) null else { text: String ->
+                val next = (if (draft.text.isBlank()) "" else draft.text.trimEnd() + "\n\n") + text
+                draft = TextFieldValue(next, TextRange(next.length))
+                scene?.draft = next
+                page = null
+            }, onClose = { page = if (pg.picking) null else Page.Settings })
+            Page.ImportCard -> CharacterCardImportPage(core, onDone = { id ->
+                page = null
+                if (session == null) scope.launch {
+                    reload { t -> t.rows.indexOfFirst { it.characterId == id }.takeIf { it >= 0 }?.let { renderer.table.slideTo(TableScene.Slot(0, it)) } }
+                }
+            }, onClose = { page = Page.Settings })
             is Page.Workspace -> WorkspacePage(core, pg.chatId, onClose = { page = Page.Session(pg.chatId) })
             is Page.ReuseFiles -> ReuseFilesPage(core, pg.chatId, onPick = { f -> files = files + f; page = null }, onClose = { page = null })
             Page.HttpLog -> HttpLogPage(core, onClose = { page = null })
@@ -871,6 +901,8 @@ private fun StageScreen(
                     SessionGo.Memory -> page = Page.Memory(pg.chatId)
                     SessionGo.Workspace -> page = Page.Workspace(pg.chatId)
                     SessionGo.Context -> page = Page.SessionContext(pg.chatId)
+                    SessionGo.Append -> page = Page.Append(pg.chatId)
+                    SessionGo.ExportSome -> page = Page.ExportSome(pg.chatId)
                     SessionGo.Usage -> page = Page.Usage(pg.chatId)
                     SessionGo.Search -> page = Page.Search(pg.chatId)
                     SessionGo.Cleaned -> playing?.takeIf { it.chatId == pg.chatId }?.let { p -> change { p.refresh() } }
