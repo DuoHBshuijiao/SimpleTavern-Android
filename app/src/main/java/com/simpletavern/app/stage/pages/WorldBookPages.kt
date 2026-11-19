@@ -20,6 +20,10 @@ import com.simpletavern.app.stage.ledger.LedgerButtons
 import com.simpletavern.app.stage.ledger.LedgerNote
 import com.simpletavern.app.stage.ledger.LedgerPage
 import com.simpletavern.app.stage.ledger.LedgerRow
+import com.simpletavern.core.model.WorldBookEntry
+import com.simpletavern.app.stage.ledger.LedgerField
+import com.simpletavern.app.stage.ledger.LedgerConfirm
+import com.simpletavern.app.stage.ledger.FullEditor
 import com.simpletavern.app.stage.ledger.LedgerSection
 import com.simpletavern.core.api.SimpleTavernCore
 import com.simpletavern.core.model.CharacterCard
@@ -31,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
+import java.util.UUID
 
 /**
  * Which world books a session uses (features W06, W08, W09), as the author ruled: a session follows the books
@@ -115,7 +120,7 @@ fun WorldBookLibraryPage(core: SimpleTavernCore, onClose: () -> Unit) {
             reloads++
         }
     }
-    reading?.let { b -> WorldBookReadPage(b, onClose = { reading = null }); return }
+    reading?.let { b -> WorldBookReadPage(core, b, onClose = { reading = null; reloads++ }); return }
     LedgerPage("世界书", books?.let { "${it.size} 本" }, onClose) {
         line?.let { (t, bad) -> BasicText(t, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
         LedgerButtons { LedgerButton("导入世界书…") { pick.launch(arrayOf("application/json", "text/plain", "*/*")) } }
@@ -132,9 +137,32 @@ fun WorldBookLibraryPage(core: SimpleTavernCore, onClose: () -> Unit) {
 
 /** A book's entries, to read (editing them is low priority for the author, M2). */
 @Composable
-private fun WorldBookReadPage(book: WorldBook, onClose: () -> Unit) {
+private fun WorldBookReadPage(core: SimpleTavernCore, start: WorldBook, onClose: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var book by remember { mutableStateOf(start) }
     var open by remember { mutableStateOf<String?>(null) }
+    var editing by remember { mutableStateOf<WorldBookEntry?>(null) }
+    var deleting by remember { mutableStateOf<WorldBookEntry?>(null) }
+    var line by remember { mutableStateOf<String?>(null) }
+    fun save(entries: List<WorldBookEntry>, then: () -> Unit = {}) = scope.launch {
+        val next = book.copy(entries = entries, updatedAt = Instant.now().toString())
+        runCatching { withContext(Dispatchers.IO) { core.saveWorldBook(next) } }
+            .onSuccess { book = next; line = null; then() }.onFailure { line = DataWords.readable(it) }
+    }
+    editing?.let { e ->
+        WorldBookEntryPage(e, line, onSave = { saved ->
+            val known = book.entries.any { it.id == saved.id }
+            save(if (known) book.entries.map { if (it.id == saved.id) saved else it } else book.entries + saved) { editing = null; open = saved.id }
+        }, onClose = { editing = null; line = null })
+        return
+    }
     LedgerPage(book.name, "${book.entries.size} 条 · 点一条看全文", onClose) {
+        line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
+        LedgerButtons {
+            LedgerButton("新建条目") {
+                editing = WorldBookEntry(UUID.randomUUID().toString(), orderIndex = (book.entries.maxOfOrNull { it.orderIndex } ?: -1) + 1)
+            }
+        }
         book.entries.sortedBy { it.orderIndex }.forEach { e ->
             val title = e.title.ifBlank { e.regex.ifBlank { "（无标题）" } }
             val detail = listOfNotNull(
@@ -142,8 +170,46 @@ private fun WorldBookReadPage(book: WorldBook, onClose: () -> Unit) {
                 "常驻".takeIf { e.constantActive }, "已停用".takeIf { !e.enabled },
             ).joinToString(" · ").ifBlank { null }
             LedgerRow(title, detail, picked = open == e.id) { open = if (open == e.id) null else e.id }
-            if (open == e.id) LedgerNote(e.content.ifBlank { "（没有内容）" })
+            if (open == e.id) {
+                LedgerNote(e.content.ifBlank { "（没有内容）" })
+                if (deleting?.id == e.id) LedgerConfirm("删掉这一条？", yes = "删掉", onYes = {
+                    deleting = null; open = null
+                    save(book.entries.filter { it.id != e.id })
+                }, onNo = { deleting = null })
+                else LedgerButtons {
+                    LedgerButton("编辑") { editing = e }
+                    LedgerButton(if (e.enabled) "停用" else "启用") { save(book.entries.map { if (it.id == e.id) it.copy(enabled = !it.enabled) else it }) }
+                    LedgerButton("复制") {
+                        val copy = e.copy(id = UUID.randomUUID().toString(), title = e.title + "（副本）", orderIndex = (book.entries.maxOf { it.orderIndex }) + 1)
+                        save(book.entries + copy) { open = copy.id }
+                    }
+                    LedgerButton("删掉", danger = true) { deleting = e }
+                }
+            }
         }
+    }
+}
+
+/** Writing one entry of a world book (feature W04): the fields played with; the rest of it stays as it is. */
+@Composable
+private fun WorldBookEntryPage(start: WorldBookEntry, error: String?, onSave: (WorldBookEntry) -> Unit, onClose: () -> Unit) {
+    var title by remember { mutableStateOf(start.title) }
+    var regex by remember { mutableStateOf(start.regex) }
+    var content by remember { mutableStateOf(start.content) }
+    var constant by remember { mutableStateOf(start.constantActive) }
+    var full by remember { mutableStateOf(false) }
+    fun edited() = start.copy(title = title.trim(), regex = regex.trim(), content = content, constantActive = constant)
+    if (full) {
+        FullEditor(title.ifBlank { "条目内容" }, content, onDone = { content = it; full = false }, onClose = { full = false }, saveLabel = "写好了")
+        return
+    }
+    LedgerPage(title.ifBlank { "条目" }, null, onClose, dirty = edited() != start, onSave = { onSave(edited()) }) {
+        error?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
+        LedgerField("标题", title, { title = it }, singleLine = true)
+        LedgerField("关键词（正则）", regex, { regex = it }, hint = "聊到这些词时放进请求", singleLine = true)
+        LedgerRow((if (constant) "开" else "关") + " · 常驻", "不看关键词，每次都放进请求", picked = constant) { constant = !constant }
+        LedgerField("内容", content, { content = it }, onExpand = { full = true })
+        LedgerButtons { LedgerButton("保存", enabled = edited() != start) { onSave(edited()) } }
     }
 }
 
