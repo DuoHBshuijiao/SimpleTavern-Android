@@ -78,6 +78,18 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     var scale by remember { mutableFloatStateOf(CardPrint.textScale) }
     var stats by remember { mutableStateOf(CardStats.show) }
+    fun notificationsOn() = context.getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
+    var notifying by remember { mutableStateOf(notificationsOn()) }
+    val notificationSettings = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
+        notifying = notificationsOn()
+    }
+    fun openNotificationSettings() = notificationSettings.launch(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
+    val askNotifications = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {
+        notifying = notificationsOn()
+        // The system stops asking after a refusal or two; its own page still works.
+        if (!notifying) openNotificationSettings()
+    }
     LedgerPage("设置", null, onClose) {
         LedgerSection("搜索")
         LedgerRow("搜索全部会话…", "点结果直接打开那一局、翻到那张牌") { onGo(SettingsGo.SEARCH) }
@@ -132,6 +144,13 @@ fun SettingsPage(onGo: (SettingsGo) -> Unit, onClose: () -> Unit) {
         LedgerRow("导入与备份…", "从桌面或 RikkaHub 导入；备份、恢复") { onGo(SettingsGo.DATA) }
         LedgerRow("清理附件…", "删掉没人用的文件，腾出空间") { onGo(SettingsGo.CLEAN_FILES) }
         LedgerNote("把一个文件（这里导出的 Markdown、TXT、JSON、JSONL 或请求 JSON）导成一局：在牌桌上长按角色牌组，选「导入一局…」。")
+
+        LedgerSection("通知")
+        LedgerRow(if (notifying) "后台通知开着" else "后台通知关着",
+            if (notifying) "切到后台时，回复进度在通知栏" else "切到后台时看不到回复进度，点一下打开") {
+            val needsAsking = android.os.Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (needsAsking) askNotifications.launch(android.Manifest.permission.POST_NOTIFICATIONS) else openNotificationSettings()
+        }
 
         LedgerSection("诊断")
         LedgerRow("用量…", "用了多少 token，花了多少钱") { onGo(SettingsGo.USAGE) }
