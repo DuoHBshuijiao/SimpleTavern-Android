@@ -241,7 +241,7 @@ fun SessionPage(core: SimpleTavernCore, chatId: String, onGo: (SessionGo) -> Uni
         LedgerRow("世界书…", "这一局正在用的书，卸下或加挂") { onGo(SessionGo.WorldBooks) }
         LedgerRow("记忆…", scenario?.let { "情景「$it」 · 换情景、改记忆、手动总结" } ?: "没挂情景 · 挂一个情景、改记忆、手动总结") { onGo(SessionGo.Memory) }
         LedgerRow("工作区…", workspace?.let { "「$it」 · 角色的文件和命令工具在这里用" } ?: "没挂 · 角色开了工作区工具时挂一个") { onGo(SessionGo.Workspace) }
-        LedgerRow("系统提示和上下文…", "这一局自己的提示；上下文从哪张牌算起") { onGo(SessionGo.Context) }
+        LedgerRow("系统提示和上下文…", "这一局自己的提示；上下文总长、从哪张牌算起") { onGo(SessionGo.Context) }
         LedgerRow("用量…", "这一局用了多少 token，花了多少钱") { onGo(SessionGo.Usage) }
         if (playing) LedgerRow("搜索这一局…", "找到的消息点一下就翻到那张牌") { onGo(SessionGo.Search) }
 

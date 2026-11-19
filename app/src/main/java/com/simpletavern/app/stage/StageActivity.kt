@@ -488,7 +488,8 @@ private fun StageScreen(
         scope.launch {
             val created = runCatching { withContext(Dispatchers.IO) { core.createChat(characterId, openingMessageIndex = opening) } }
                 .onFailure { e -> notice = e.message ?: e.javaClass.simpleName }.getOrNull() ?: return@launch
-            lastChoice()?.let { c -> runCatching { ModelSettings.apply(core, created.id, c) } }
+            // A character played before keeps its own model; a new one starts on the last one chosen anywhere.
+            if (created.overrides.presetId == null) lastChoice()?.let { c -> runCatching { ModelSettings.apply(core, created.id, c) } }
             raise(created.id, "新的一局没有开场白，牌桌上还开不了")
         }
     }

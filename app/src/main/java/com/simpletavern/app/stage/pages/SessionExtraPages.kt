@@ -28,6 +28,7 @@ import com.simpletavern.core.model.UsageSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -47,9 +48,10 @@ fun SessionContextPage(core: SimpleTavernCore, chatId: String, onClose: () -> Un
     var anchor by remember { mutableStateOf<String?>(null) }
     var anchorText by remember { mutableStateOf("") }
     var keep by remember { mutableStateOf("") }
+    var budget by remember { mutableStateOf<Int?>(null) }
     var saved by remember { mutableStateOf(listOf<Any?>()) }
     var line by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    fun state() = listOf(on, mode, prompt, anchor, keep)
+    fun state() = listOf(on, mode, prompt, anchor, keep, budget)
     LaunchedEffect(chatId) {
         runCatching {
             withContext(Dispatchers.IO) {
@@ -59,6 +61,7 @@ fun SessionContextPage(core: SimpleTavernCore, chatId: String, onClose: () -> Un
                 prompt = o.prompt.orEmpty()
                 anchor = o.contextStartMessageId
                 keep = o.contextStartKeepBeforeMessages?.takeIf { it > 0 }?.toString().orEmpty()
+                budget = SessionPromptWords.budgetOf(o.paramsJson)
                 anchorText = o.contextStartMessageId?.let { id ->
                     runCatching { core.getMessageNode(id) }.recoverCatching { core.getMessageNodeForCandidate(id) }.getOrNull()?.selected?.content
                 }.orEmpty().trim().replace(Regex("\\s+"), " ").take(60)
@@ -72,6 +75,7 @@ fun SessionContextPage(core: SimpleTavernCore, chatId: String, onClose: () -> Un
                 core.saveChat(chat.copy(overrides = chat.overrides.copy(
                     prompt = prompt.ifBlank { null }, sessionSystemPromptMode = mode, sessionSystemPromptEnabled = on,
                     contextStartMessageId = anchor, contextStartKeepBeforeMessages = keep.toIntOrNull()?.takeIf { it > 0 && anchor != null },
+                    paramsJson = SessionPromptWords.withBudget(chat.overrides.paramsJson, budget),
                 )))
             }
         }.onSuccess { saved = state(); line = "存好了。" to false }.onFailure { line = DataWords.readable(it) to true }
@@ -85,6 +89,13 @@ fun SessionContextPage(core: SimpleTavernCore, chatId: String, onClose: () -> Un
             LedgerRow(words.first, words.second, picked = mode == key) { mode = key }
         }
         LedgerField("提示内容", prompt, { prompt = it }, hint = "比如：这一局用第一人称写")
+        LedgerSection("上下文总长")
+        LedgerButtons {
+            LedgerButton(if (budget == null) "【跟随预设】" else "跟随预设") { budget = null }
+            for ((size, label) in SessionPromptWords.budgets) LedgerButton(if (budget == size) "【$label】" else label) { budget = size }
+        }
+        budget?.takeIf { b -> SessionPromptWords.budgets.none { it.first == b } }?.let { LedgerNote("现在是 $it token。") }
+        LedgerNote("连提示词一起的 token 上限，超过时从最早的消息开始不发。")
         LedgerSection("上下文起点")
         if (anchor == null) LedgerNote("没设起点，所有消息都发给模型。想从某张牌算起：在牌上长按，选「从这张起算上下文」。")
         else {
@@ -98,6 +109,17 @@ fun SessionContextPage(core: SimpleTavernCore, chatId: String, onClose: () -> Un
 }
 
 object SessionPromptWords {
+    val budgets = listOf(128_000 to "128K", 256_000 to "256K", 512_000 to "512K", 1_000_000 to "1M")
+
+    /** The session's own context_size in its parameters; null leaves it to the preset. */
+    fun budgetOf(params: String?): Int? = runCatching { JSONObject(params ?: "{}").takeIf { it.has("context_size") }?.getInt("context_size") }.getOrNull()
+
+    fun withBudget(params: String?, budget: Int?): String? {
+        val p = runCatching { JSONObject(params ?: "{}") }.getOrDefault(JSONObject())
+        if (budget == null) p.remove("context_size") else p.put("context_size", budget)
+        return if (p.length() == 0) null else p.toString()
+    }
+
     /** The backend's three modes, in the words the page uses. */
     val modes = listOf(
         "append" to ("加在原有提示后面" to "全局提示和角色设定都还在"),

@@ -581,7 +581,10 @@ class SimpleTavernCore private constructor(
     suspend fun getChat(id: String) = chats.getSession(id) ?: throw StError.NotFound(id)
     suspend fun saveChat(session: ChatSession) = writeData { chats.saveSession(session) }
     suspend fun deleteChat(id: String) = writeData { chats.deleteSession(id) }
-    /** A new session mounts the scenario of the character's last played session (feature Me07), if it had one. */
+    /**
+     * A new session takes on the character's last played session: its scenario (feature Me07), and its model and
+     * parameters (feature M12), if that preset is still there.
+     */
     suspend fun createChat(characterId: String, title: String = "新对话", isGroup: Boolean = false, memberIds: List<String> = emptyList(),
         sandboxId: String? = null, openingMessageIndex: Int = 0, userPersonaId: String? = null, useDefaultPersona: Boolean = true,
         firstMessageCharacterId: String? = null, useOpeningMessage: Boolean = !isGroup || firstMessageCharacterId != null,
@@ -591,9 +594,11 @@ class SimpleTavernCore private constructor(
             val created = conversation.createChat(characterId, title, isGroup, memberIds, sandboxId, openingMessageIndex, userPersonaId,
                 useDefaultPersona, firstMessageCharacterId, useOpeningMessage, pureAiMode, groupMvuPreset, groupMvuPresetCharacterId)
             val scenario = last?.overrides?.scenarioId?.takeIf { memoryStore.getScenario(it)?.characterId == characterId }
-            if (scenario == null) created else chats.transaction {
+            val preset = last?.overrides?.presetId?.takeIf { content.getPreset(it) != null }
+            if (scenario == null && preset == null) created else chats.transaction {
                 val current = chats.getSession(created.id) ?: throw StError.NotFound(created.id)
-                current.copy(overrides = current.overrides.copy(scenarioId = scenario)).also { chats.saveSession(it) }
+                current.copy(overrides = if (preset == null) current.overrides.copy(scenarioId = scenario) else current.overrides.copy(
+                    scenarioId = scenario, presetId = preset, paramsJson = last.overrides.paramsJson)).also { chats.saveSession(it) }
             }
         }
 
