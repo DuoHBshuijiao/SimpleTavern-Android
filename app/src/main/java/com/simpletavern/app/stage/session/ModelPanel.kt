@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.simpletavern.core.api.SimpleTavernCore
+import com.simpletavern.core.llm.ProviderHttpOptions
 import com.simpletavern.core.model.ModelPreset
 import com.simpletavern.core.model.StError
 import kotlinx.coroutines.Dispatchers
@@ -163,7 +164,24 @@ object ModelSettings {
         val vertex: Boolean = false,
         /** Send earlier replies' reasoning back (feature M10); null leaves the preset as it is. */
         val replayReasoning: Boolean? = null,
+        /** Extra request headers, a `name: value` a line (feature M08); null leaves the preset as it is. */
+        val headers: String? = null,
     )
+
+    /** The `name: value` lines of a preset's extra headers. A key must not sit here in plain text: it goes in the key field. */
+    fun parseHeaders(text: String): Map<String, String> = text.lines().map { it.trim() }.filter { it.isNotEmpty() }.associate { line ->
+        val at = line.indexOf(':')
+        if (at <= 0) throw StError.Validation("请求头要写成「名字: 值」：$line")
+        val name = line.substring(0, at).trim()
+        val value = line.substring(at + 1).trim()
+        runCatching { ProviderHttpOptions.validateHeader(name, value) }.onFailure { throw StError.Validation("这个请求头不能用：$name") }
+        if (ProviderHttpOptions.sensitive(name)) throw StError.Validation("「$name」放的是密钥，这里不存明文。Key 写在上面的 API Key 里。")
+        name to value
+    }
+
+    fun headersText(config: JSONObject?): String = config?.optJSONObject("headers")?.let { h ->
+        h.keys().asSequence().joinToString("\n") { "$it: ${h.optString(it)}" }
+    }.orEmpty()
 
     /** Saves [d] (the connection fields only; other configuration a preset carries is kept); returns its id. */
     suspend fun save(core: SimpleTavernCore, d: Draft): String = withContext(Dispatchers.IO) {
@@ -178,6 +196,10 @@ object ModelSettings {
         // A Vertex preset's address is worked out from its project and region when it is configured.
         if (!d.vertex || config.text("baseUrl").isBlank()) config.put("baseUrl", d.baseUrl.trim().trimEnd('/').ifBlank { "https://aiplatform.googleapis.com" })
         d.replayReasoning?.let { if (it) config.put("replayReasoningContent", true) else config.remove("replayReasoningContent") }
+        d.headers?.let { text ->
+            val headers = parseHeaders(text)
+            if (headers.isEmpty()) config.remove("headers") else config.put("headers", JSONObject(headers))
+        }
         config.put("model", models.first())
         config.put("models", JSONArray(models))
         val id = old?.id ?: UUID.randomUUID().toString().replace("-", "")
@@ -366,13 +388,14 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
     var confirmDelete by remember { mutableStateOf(false) }
     var vertex by remember { mutableStateOf(preset?.vertex == true) }
     var replay by remember { mutableStateOf(preset?.config?.optBoolean("replayReasoningContent") == true) }
+    var headers by remember { mutableStateOf(ModelSettings.headersText(preset?.config)) }
     var location by remember { mutableStateOf(preset?.config?.optJSONObject("googleVertex")?.text("location")?.ifBlank { null } ?: "global") }
     /** The service account file picked: its e-mail and its text. */
     var account by remember { mutableStateOf<Pair<String, String>?>(null) }
     var catalog by remember { mutableStateOf<List<ProviderCatalogEntry>?>(null) }
     var catalogQuery by remember { mutableStateOf("") }
     LaunchedEffect(preset?.id) { if (preset != null && !preset.vertex) key = ModelSettings.keyOf(core, preset) }
-    fun draft() = ModelSettings.Draft(preset?.id, name, protocol, base, models.lines(), key, vertex, replay)
+    fun draft() = ModelSettings.Draft(preset?.id, name, protocol, base, models.lines(), key, vertex, replay, headers.takeUnless { preset?.imported == true })
     fun work(block: suspend () -> Unit) {
         if (busy) return
         busy = true
@@ -452,6 +475,10 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
         if (protocol == ModelSettings.PROTOCOLS.first().first) {
             FlowRow(Modifier.padding(top = 12.dp)) { Pill(if (replay) "回传思考内容：开" else "回传思考内容：关", replay) { replay = !replay } }
             Small("开了就把之前回复的思考作为 reasoning_content 发回去。DeepSeek 思考模式带工具时必须开；有的模型收到会报错。", modifier = Modifier.padding(top = 4.dp))
+        }
+        if (preset?.imported != true) {
+            Field("额外的请求头（可不填）", headers, { headers = it }, single = false, hint = "一行一个，比如 X-Title: SimpleTavern")
+            Small("有的供应商要特定的头才能稳定命中缓存。Key 不写在这里。", modifier = Modifier.padding(top = 4.dp))
         }
         Field("模型（一行一个，第一个是默认）", models, { models = it }, single = false)
         if (fetched.isNotEmpty()) {
