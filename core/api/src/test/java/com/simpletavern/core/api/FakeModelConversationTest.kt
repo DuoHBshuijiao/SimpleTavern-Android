@@ -393,6 +393,75 @@ class FakeModelConversationTest {
         assertTrue(fake.requests.last().body.getJSONArray("messages").toString().contains("改过的第一句"))
     }
 
+    @Test fun aNewSessionTakesOnTheCharactersLastModel() = drive {
+        val first = newChat("fake-think")
+        val params = JSONObject().put("model", "fake-fast").put("context_size", 256_000).toString()
+        core.saveChat(core.getChat(first.id).let { it.copy(overrides = it.overrides.copy(paramsJson = params)) })
+        val next = core.createChat(HERO)
+        assertEquals(PRESET, next.overrides.presetId)
+        assertEquals(params, next.overrides.paramsJson)
+        core.saveCharacter(CharacterCard("other", "别人", firstMessage = OPENING, createdAt = at, updatedAt = at))
+        assertNull("another character has no last session", core.createChat("other").overrides.presetId)
+    }
+
+    @Test fun theSessionsContextSizeDropsTheOldestMessages() = drive {
+        val chat = newChat("fake-fast")
+        send(chat.id, "最早的一句")
+        send(chat.id, "第二句")
+        assertTrue(fake.requests.last().body.getJSONArray("messages").toString().contains("最早的一句"))
+        val params = JSONObject().put("model", "fake-fast").put("context_size", 400).toString()
+        core.saveChat(core.getChat(chat.id).let { it.copy(overrides = it.overrides.copy(paramsJson = params)) })
+        send(chat.id, "第三句")
+        val sent = fake.requests.last().body.getJSONArray("messages").toString()
+        assertFalse("too long for 400 tokens", sent.contains("最早的一句"))
+        assertTrue(sent.contains("第三句"))
+    }
+
+    @Test fun quickMessagesAreKept() = drive {
+        assertTrue(core.listQuickMessages().isEmpty())
+        val q = QuickMessage("q1", "新角色小林", "小林，二十岁。", at, at)
+        core.saveQuickMessage(q)
+        assertEquals(listOf(q), core.listQuickMessages())
+        core.saveQuickMessage(q.copy(content = "小林，二十一岁。"))
+        assertEquals("小林，二十一岁。", core.listQuickMessages().single().content)
+        try { core.saveQuickMessage(q.copy(name = " ")); fail("a name is needed") } catch (_: StError.Validation) {}
+        core.deleteQuickMessage("q1")
+        assertTrue(core.listQuickMessages().isEmpty())
+    }
+
+    @Test fun aPresetsExtraHeadersGoWithTheRequest() = drive {
+        val preset = core.getPreset(PRESET)!!
+        val config = JSONObject(preset.configJson).put("headers", JSONObject().put("X-Title", "SimpleTavern"))
+        core.savePreset(preset.copy(configJson = config.toString()))
+        com.simpletavern.core.llm.HttpLog.clear()
+        send(newChat("fake-fast").id, "第一句")
+        assertEquals("SimpleTavern", core.httpLog().first().requestHeaders.entries.first { it.key.equals("X-Title", ignoreCase = true) }.value)
+    }
+
+    @Test fun aMessageCanBeAddedWithoutAReply() = drive {
+        val chat = newChat("fake-fast")
+        val before = fake.requests.size
+        core.appendMessage(chat.id, MessageCandidate("m1", ChatRole.user, "新来的小林，二十岁。", createdAt = at))
+        assertEquals("no request", before, fake.requests.size)
+        assertEquals("新来的小林，二十岁。", messages(chat.id).last().selected!!.content)
+        send(chat.id, "继续")
+        assertTrue(fake.requests.last().body.getJSONArray("messages").toString().contains("新来的小林"))
+    }
+
+    @Test fun aWorldBookEntryEditedInPlaceIsWhatGetsSent() = drive {
+        val book = WorldBook("b1", "设定", listOf(WorldBookEntry("e1", "巷子", "巷口", "巷口第三家是包子铺", constantActive = true)), createdAt = at, updatedAt = at)
+        core.saveWorldBook(book)
+        core.saveCharacter(core.getCharacter(HERO).copy(attachedWorldBookIds = listOf("b1")))
+        val chat = newChat("fake-fast")
+        send(chat.id, "第一句")
+        assertTrue(fake.requests.last().body.getJSONArray("messages").toString().contains("巷口第三家是包子铺"))
+        core.saveWorldBook(book.copy(entries = listOf(book.entries.single().copy(content = "巷口第三家改成了面馆"))))
+        send(chat.id, "第二句")
+        val sent = fake.requests.last().body.getJSONArray("messages").toString()
+        assertTrue(sent.contains("巷口第三家改成了面馆"))
+        assertFalse(sent.contains("包子铺"))
+    }
+
     @Test fun cleaningASessionDropsReasoningAndToolExchanges() = drive {
         val chat = newChat("fake-think")
         send(chat.id, "第一句")
