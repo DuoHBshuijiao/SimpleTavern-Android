@@ -34,7 +34,10 @@ class ProviderModelClient(http: OkHttpClient = OkHttpClient(), private val json:
             if (!bedrock && kind != ProviderModelDirectoryKind.MODELS)
                 throw StError.Unsupported("inference profile listing requires the Bedrock adapter")
             val gemini = provider.protocol == LlmProtocol.GEMINI_GENERATE_CONTENT
-            val openAi = !bedrock && !vertex && provider.protocol in setOf(LlmProtocol.OPENAI_COMPATIBLE, LlmProtocol.OPENAI_RESPONSES)
+            // A Claude selection changes Copilot generation, never its account-wide /models endpoint.
+            val directory = if (provider.providerId.startsWith("oauth:github-copilot:") &&
+                provider.protocol == LlmProtocol.ANTHROPIC_MESSAGES) provider.copy(protocol = LlmProtocol.OPENAI_COMPATIBLE) else provider
+            val openAi = !bedrock && !vertex && directory.protocol in setOf(LlmProtocol.OPENAI_COMPATIBLE, LlmProtocol.OPENAI_RESPONSES)
             val unpaginated = openAi || bedrock && kind == ProviderModelDirectoryKind.MODELS
             if (unpaginated && pageToken != null) throw StError.Unsupported("this model list endpoint has no standard pagination")
             if (pageToken != null && provider.containsCredential(pageToken))
@@ -43,8 +46,8 @@ class ProviderModelClient(http: OkHttpClient = OkHttpClient(), private val json:
                 bedrock -> bedrockRequest(provider, base, kind, pageToken, pageSize)
                 vertex -> vertexRequest(provider, base, pageToken, pageSize)
                 else -> {
-                    val root = ProviderEndpoints.operation(provider, if (gemini) "v1beta" else "v1", "models")
-                    val url = provider.httpOptions.requestUrl(root, provider.protocol, provider.apiKey).newBuilder().apply {
+                    val root = ProviderEndpoints.operation(directory, if (gemini) "v1beta" else "v1", "models")
+                    val url = directory.httpOptions.requestUrl(root, directory.protocol, directory.apiKey).newBuilder().apply {
                         if (gemini) {
                             addQueryParameter("pageSize", pageSize.toString())
                             pageToken?.let { addQueryParameter("pageToken", it) }
@@ -53,14 +56,14 @@ class ProviderModelClient(http: OkHttpClient = OkHttpClient(), private val json:
                             pageToken?.let { addQueryParameter("after_id", it) }
                         }
                     }.build()
-                    buildRequest(provider, url)
+                    buildRequest(directory, url)
                 }
             }
             val parsed = exchange(request) { root -> when {
                 provider.chatgptSubscription -> ProviderModelResponses.chatgpt(root)
                 bedrock -> ProviderModelResponses.bedrock(root, kind)
                 vertex -> ProviderModelResponses.vertex(root)
-                else -> ProviderModelResponses.parse(provider.protocol, root)
+                else -> ProviderModelResponses.parse(directory.protocol, root)
             } }
             val result = ProviderModelPage(presetId, provider.protocol, parsed.models, Instant.now().toString(), parsed.nextPageToken,
                 warnings = listOf("remote_listing_not_generation_capability_proof", "prices_not_installed") +

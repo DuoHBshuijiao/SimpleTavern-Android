@@ -92,6 +92,7 @@ internal object ProviderModelResponses {
     }
 
     fun chatgpt(root: JsonObject): Parsed {
+        if ("models" !in root) return parseOpenAi(root)
         val rows = root["models"] as? JsonArray ?: invalid()
         return Parsed(rows.mapNotNull { value ->
             val row = value as? JsonObject ?: invalid()

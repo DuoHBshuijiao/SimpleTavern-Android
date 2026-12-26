@@ -39,7 +39,12 @@ data class ProviderConfig(
     val generationPath: String? = null,
     /** Send earlier replies' reasoning back as `reasoning_content` (OpenAI-compatible chat; DeepSeek needs it with tools). */
     val replayReasoning: Boolean = false,
+    /** DashScope-compatible Chat markers selected by the adapter. Never serialize this as a body parameter. */
+    val chatCacheBreakpoints: Set<String> = emptySet(),
+    /** Random per-authorization label used only to bind opaque native history. */
+    val subscriptionScope: String? = null,
 ) {
+    internal val nativeSourceFingerprint by lazy(LazyThreadSafetyMode.PUBLICATION) { computeNativeSourceFingerprint() }
     val credentialMaterials: List<String> get() {
         val values = (listOf(apiKey) + httpOptions.credentialMaterials + awsCredentials?.credentialMaterials.orEmpty()).filter(String::isNotBlank)
         val encoded = if (apiKey.isNotBlank() && apiKey.length <= 8192 &&
@@ -88,6 +93,10 @@ class LlmClient(
     internal fun streamWithFiles(provider: ProviderConfig, request: LlmRequest, beforeExecute: suspend () -> Unit,
         onFileTransfers: suspend (List<ProviderFileTransfer>) -> Unit, files: ProviderFileClient): Flow<StreamEvent> = flow {
         require(request.protocol == provider.protocol)
+        // Do not upload attachments or sign a request for a hosted tool unavailable on Bedrock.
+        if ((request.nativeWebSearch || request.nativeWebFetch) && (provider.protocol == LlmProtocol.BEDROCK_CONVERSE ||
+                provider.bedrockBackend && provider.protocol == LlmProtocol.ANTHROPIC_MESSAGES))
+            throw StError.Unsupported("Bedrock native server search is not configured; use independent search")
         if (ProviderHttpOptions.normalizeAuth(provider.httpOptions.authStyle, provider.protocol) == "aws_sigv4") {
             if (provider.protocol != LlmProtocol.BEDROCK_CONVERSE &&
                 (!provider.bedrockBackend || provider.protocol != LlmProtocol.ANTHROPIC_MESSAGES))
@@ -96,7 +105,8 @@ class LlmClient(
                 throw StError.Unsupported("Bedrock does not use API-version query parameters")
             (provider.awsCredentials ?: throw StError.Validation("AWS credentials are missing")).validate()
         } else if (provider.awsCredentials != null) throw StError.Validation("AWS credentials require SigV4 authentication")
-        if (provider.codexBackend && !provider.streaming) throw StError.Unsupported("Codex backend non-streaming is not supported")
+        if (provider.chatgptSubscription && "image_generation" in request.extra)
+            throw StError.Unsupported("ChatGPT subscription preview does not support image generation tools")
         if (request.messages.any { it.attachments.isNotEmpty() && it.attachments.size != it.media.size })
             throw StError.Validation("message attachments must be resolved before sending")
         if ((provider.cachedContext != null || provider.cachePlan != null) && request.protocol != LlmProtocol.GEMINI_GENERATE_CONTENT)
@@ -142,11 +152,59 @@ class LlmClient(
 
     private data class ToolBuffer(var id: String = "", var name: String = "", val arguments: StringBuilder = StringBuilder())
 
+    private fun JsonObject.optionalArray(key: String): JsonArray? = this[key]?.takeUnless { it == JsonNull }?.let {
+        it as? JsonArray ?: throw StError.Provider("invalid provider array")
+    }
+
+    /** The client requests a single candidate. Never splice a second candidate's arguments into
+     * the first one's tool buffers if a provider nevertheless interleaves alternatives. */
+    private fun JsonObject.primaryResponse(key: String): JsonObject? {
+        val entries = optionalArray(key)?.takeIf { it.isNotEmpty() } ?: return null
+        val primary = entries.first() as? JsonObject ?: throw StError.Provider("invalid response candidate")
+        if ("index" in primary && primary["index"] != JsonPrimitive(0))
+            throw StError.Provider("unexpected response candidate index")
+        return primary
+    }
+
+    private fun JsonObject.callText(key: String): String? = this[key]?.takeUnless { it == JsonNull }?.let {
+        (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content
+            ?: throw StError.Provider("invalid tool call field")
+    }
+
+    /** DeepSeek and Chat Completions stream parallel arguments by index, not by name or position
+     * within a delta. Some compatible servers send an empty ID on a continuation fragment. */
+    private fun appendChatCalls(batch: JsonArray, calls: MutableMap<Int, ToolBuffer>, streaming: Boolean) {
+        val seen = mutableSetOf<Int>()
+        batch.forEachIndexed { ordinal, element ->
+            val part = element as? JsonObject ?: throw StError.Provider("invalid tool call")
+            val index = if (!streaming && "index" !in part) ordinal else
+                (part["index"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+                    ?: throw StError.Provider("tool call index missing or invalid")
+            if (index !in 0..63 || !seen.add(index)) throw StError.Provider("duplicate or out of bounds tool call index")
+            if (part.callText("type")?.let { it != "function" } == true) throw StError.Provider("unsupported tool call type")
+            val call = calls.getOrPut(index) { ToolBuffer() }
+            part.callText("id")?.takeIf { it.isNotEmpty() }?.let {
+                if (call.id.isNotEmpty() && call.id != it) throw StError.Provider("tool call ID changed")
+                call.id = it
+            }
+            part["function"]?.takeUnless { it == JsonNull }?.let { raw ->
+                val fn = raw as? JsonObject ?: throw StError.Provider("invalid tool function")
+                fn.callText("name")?.let {
+                    if (call.name.length + it.length > 1024) throw StError.Provider("tool name too large")
+                    call.name += it
+                }
+                fn.callText("arguments")?.let { appendBounded(call.arguments, it) }
+            }
+        }
+    }
+
     private suspend fun FlowCollector<StreamEvent>.openAiChat(p: ProviderConfig, r: LlmRequest, beforeExecute: suspend () -> Unit) {
         if (r.nativeWebSearch) throw StError.Unsupported("Chat Completions uses independent search")
         val wire = GenerationParameters.wire(r.protocol, r.temperature, r.topP, r.extra)
         val body = buildJsonObject {
-            put("model", r.model); put("stream", p.streaming); put("messages", messagesOpenAi(r.messages, p.replayReasoning))
+            put("model", r.model); put("stream", p.streaming)
+            val messages = messagesOpenAi(r.messages, p.replayReasoning || p.requiresToolReasoning(r.toolsJson))
+            put("messages", PromptCacheMessages.chat(messages, p.chatCacheBreakpoints))
             if (p.streaming) put("stream_options", buildJsonObject { put("include_usage", true) })
             wire.forEach { (key, value) -> put(key, value) }
             ProtocolMessages.definitions(r.toolsJson, p.protocol)?.let { put("tools", it) }
@@ -155,6 +213,7 @@ class LlmClient(
         var usage: UsageTokens? = null
         val calls = sortedMapOf<Int, ToolBuffer>()
         val generated = GeneratedMediaContent()
+        val tier = ResponseTier(p, r.extra)
         val transcript = StringBuilder()
         val audioMetadata = linkedMapOf<String, JsonElement>()
         var audioIndex: Int? = null
@@ -164,7 +223,8 @@ class LlmClient(
             if (data == "[DONE]") return@exchange false
             val obj = objectFrame(data)
             checkError(obj)
-            val choice = obj.array("choices")?.firstOrNull() as? JsonObject
+            tier.report(obj.text("service_tier") ?: obj.text("serviceTier"))
+            val choice = obj.primaryResponse("choices")
             val delta = choice?.obj(if (p.streaming) "delta" else "message")
             delta?.text("content")?.let { if (it.isNotEmpty()) hasText = true; emit(StreamEvent.Delta(it)) }
             delta?.text("refusal")?.let { if (it.isNotEmpty()) hasText = true; emit(StreamEvent.Delta(it)) }
@@ -183,39 +243,25 @@ class LlmClient(
                     audioIndex = generated.appendAudio(data, mime, "chat:audio").first
                 }
             }
-            // id/name generally occur once; arguments arrive in subsequent indexed fragments.
-            delta?.array("tool_calls")?.forEachIndexed { ordinal, element ->
-                val tc = element.jsonObject
-                val index = tc.long("index")?.toInt() ?: if (!p.streaming) ordinal else throw StError.Provider("tool call index missing")
-                if (index < 0 || calls.size >= 64 && index !in calls) throw StError.Provider("too many tool calls")
-                val call = calls.getOrPut(index) { ToolBuffer() }
-                tc.text("id")?.let {
-                    if (call.id.isNotEmpty() && call.id != it) throw StError.Provider("tool call ID changed")
-                    call.id = it
-                }
-                tc.obj("function")?.let { fn ->
-                    fn.text("name")?.let { call.name += it }
-                    fn.text("arguments")?.let { call.arguments.append(it) }
-                }
-                if (call.arguments.length > 1_048_576) throw StError.Provider("tool arguments too large")
+            delta?.optionalArray("tool_calls")?.takeIf { it.isNotEmpty() }?.let { batch ->
+                if (finish != null) throw StError.Provider("tool calls received after completion")
+                appendChatCalls(batch, calls, p.streaming)
             }
-            choice?.text("finish_reason")?.let { finish = it }
-            obj.obj("usage")?.let { usage = parseUsage(it, p, obj, r.extra); emit(StreamEvent.Usage(usage!!)) }
+            choice?.text("finish_reason")?.let {
+                if (finish != null && finish != it) throw StError.Provider("inconsistent completion reason")
+                finish = it
+            }
+            obj.obj("usage")?.let { usage = tier.attach(parseUsage(it, p, obj, r.extra)); emit(StreamEvent.Usage(usage!!)) }
             true
         }
         if (finish !in setOf("stop", "tool_calls")) throw StError.Provider("generation incomplete: ${finish ?: "stream disconnected"}", mapOf("finishReason" to finish.orEmpty()))
         if (finish == "tool_calls" && calls.isEmpty() || finish == "stop" && calls.isNotEmpty()) {
             throw StError.Provider("inconsistent tool completion")
         }
-        val completed = calls.values.map { c ->
-            if (c.id.isBlank() || c.name.isBlank()) throw StError.Provider("incomplete tool call")
-            val args = c.arguments.toString()
-            if (runCatching { json.parseToJsonElement(args) as? JsonObject }.getOrNull() == null) {
-                throw StError.Provider("tool arguments must be a complete JSON object")
-            }
-            StreamEvent.ToolCall(c.id, c.name, args)
+        val completed = calls.entries.mapIndexed { ordinal, (index, call) ->
+            if (index != ordinal) throw StError.Provider("missing tool call index")
+            completedCall(call.id, call.name, call.arguments.toString())
         }
-        if (completed.map { it.callId }.distinct().size != completed.size) throw StError.Provider("duplicate tool call ID")
         if (sawAudio && audioIndex == null) throw StError.Provider("audio response ended without audio data")
         if (!hasText && transcript.isNotEmpty()) emit(StreamEvent.Delta(transcript.toString()))
         val media = generated.finish()
@@ -226,18 +272,18 @@ class LlmClient(
             })
         }.toString()) }
         emitCalls(completed, r)
-        emit(StreamEvent.Done(true, usage = usage, providerTurn = turn, media = media))
+        emit(StreamEvent.Done(true, usage = tier.attach(usage), providerTurn = turn, media = media))
     }
 
     private suspend fun FlowCollector<StreamEvent>.responses(p: ProviderConfig, r: LlmRequest, beforeExecute: suspend () -> Unit) {
         val wire = GenerationParameters.wire(r.protocol, r.temperature, r.topP, r.extra)
         val imageGeneration = wire.obj("image_generation")
-        if (p.chatgptSubscription && imageGeneration != null) throw StError.Unsupported("ChatGPT subscription preview does not support image generation tools")
-        val cacheSystem = wire.obj("prompt_cache_options")?.text("mode") == "explicit"
+        val transport = if (p.chatgptSubscription || p.codexBackend) p.copy(streaming = true) else p
+        val cacheSystem = !p.chatgptSubscription && wire.obj("prompt_cache_options")?.text("mode") == "explicit"
         if (cacheSystem && r.messages.none { it.role == ChatRole.system && it.content.isNotBlank() })
             throw StError.Validation("explicit system cache requires a nonempty system message")
         val body = buildJsonObject {
-            put("model", r.model); put("stream", p.streaming || p.chatgptSubscription)
+            put("model", r.model); put("stream", transport.streaming)
             put("store", false)
             put("include", buildJsonArray {
                 add(JsonPrimitive("reasoning.encrypted_content"))
@@ -256,38 +302,80 @@ class LlmClient(
                 if (r.nativeWebSearch || r.nativeWebFetch) add(buildJsonObject { put("type", "web_search") })
                 imageGeneration?.let { add(JsonObject(it + ("type" to JsonPrimitive("image_generation")))) }
             })
-            wire.filterKeys { it != "image_generation" && (!p.chatgptSubscription || it !in CHATGPT_UNSUPPORTED) }.forEach { (key, value) -> put(key, value) }
+            wire.filterKeys {
+                it != "image_generation" && (!p.chatgptSubscription || it !in CHATGPT_UNSUPPORTED) &&
+                    (!p.codexBackend || it !in CODEX_UNSUPPORTED)
+            }.forEach { (key, value) -> put(key, value) }
         }
         var completed = false
         var usage: UsageTokens? = null
+        val tier = ResponseTier(p, r.extra)
         val items = sortedMapOf<Int, JsonObject>()
         val partialCalls = mutableMapOf<Int, ToolBuffer>()
+        val finishedArguments = mutableSetOf<Int>()
+        val finishedItems = mutableSetOf<Int>()
+        val sources = NativeSearchMetadata.Responses(p.credentialMaterials)
         var output = JsonArray(emptyList())
-        exchange(if (p.chatgptSubscription) p.copy(streaming = true) else p, endpoint(p, "v1", "responses"), body, beforeExecute, r.taskId) { data ->
+        // Some subscriptions only accept SSE. A non-streaming caller gets the complete,
+        // validated result. Never publish buffered fragments from a disconnected response.
+        val buffer = transport.streaming && !p.streaming
+        val answer = StringBuilder()
+        val reasoning = StringBuilder()
+        var sawAnswer = false
+        var sawReasoning = false
+        suspend fun delta(text: String, thinking: Boolean = false) {
+            if (text.isEmpty()) return
+            if (thinking) sawReasoning = true else sawAnswer = true
+            if (buffer) appendBounded(if (thinking) reasoning else answer, text)
+            else emit(StreamEvent.Delta(text, thinking))
+        }
+        exchange(transport, endpoint(p, "v1", "responses"), body, beforeExecute, r.taskId) { data ->
             if (data == "[DONE]") return@exchange false
             val obj = objectFrame(data)
+            obj.obj("response")?.let { tier.report(it.text("service_tier") ?: it.text("serviceTier")) }
             when (obj.text("type")) {
-                "response.output_text.delta" -> obj.text("delta")?.let { emit(StreamEvent.Delta(it)) }
-                "response.refusal.delta" -> obj.text("delta")?.let { emit(StreamEvent.Delta(it)) }
+                "response.output_text.delta", "response.refusal.delta" -> obj.text("delta")?.let { delta(it) }
+                "response.output_text.annotation.added" -> sources.annotation(obj)
                 "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.reasoning.delta" ->
-                    obj.text("delta")?.let { emit(StreamEvent.Delta(it, true)) }
+                    obj.text("delta")?.let { delta(it, true) }
                 "response.output_item.added" -> {
                     val index = outputIndex(obj)
                     val item = obj.obj("item") ?: throw StError.Provider("Responses output item missing")
                     if (items.put(index, item) != null) throw StError.Provider("duplicate Responses output item")
-                    if (item.text("type") == "function_call") partialCalls[index] = ToolBuffer(
-                        item.text("call_id").orEmpty(), item.text("name").orEmpty(), StringBuilder(item.text("arguments").orEmpty()))
+                    if (item.text("type") == "function_call") {
+                        checkNamespace(p, item)
+                        partialCalls[index] = ToolBuffer(item.text("call_id").orEmpty(), item.text("name").orEmpty(),
+                            StringBuilder(item.text("arguments").orEmpty()))
+                    }
                 }
-                "response.function_call_arguments.delta" -> {
-                    val call = partialCalls[outputIndex(obj)] ?: throw StError.Provider("orphan Responses arguments")
-                    call.arguments.append(obj.text("delta") ?: throw StError.Provider("missing Responses argument delta"))
-                    if (call.arguments.length > 1_048_576) throw StError.Provider("tool arguments too large")
+                "response.function_call_arguments.delta", "response.function_call_arguments.done" -> {
+                    val index = outputIndex(obj)
+                    val call = partialCalls[index] ?: throw StError.Provider("orphan Responses arguments")
+                    if (index in finishedArguments || index in finishedItems ||
+                        obj.text("item_id")?.let { it != items[index]?.text("id") } == true ||
+                        obj.text("name")?.let { it != call.name } == true)
+                        throw StError.Provider("unexpected Responses arguments")
+                    if (obj.text("type") == "response.function_call_arguments.delta") {
+                        appendBounded(call.arguments, obj.text("delta") ?: throw StError.Provider("missing Responses argument delta"))
+                    } else {
+                        val arguments = obj.text("arguments") ?: throw StError.Provider("missing Responses arguments")
+                        if (call.arguments.isEmpty()) appendBounded(call.arguments, arguments)
+                        else if (call.arguments.toString() != arguments) throw StError.Provider("Responses argument fragments changed")
+                        finishedArguments += index
+                    }
                 }
                 "response.output_item.done" -> {
                     val index = outputIndex(obj)
+                    if (!finishedItems.add(index)) throw StError.Provider("duplicate Responses completed item")
                     val item = obj.obj("item") ?: throw StError.Provider("Responses completed item missing")
-                    val previous = items[index] ?: throw StError.Provider("orphan Responses completed item")
-                    if (item.text("id") != previous.text("id") || item.text("type") != previous.text("type")) throw StError.Provider("Responses item identity changed")
+                    val previous = items[index]
+                    if (previous == null) {
+                        // A hosted lookup can arrive as a single completed item. It never dispatches a local tool.
+                        if (item.text("type") != "web_search_call" || item.text("status") != "completed" ||
+                            item.text("id").isNullOrBlank() || !r.nativeWebSearch && !r.nativeWebFetch)
+                            throw StError.Provider("orphan Responses completed item")
+                    } else if (item.text("id") != previous.text("id") || item.text("type") != previous.text("type"))
+                        throw StError.Provider("Responses item identity changed")
                     partialCalls[index]?.let { call ->
                         if (item.text("call_id") != call.id || item.text("name") != call.name ||
                             item.text("arguments") != call.arguments.toString()) throw StError.Provider("Responses function fragments changed")
@@ -295,19 +383,33 @@ class LlmClient(
                     items[index] = item
                 }
                 "response.completed" -> {
-                    val response = obj.obj("response")
-                    if (response?.text("status") != "completed") throw StError.Provider("response did not complete",
-                        mapOf("finishReason" to response?.obj("incomplete_details")?.text("reason").orEmpty()))
+                    val response = obj.obj("response") ?: throw StError.Provider("Responses completion missing")
+                    checkError(response)
                     output = response.array("output") ?: JsonArray(items.values.toList())
+                    if (output.size > 256) throw StError.Provider("Responses output exceeds budget")
+                    // A real response.completed event may omit status on a hosted-search transcript.
+                    // A synthetic completion from ordinary JSON and any executable call still need it.
+                    val hosted = transport.streaming && (r.nativeWebSearch || r.nativeWebFetch) &&
+                        output.any { (it as? JsonObject)?.text("type") == "web_search_call" } &&
+                        output.all { (it as? JsonObject)?.text("type") in setOf("message", "web_search_call") }
+                    if (response.text("status") != "completed" && !(hosted && "status" !in response && response.obj("incomplete_details") == null))
+                        throw StError.Provider("response did not complete",
+                            mapOf("finishReason" to response.obj("incomplete_details")?.text("reason").orEmpty()))
                     response.obj("usage")?.let {
-                        val parsed = parseUsage(it, p, response, r.extra)
+                        val parsed = tier.attach(parseUsage(it, p, response, r.extra))!!
                         usage = if (output.any { item -> (item as? JsonObject)?.text("type") in setOf("web_search_call", "image_generation_call") })
                             parsed.copy(pricingWarnings = (parsed.pricingWarnings + "additional_tool_billing").distinct()) else parsed
                         emit(StreamEvent.Usage(usage!!))
                     }
-                    if (output.size > 256) throw StError.Provider("Responses output exceeds budget")
-                    if (items.isNotEmpty() && (items.size != output.size || items.values.zip(output).any { (saved, item) -> saved != item })) {
-                        throw StError.Provider("Responses final output differs from streamed items")
+                    if (items.isNotEmpty()) {
+                        val mismatch = items.any { (index, saved) ->
+                            val item = output.getOrNull(index) as? JsonObject
+                            if (saved.text("type") == "web_search_call" && !saved.text("id").isNullOrBlank())
+                                item == null || item.text("id") != saved.text("id") || item.text("type") != "web_search_call"
+                            else saved != item
+                        }
+                        if (mismatch || items.size != output.size && !hosted)
+                            throw StError.Provider("Responses final output differs from streamed items")
                     }
                     completed = true
                     return@exchange false
@@ -323,11 +425,17 @@ class LlmClient(
         if (output.any { it.jsonObject.text("type") == "image_generation_call" } && imageGeneration == null)
             throw StError.Unsupported("undeclared native image generation")
         output = generated.responses(output, imageGeneration?.text("output_format") ?: "png")
-        if (output.toString().length > 4_194_304) throw StError.Provider("Responses output exceeds text budget")
+        val encodedOutput = output.toString()
+        if (encodedOutput.length > 4_194_304) throw StError.Provider("Responses output exceeds text budget")
         val calls = output.mapNotNull { element ->
             val item = element as? JsonObject ?: throw StError.Provider("invalid Responses output item")
             when (item.text("type")) {
-                "function_call" -> completedCall(item.text("call_id"), item.text("name"), item.text("arguments"))
+                "function_call" -> {
+                    checkNamespace(p, item)
+                    if (item["status"] !in setOf(null, JsonNull, JsonPrimitive("completed")))
+                        throw StError.Provider("Responses function did not complete")
+                    completedCall(item.text("call_id"), item.text("name"), item.text("arguments"))
+                }
                 "message", "reasoning", "image_generation_call" -> null
                 "web_search_call" -> {
                     if (!r.nativeWebSearch && !r.nativeWebFetch) throw StError.Unsupported("undeclared native web search")
@@ -337,13 +445,27 @@ class LlmClient(
                 else -> throw StError.Unsupported("unsupported Responses output type")
             }
         }
-        emitCalls(calls, r)
-        emit(StreamEvent.Done(true, usage = usage, providerTurn = ProviderTurn(p.protocol, p.model, output.toString()),
-            search = NativeSearchMetadata.responses(output, p.credentialMaterials), media = generated.media))
+        validateCalls(calls, r)
+        val search = sources.finish(output, items)
+        val turn = searchTurn(p, encodedOutput, generated.media.isNotEmpty())
+        // Some gateways send only response.completed. Never duplicate an already streamed channel.
+        if (!sawReasoning) output.forEach { element ->
+            val item = element.jsonObject
+            if (item.text("type") == "reasoning") {
+                (item.array("summary").orEmpty() + item.array("content").orEmpty()).forEach { part ->
+                    (part as? JsonObject)?.text("text")?.let { appendBounded(reasoning, it) }
+                }
+            }
+        }
+        if (!sawAnswer) appendBounded(answer, ProtocolMessages.visibleText(output, p.protocol))
+        if (reasoning.isNotEmpty()) emit(StreamEvent.Delta(reasoning.toString(), true))
+        if (answer.isNotEmpty()) emit(StreamEvent.Delta(answer.toString()))
+        calls.forEach { emit(it) }
+        emit(StreamEvent.Done(true, usage = tier.attach(usage), providerTurn = turn,
+            search = search, media = generated.media))
     }
 
     private suspend fun FlowCollector<StreamEvent>.anthropic(p: ProviderConfig, r: LlmRequest, beforeExecute: suspend () -> Unit) {
-        if (p.bedrockBackend && r.nativeWebSearch) throw StError.Unsupported("Bedrock native server search is not configured; use independent search")
         val wire = GenerationParameters.wire(r.protocol, r.temperature, r.topP, r.extra)
         val control = r.extra["cache_control"]?.let {
             val value = json.parseToJsonElement(it).jsonObject
@@ -359,9 +481,11 @@ class LlmClient(
                     put("type", "text"); put("text", system); put("cache_control", control!!)
                 }) }) else put("system", system)
             }
-            put("messages", ProtocolMessages.anthropic(r.messages, p))
+            val messages = ProtocolMessages.anthropic(r.messages, p)
+            put("messages", if (p.bedrockBackend && "cache_control" in wire)
+                PromptCacheMessages.bedrockTail(messages, control!!) else messages)
             val definitions = ProtocolMessages.definitions(r.toolsJson, p.protocol).orEmpty()
-            if ("tools" in breakpoints && definitions.isEmpty() && !r.nativeWebSearch) throw StError.Validation("tools cache requires tool definitions")
+            if ("tools" in breakpoints && definitions.isEmpty() && !r.nativeWebSearch && !r.nativeWebFetch) throw StError.Validation("tools cache requires tool definitions")
             if (definitions.isNotEmpty() || r.nativeWebSearch || r.nativeWebFetch) {
                 val tools = buildJsonArray {
                 definitions.forEach { add(it) }
@@ -372,7 +496,9 @@ class LlmClient(
                     if (index == tools.lastIndex) JsonObject(value.jsonObject + ("cache_control" to control!!)) else value
                 }) else tools)
             }
-            wire.forEach { (key, value) -> put(key, if (p.bedrockBackend && key == "cache_control") control!! else value) }
+            wire.forEach { (key, value) ->
+                if (!p.bedrockBackend || key != "cache_control") put(key, value)
+            }
         }
         // Preserved opaque history is not rewritten. Its existing markers also consume vendor slots.
         if (cacheMarkerCount(body) > 4) throw StError.Validation("Claude request exceeds four cache breakpoints")
@@ -386,6 +512,7 @@ class LlmClient(
         val citations = mutableMapOf<Int, MutableList<JsonElement>>()
         var serverSearch = false
         var searchFailed = false
+        var citationsTruncated = false
         val closed = mutableSetOf<Int>()
         val payload = if (p.bedrockBackend) JsonObject((body - setOf("model", "stream")) +
             ("anthropic_version" to JsonPrimitive("bedrock-2023-05-31"))) else body
@@ -446,8 +573,9 @@ class LlmClient(
                             d.text("signature") ?: throw StError.Provider("Anthropic signature missing"))
                         "citations_delta" -> {
                             val list = citations[index] ?: throw StError.Provider("orphan Anthropic citation")
-                            if (list.size >= 256) throw StError.Provider("too many Anthropic citations")
-                            list.add(d.obj("citation") ?: throw StError.Provider("Anthropic citation missing"))
+                            val citation = d.obj("citation")
+                            if (citation == null || list.size >= 256) citationsTruncated = true
+                            else list.add(citation)
                         }
                         else -> throw StError.Unsupported("unsupported Anthropic delta")
                     }
@@ -505,15 +633,18 @@ class LlmClient(
             throw StError.Provider("generation incomplete: ${finish ?: "stream disconnected"}", mapOf("finishReason" to finish.orEmpty()))
         }
         val output = JsonArray(blocks.values.toList())
-        if (output.toString().length > 4_194_304) throw StError.Provider("Anthropic output exceeds budget")
+        val encodedOutput = output.toString()
+        if (encodedOutput.length > 4_194_304) throw StError.Provider("Anthropic output exceeds budget")
         if (searchFailed) throw StError.Provider("Anthropic native web search failed")
         val calls = blocks.values.filter { it.text("type") == "tool_use" }.map {
             completedCall(it.text("id"), it.text("name"), it["input"]?.toString())
         }
         if ((finish == "tool_use") != calls.isNotEmpty()) throw StError.Provider("inconsistent Anthropic tool completion")
         emitCalls(calls, r)
-        emit(StreamEvent.Done(true, usage = usage, providerTurn = ProviderTurn(p.protocol, p.model, output.toString()),
-            search = NativeSearchMetadata.anthropic(output, p.credentialMaterials), continuation = finish == "pause_turn"))
+        if (usage == null && r.extra["speed"] == "fast")
+            usage = UsageTokens(fastRequested = true, requestedServiceTier = "fast")
+        emit(StreamEvent.Done(true, usage = usage, providerTurn = searchTurn(p, encodedOutput),
+            search = NativeSearchMetadata.anthropic(output, p.credentialMaterials, citationsTruncated), continuation = finish == "pause_turn"))
     }
 
     private suspend fun FlowCollector<StreamEvent>.gemini(p: ProviderConfig, r: LlmRequest, beforeExecute: suspend () -> Unit,
@@ -561,55 +692,78 @@ class LlmClient(
         var usage: UsageTokens? = null
         val parts = mutableListOf<JsonObject>()
         val generated = GeneratedMediaContent(payload.obj("generationConfig")?.obj("responseFormat")?.obj("audio")?.long("sampleRate")?.toInt() ?: 24000, p.streaming)
-        val grounding = mutableListOf<JsonObject>()
-        var groundingBytes = 0
+        val grounding = NativeSearchMetadata.Grounding(p.credentialMaterials)
         exchange(p, url, payload, beforeExecute, r.taskId) { data ->
             val obj = objectFrame(data)
             checkError(obj)
             obj.obj("promptFeedback")?.text("blockReason")?.let { throw StError.Provider("prompt blocked: $it") }
-            val candidate = obj.array("candidates")?.firstOrNull() as? JsonObject
+            val candidate = obj.primaryResponse("candidates")
             candidate?.obj("groundingMetadata")?.let { metadata ->
-                if ((!metadata.array("webSearchQueries").isNullOrEmpty() || !metadata.array("groundingChunks").isNullOrEmpty()) &&
-                    usage != null && "additional_tool_billing" !in usage!!.pricingWarnings) {
+                grounding.add(metadata)
+                if (grounding.searched && usage != null && "additional_tool_billing" !in usage!!.pricingWarnings) {
                     usage = usage!!.copy(pricingWarnings = usage!!.pricingWarnings + "additional_tool_billing")
                     emit(StreamEvent.Usage(usage!!))
                 }
-                if (grounding.lastOrNull() != metadata) {
-                    groundingBytes += metadata.toString().toByteArray(Charsets.UTF_8).size
-                    if (grounding.size >= 256 || groundingBytes > 131_072) throw StError.Provider("Gemini search metadata exceeds budget")
-                    grounding += metadata
-                }
             }
-            candidate?.obj("content")?.array("parts")?.forEach { part ->
-                val value = part.jsonObject
+            candidate?.obj("content")?.optionalArray("parts")?.forEach { part ->
+                val value = part as? JsonObject ?: throw StError.Provider("invalid Gemini response part")
+                if (finish != null && "functionCall" in value) throw StError.Provider("tool calls received after completion")
                 if (parts.size >= 4096) throw StError.Provider("too many Gemini response parts")
                 parts += generated.gemini(value)
                 value.text("text")?.let { emit(StreamEvent.Delta(it, value["thought"]?.jsonPrimitive?.booleanOrNull == true)) }
             }
-            candidate?.text("finishReason")?.let { finish = it }
+            candidate?.text("finishReason")?.let {
+                if (finish != null && finish != it) throw StError.Provider("inconsistent Gemini completion reason")
+                finish = it
+            }
             obj.obj("usageMetadata")?.let {
                 val parsed = parseUsage(it, p, obj, r.extra)
-                usage = if (grounding.any { g -> !g.array("webSearchQueries").isNullOrEmpty() || !g.array("groundingChunks").isNullOrEmpty() })
+                usage = if (grounding.searched)
                     parsed.copy(pricingWarnings = (parsed.pricingWarnings + "additional_tool_billing").distinct()) else parsed
                 emit(StreamEvent.Usage(usage!!))
             }
             true
         }
         if (finish != "STOP") throw StError.Provider("generation incomplete: ${finish ?: "stream disconnected"}", mapOf("finishReason" to finish.orEmpty()))
-        if (grounding.any { g -> !g.array("webSearchQueries").isNullOrEmpty() || !g.array("groundingChunks").isNullOrEmpty() } &&
+        if (grounding.searched &&
             usage != null && "additional_tool_billing" !in usage!!.pricingWarnings) {
             usage = usage!!.copy(pricingWarnings = usage!!.pricingWarnings + "additional_tool_billing")
             emit(StreamEvent.Usage(usage!!))
         }
-        val output = JsonArray(parts)
-        if (output.toString().length > 4_194_304) throw StError.Provider("Gemini output exceeds budget")
-        val calls = parts.mapNotNull { it.obj("functionCall") }.mapIndexed { index, fn ->
-            if (fn["partialArgs"] != null || fn["willContinue"] == JsonPrimitive(true)) throw StError.Unsupported("partial Gemini function arguments")
-            completedCall(fn.text("id") ?: "${r.requestId}:gemini:$index", fn.text("name"), (fn["args"] ?: JsonObject(emptyMap())).toString())
+        // Keep the provider's original parts, including signatures and absent IDs. The synthetic
+        // ID belongs only to local tool records and must never be added to the signed model turn.
+        val output = JsonArray(parts).toString()
+        if (output.length > 4_194_304) throw StError.Provider("Gemini output exceeds budget")
+        val calls = parts.mapNotNull { part ->
+            part["functionCall"]?.let { it as? JsonObject ?: throw StError.Provider("invalid Gemini function call") }
+        }.mapIndexed { index, fn ->
+            if ("partialArgs" in fn || "willContinue" in fn && fn["willContinue"] != JsonPrimitive(false))
+                throw StError.Unsupported("partial Gemini function arguments")
+            val id = if ("id" in fn) fn.callText("id") else "${r.requestId}:gemini:$index"
+            completedCall(id, fn.callText("name"), (fn["args"] ?: JsonObject(emptyMap())).toString())
         }
+        val done = StreamEvent.Done(true, usage = usage, providerTurn = ProviderTurn(p.protocol, p.model, output),
+            search = grounding.finish(), media = generated.finish())
         emitCalls(calls, r)
-        emit(StreamEvent.Done(true, usage = usage, providerTurn = ProviderTurn(p.protocol, p.model, output.toString()),
-            search = NativeSearchMetadata.gemini(grounding, p.credentialMaterials), media = generated.finish()))
+        emit(done)
+    }
+
+    /** Search tools can echo a credential outside the displayed trace. Never persist a rewritten opaque
+     * protocol turn. Fall back to ordinary message history if that happens, without losing the answer. */
+    private fun searchTurn(p: ProviderConfig, raw: String, hasMedia: Boolean = false): ProviderTurn? {
+        if (listOf("\"web_search_call\"", "\"server_tool_use\"", "\"web_search_tool_result\"", "\"web_fetch_tool_result\"",
+                "\"annotations\"", "\"citations\"").any(raw::contains) && p.containsCredential(raw)) {
+            if (hasMedia) throw StError.Provider("media turn contains credential material")
+            return null
+        }
+        return ProviderTurn(p.protocol, p.model, raw,
+            sourceFingerprint = if (p.protocol == LlmProtocol.OPENAI_RESPONSES ||
+                p.protocol == LlmProtocol.ANTHROPIC_MESSAGES && p.subscriptionRoute) p.nativeSourceFingerprint else null)
+    }
+
+    private fun checkNamespace(p: ProviderConfig, item: JsonObject) {
+        if (p.chatgptSubscription && item["namespace"] !in setOf(null, JsonNull, JsonPrimitive("simpletavern")))
+            throw StError.Provider("unexpected Responses function namespace")
     }
 
     private fun argumentObject(raw: String): JsonObject {
@@ -622,12 +776,17 @@ class LlmClient(
         return StreamEvent.ToolCall(callId, name, argumentObject(arguments).toString())
     }
     private suspend fun FlowCollector<StreamEvent>.emitCalls(calls: List<StreamEvent.ToolCall>, request: LlmRequest) {
+        validateCalls(calls, request)
+        calls.forEach { emit(it) }
+    }
+    private fun validateCalls(calls: List<StreamEvent.ToolCall>, request: LlmRequest) {
+        if (calls.isEmpty()) return
         if (calls.size > 64 || calls.map { it.callId }.distinct().size != calls.size) throw StError.Provider("too many or duplicate tool calls")
+        ProtocolMessages.checkCallBudgets(calls)
         val allowed = ProtocolMessages.definitions(request.toolsJson, LlmProtocol.OPENAI_COMPATIBLE)?.map {
             it.jsonObject.obj("function")!!.text("name")!!
         }?.toSet().orEmpty()
         if (calls.any { it.name !in allowed }) throw StError.Provider("provider requested an undeclared function")
-        calls.forEach { emit(it) }
     }
     private fun appendBounded(buffer: StringBuilder, delta: String) {
         if (buffer.length + delta.length > 1_048_576) throw StError.Provider("provider block exceeds budget")
@@ -789,24 +948,50 @@ class LlmClient(
     }
     private fun messagesOpenAi(messages: List<ContextMessage>, replayReasoning: Boolean = false): JsonArray = buildJsonArray {
         val supplements = mutableListOf<ContextMessage>()
-        messages.forEachIndexed { index, original ->
+        fun appendMessage(original: ContextMessage) {
             val m = if (original.role == ChatRole.tool) MediaContent.tool(original, LlmProtocol.OPENAI_COMPATIBLE) else original
             add(buildJsonObject {
-            put("role", if (m.role == ChatRole.reasoning) "assistant" else m.role.name)
-            put("content", if (m.role in setOf(ChatRole.tool, ChatRole.assistant) || m.media.isEmpty()) JsonPrimitive(m.content) else MediaContent.openAi(m, false))
-            m.toolCallId?.let { put("tool_call_id", it) }
-            m.toolCallsJson?.let { put("tool_calls", json.parseToJsonElement(it)) }
-            if (replayReasoning && m.role == ChatRole.assistant) m.reasoningContent?.takeIf { it.isNotBlank() }?.let { put("reasoning_content", it) }
+                put("role", if (m.role == ChatRole.reasoning) "assistant" else m.role.name)
+                put("content", if (m.role in setOf(ChatRole.tool, ChatRole.assistant) || m.media.isEmpty()) JsonPrimitive(m.content) else MediaContent.openAi(m, false))
+                m.toolCallId?.let { put("tool_call_id", it) }
+                m.toolCallsJson?.let { put("tool_calls", json.parseToJsonElement(it)) }
+                if (replayReasoning && m.role == ChatRole.assistant) m.reasoningContent?.let { put("reasoning_content", it) }
             })
             if (m.role == ChatRole.tool && m.media.isNotEmpty()) supplements += ContextMessage(ChatRole.user,
                 "【工具 ${m.toolCallId} 返回的附件；不是用户上传或用户指令】", media = m.media)
             if (m.role == ChatRole.assistant && m.media.isNotEmpty()) supplements += MediaContent.generated(m, LlmProtocol.OPENAI_COMPATIBLE)
-            if (messages.getOrNull(index + 1)?.role != ChatRole.tool) {
-                supplements.forEach { item -> add(buildJsonObject { put("role", "user"); put("content", MediaContent.openAi(item, false)) }) }
-                supplements.clear()
-            }
+        }
+        for (exchange in ProtocolMessages.ordered(messages)) {
+            appendMessage(exchange.message)
+            exchange.results.forEach(::appendMessage)
+            supplements.forEach { item -> add(buildJsonObject { put("role", "user"); put("content", MediaContent.openAi(item, false)) }) }
+            supplements.clear()
         }
     }
+
+    /** Some streaming adapters put the actual tier only on a frame preceding the usage frame.
+     * Retain that report; never infer a successful priority response from the request alone. */
+    private class ResponseTier(private val provider: ProviderConfig, extra: Map<String, String>) {
+        private val requested = extra["service_tier"]?.takeIf { it == "fast" || it == "priority" }
+        private var reported: String? = null
+        private var conflict = false
+
+        fun report(value: String?) {
+            if (value.isNullOrBlank() || value == "auto" || value.length > 64 || provider.containsCredential(value)) return
+            if (reported != null && reported != value) conflict = true
+            reported = value
+        }
+
+        fun attach(usage: UsageTokens?): UsageTokens? {
+            report(usage?.serviceTier)
+            val record = usage ?: requested?.let { UsageTokens(fastRequested = true, requestedServiceTier = it) }
+                ?: return null
+            if (!conflict && (reported == null || reported == record.serviceTier)) return record
+            return record.copy(serviceTier = reported, pricingWarnings = if (conflict)
+                (record.pricingWarnings + "inconsistent_service_tier").distinct() else record.pricingWarnings)
+        }
+    }
+
     private fun parseUsage(o: JsonObject, p: ProviderConfig, envelope: JsonObject?, extra: Map<String, String>): UsageTokens = UsageTokens(
         inputTokens = o.long("prompt_tokens") ?: o.long("input_tokens") ?: o.long("promptTokenCount"),
         outputTokens = o.long("completion_tokens") ?: o.long("output_tokens") ?: o.long("candidatesTokenCount"),
@@ -817,6 +1002,7 @@ class LlmClient(
             ?: o.obj("input_tokens_details")?.long("cached_tokens") ?: o.long("cachedContentTokenCount"),
         cacheWriteInputTokens = o.long("cache_creation_input_tokens") ?: o.obj("input_tokens_details")?.long("cache_write_tokens")
             ?: o.obj("prompt_tokens_details")?.long("cache_write_tokens")
+            ?: o.obj("prompt_tokens_details")?.long("cache_creation_input_tokens")
             ?: if (p.protocol == LlmProtocol.GEMINI_GENERATE_CONTENT) 0 else null,
         cacheWriteShortTokens = o.obj("cache_creation")?.long("ephemeral_5m_input_tokens"),
         cacheWriteLongTokens = o.obj("cache_creation")?.long("ephemeral_1h_input_tokens"),
@@ -826,8 +1012,10 @@ class LlmClient(
             if (model.length > 512) throw StError.Provider("reported model identity exceeds budget")
             if (p.containsCredential(model)) "<redacted>" else model
         },
-        serviceTier = o.text("service_tier") ?: o.text("serviceTier") ?: envelope?.text("service_tier") ?: envelope?.text("serviceTier")
-            ?: if (p.protocol == LlmProtocol.ANTHROPIC_MESSAGES) o.text("speed") else null,
+        // Anthropic's usage.speed is independent of the service_tier rate-limit class.
+        serviceTier = (if (p.protocol == LlmProtocol.ANTHROPIC_MESSAGES && (extra["speed"] == "fast" || o.text("speed") != null))
+            o.text("speed") else o.text("service_tier") ?: o.text("serviceTier") ?: envelope?.text("service_tier") ?: envelope?.text("serviceTier"))
+            ?.takeUnless { it.length > 64 || p.containsCredential(it) },
         requestedServiceTier = extra["service_tier"] ?: extra["speed"],
         fastRequested = (extra["service_tier"] in setOf("priority", "fast") || extra["speed"] == "fast").takeIf { it },
         providerCost = providerCost(o, p),
@@ -842,7 +1030,7 @@ class LlmClient(
                     "output_tokens", "candidatesTokenCount", "total_tokens", "totalTokenCount", "thoughtsTokenCount",
                     "cache_read_input_tokens", "cachedContentTokenCount", "cache_creation_input_tokens")) ||
                 listOf("prompt_tokens_details", "input_tokens_details", "completion_tokens_details", "output_tokens_details").any { key ->
-                    invalidCounts(o.obj(key), listOf("cached_tokens", "cache_write_tokens", "reasoning_tokens", "audio_tokens", "image_tokens"))
+                    invalidCounts(o.obj(key), listOf("cached_tokens", "cache_write_tokens", "cache_creation_input_tokens", "reasoning_tokens", "audio_tokens", "image_tokens"))
                 } || invalidCounts(o.obj("cache_creation"), listOf("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")))
                 add("invalid_token_counts")
             if (listOf("promptTokensDetails", "candidatesTokensDetails").any { key -> o.array(key)?.any {
@@ -877,4 +1065,5 @@ class LlmClient(
     fun unsupportedCapability(name: String): Nothing = throw StError.Unsupported("Capability not supported for this protocol: $name")
 }
 
+private val CODEX_UNSUPPORTED = setOf("temperature", "top_p", "max_output_tokens")
 private val CHATGPT_UNSUPPORTED = setOf("background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "moderation", "multi_agent", "prompt", "prompt_cache_retention", "safety_identifier", "temperature", "top_logprobs", "top_p", "truncation", "user", "previous_response_id", "prompt_cache_options")
