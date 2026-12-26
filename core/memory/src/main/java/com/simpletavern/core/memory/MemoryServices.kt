@@ -21,7 +21,7 @@ class MemoryService(
     usage: UsageStore,
     scope: CoroutineScope,
     resolveProvider: suspend (ChatSession) -> ProviderConfig,
-    content: ContentRepository,
+    private val content: ContentRepository,
     resolveMaintenanceProvider: suspend (ChatSession) -> ProviderConfig,
 ) {
     suspend fun get(chatId: String) = store.getMemory(chatId)
@@ -65,8 +65,8 @@ class MemoryService(
         Unit
     }
 
-    private val summaries = MemorySummaryService(store, chats, tasks, llm, usage, scope, resolveProvider)
     private val regex = ContentRegexService(store, chats, content)
+    private val summaries = MemorySummaryService(store, chats, tasks, llm, usage, scope, resolveProvider, regex)
     private val maintenance = StateMaintenanceService(store, chats, content, tasks, llm, usage, scope, resolveMaintenanceProvider, regex)
     fun signalHostInterruption(reason: TaskTerminalReason) {
         summaries.signalHostInterruption(reason)
@@ -77,7 +77,14 @@ class MemoryService(
         regex.scan(chatId)
         return maintenance.start(chatId, true, includeKg, provider)
     }
+    suspend fun startMvuOnly(chatId: String, check: suspend (ProviderConfig?) -> Unit): TaskSnapshot {
+        check(null)
+        regex.scan(chatId)
+        return maintenance.start(chatId, maintainMvu = true, includeKg = false, check = check)
+    }
     suspend fun startKgUpdate(chatId: String, provider: ProviderConfig? = null) = maintenance.start(chatId, false, true, provider)
+    suspend fun startKgOnly(chatId: String, check: suspend (ProviderConfig?) -> Unit) =
+        maintenance.start(chatId, maintainMvu = false, includeKg = true, check = check)
     suspend fun startStateHistoryRebuild(chatId: String, maintainMvu: Boolean = true, includeKg: Boolean = true,
                                         provider: ProviderConfig? = null) = maintenance.rebuild(chatId, maintainMvu, includeKg, provider)
     suspend fun getStateMaintenance(id: String) = maintenance.get(id)
@@ -85,11 +92,28 @@ class MemoryService(
     suspend fun listMvuLogs(chatId: String, limit: Int = 100) = store.listMvuLogs(chatId, limit)
     suspend fun stopStateMaintenance(id: String, reason: TaskTerminalReason = TaskTerminalReason.USER_STOP) = maintenance.stop(id, reason)
     suspend fun markStateMaintenanceInterruptedOnProcessStart() = maintenance.recover()
-    suspend fun maybeAutoMaintain(chatId: String, throughMessageId: String): TaskSnapshot? {
-        regex.scan(chatId, throughMessageId)
-        return maintenance.maybeAuto(chatId, throughMessageId)
-    }
+    suspend fun maybeAutoMaintain(chatId: String, throughMessageId: String): TaskSnapshot? =
+        maintenance.maybeAuto(chatId, throughMessageId)
 
+    suspend fun loadContentRegex(scope: ContentRegexScope, id: String? = null) = regex.editor.load(scope, id)
+    suspend fun saveContentRegex(expected: ContentRegexSnapshot, edit: ContentRegexEdit) = regex.editor.save(expected, edit)
+    suspend fun contentRegexProjector(chatId: String): ContentRegexProjector = regex.projector(chatId)
+    suspend fun validateContentRegexRule(rule: ContentRegexRule) {
+        ContentRegexEngine.validateDraft(listOf(rule)).firstOrNull()?.let { throw StError.Validation(it.message) }
+    }
+    suspend fun previewContentRegexEdit(expected: ContentRegexSnapshot, edit: ContentRegexEdit, text: String,
+        role: ChatRole = ChatRole.assistant, reasoning: Boolean = false, opening: Boolean = false) =
+        previewRules(expected.resolve(edit), text, role, reasoning, opening)
+    suspend fun previewContentRegexRule(rule: ContentRegexRule, text: String, role: ChatRole = ChatRole.assistant,
+        reasoning: Boolean = false, opening: Boolean = false) =
+        previewRules(listOf(rule), text, role, reasoning, opening)
+    private suspend fun previewRules(rules: List<ContentRegexRule>, text: String, role: ChatRole,
+        reasoning: Boolean, opening: Boolean): ContentRegexOutput {
+        val full = ContentRegexEngine.previewDraft(text, rules, role, reasoning)
+        if (!opening || role != ChatRole.assistant || rules.none { it.skipOpeningMessage }) return full
+        val sent = ContentRegexEngine.previewDraft(text, rules.filterNot { it.skipOpeningMessage }, role, reasoning)
+        return sent.copy(displayText = full.displayText, errors = (sent.errors + full.errors).distinct())
+    }
     suspend fun effectiveContentRegexRules(chatId: String) = regex.listRules(chatId)
     suspend fun sessionContentRegexRules(chatId: String) = regex.sessionRules(chatId)
     suspend fun characterContentRegexRules(characterId: String) = regex.characterRules(characterId)
@@ -100,6 +124,8 @@ class MemoryService(
     suspend fun previewContentRegex(chatId: String, text: String, role: ChatRole = ChatRole.assistant) = regex.preview(chatId, text, role)
     suspend fun previewMessageContentRegex(chatId: String, messageId: String) = regex.previewMessage(chatId, messageId)
     suspend fun scanContentRegex(chatId: String, throughMessageId: String? = null) = regex.scan(chatId, throughMessageId)
+    suspend fun scanConfirmedContentRegex(chatId: String, check: suspend () -> Unit) =
+        regex.scanWindowRecords(chatId, check = check)
     suspend fun getContentRegexRecord(chatId: String, messageId: String) = regex.getRecord(chatId, messageId)
     suspend fun listContentRegexRecords(chatId: String, limit: Int = 100) = regex.records(chatId, limit)
     suspend fun pendingContentRegex(chatId: String, limit: Int = 100) = regex.pending(chatId, limit = limit)
@@ -123,6 +149,11 @@ class MemoryService(
 
     suspend fun startSummary(chatId: String, provider: ProviderConfig? = null, rebuild: Boolean = false) =
         summaries.start(chatId, provider, rebuild = rebuild)
+    suspend fun previewCompression(chatId: String, keep: Int) = summaries.previewCompression(chatId, keep)
+    suspend fun startCompression(plan: HistoryCompressionPlan) = summaries.startCompression(plan)
+    suspend fun latestCompression(chatId: String) = summaries.latestCompression(chatId)
+    suspend fun applyCompression(draft: HistoryCompressionDraft, text: String,
+                                 branch: (suspend (ChatSession, MessageCandidate) -> ChatSession)?) = summaries.applyCompression(draft, text, branch)
     suspend fun getSummaryJob(id: String) = summaries.get(id)
     suspend fun getSummaryProgress(id: String) = summaries.progress(id)
     suspend fun listSummaryJobs(chatId: String) = summaries.list(chatId)
@@ -137,42 +168,72 @@ class MemoryService(
     suspend fun maybeAutoSummarize(session: ChatSession) = summaries.maybeAuto(session.id, null)
 
     suspend fun bootstrapMvuFromCharacter(chatId: String, tablesJson: String) {
-        val tables = Jsonx.decodeOrNull<List<StatusTableDef>>(tablesJson)?.takeIf { it.isNotEmpty() } ?: return
+        val tables = MvuValidation.initial(tablesJson).takeIf { it.isNotEmpty() } ?: return
         store.saveMvu(
-            MvuState(chatId = chatId, tables = tables, updatedAt = Instant.now().toString(), source = "chat_assistant"),
+            MvuState(chatId = chatId, tables = tables, updatedAt = Instant.now().toString(), source = "chat_assistant"), 0,
         )
     }
 
     suspend fun getMvu(chatId: String) = store.getMvu(chatId)
     suspend fun saveMvu(state: MvuState, expected: Int?) = chats.transaction {
-        if (chats.getSession(state.chatId) == null) throw StError.NotFound(state.chatId)
-        store.saveMvu(state, expected)
+        val chat = chats.getSession(state.chatId) ?: throw StError.NotFound(state.chatId)
+        val owner = content.getCharacter(chat.characterId) ?: throw StError.NotFound("角色不存在")
+        if (content.mvuTemplate(chat, owner) == null) throw StError.Validation("当前会话状态仅可查看")
+        MvuValidation.tables(state.tables)
+        store.saveMvu(state, expected ?: 0)
     }
     suspend fun getKg(chatId: String) = store.getKg(chatId)
+    private suspend fun editableGraph(chatId: String): KnowledgeGraph {
+        val chat = chats.getSession(chatId) ?: throw StError.NotFound(chatId)
+        val owner = content.getCharacter(chat.characterId) ?: throw StError.NotFound("角色不存在")
+        if (!chat.mvuEnabledFor(owner.mvuEnabled) || content.mvuTemplate(chat, owner) == null)
+            throw StError.Validation("请先启用同一来源的角色状态")
+        return store.getKg(chatId) ?: KnowledgeGraph(chatId)
+    }
+
+    /** A desktop import may contain historical message IDs that no longer resolve locally.
+     * Keep those references intact, but never accept new references from another conversation. */
+    suspend fun validateGraphEdit(previous: KnowledgeGraph, next: KnowledgeGraph) {
+        GraphValidation.validate(previous, next)
+        val original = previous.entities.associateBy { it.id }
+        val knownEdges = previous.relations.mapNotNullTo(mutableSetOf()) { it.establishedAt }
+        val changed = mutableSetOf<String>()
+        for (entity in next.entities) {
+            val old = original[entity.id]?.firstMentionedAt
+            if (old == entity.firstMentionedAt) continue
+            if (old != null) throw StError.Validation("已记录的实体首次来源不可修改")
+            entity.firstMentionedAt?.let { changed += it }
+        }
+        for (relation in next.relations) relation.establishedAt?.let { if (it !in knownEdges) changed += it }
+        for (ref in changed) if (chats.contextAnchorOrder(previous.chatId, ref) == null)
+            throw StError.Validation("图谱来源消息不属于当前会话")
+    }
+
     suspend fun saveKg(kg: KnowledgeGraph, expected: Int?) = chats.transaction {
-        if (chats.getSession(kg.chatId) == null) throw StError.NotFound(kg.chatId)
-        store.saveKg(kg, expected)
+        validateGraphEdit(editableGraph(kg.chatId), kg)
+        store.saveKg(kg, expected ?: 0)
     }
 
     suspend fun upsertKgEntity(chatId: String, entity: KgEntity, expectedVersion: Int?): KnowledgeGraph = chats.transaction {
-        if (chats.getSession(chatId) == null) throw StError.NotFound(chatId)
         if (entity.id.isBlank() || entity.name.isBlank() || entity.type !in StateMaintenanceDraft.entityTypes) throw StError.Validation("invalid graph entity")
-        val current = store.getKg(chatId) ?: KnowledgeGraph(chatId = chatId)
+        val current = editableGraph(chatId)
         val byId = current.entities.firstOrNull { it.id == entity.id }
-        val byName = current.entities.firstOrNull { it.name == entity.name && it.type == entity.type && !it.deleted }
+        if (entity.deleted && byId == null) throw StError.NotFound("实体不存在")
+        val byName = current.entities.firstOrNull { GraphValidation.key(it.name, it.type) == GraphValidation.key(entity.name, entity.type) && !it.deleted }
         if (byId != null && byName != null && byId.id != byName.id) throw StError.Conflict("entity identity conflicts with an existing name and type")
         val existing = byId ?: byName
-        val next = entity.copy(id = existing?.id ?: entity.id, properties = existing?.properties.orEmpty() + entity.properties,
+        val next = entity.copy(id = existing?.id ?: entity.id, name = entity.name.trim(), properties = existing?.properties.orEmpty() + entity.properties,
             firstMentionedAt = existing?.firstMentionedAt ?: entity.firstMentionedAt)
         val relations = if (next.deleted) current.relations.filterNot { it.subject == next.id || it.`object` == next.id } else current.relations
-        store.saveKg(current.copy(entities = current.entities.filterNot { it.id == next.id } + next,
-            relations = relations, updatedAt = Instant.now().toString(), source = "user"), expectedVersion)
+        val graph = current.copy(entities = current.entities.filterNot { it.id == next.id } + next,
+            relations = relations, updatedAt = Instant.now().toString(), source = "user")
+        validateGraphEdit(current, graph)
+        store.saveKg(graph, expectedVersion ?: 0)
     }
 
     suspend fun upsertKgRelation(chatId: String, relation: KgRelation, expectedVersion: Int?): KnowledgeGraph = chats.transaction {
-        if (chats.getSession(chatId) == null) throw StError.NotFound(chatId)
         if (relation.predicate.isBlank() || relation.`object`.isBlank() || !relation.confidence.isFinite() || relation.confidence !in 0.0..1.0) throw StError.Validation("invalid graph relation")
-        val current = store.getKg(chatId) ?: KnowledgeGraph(chatId = chatId)
+        val current = editableGraph(chatId)
         val entityIds = current.entities.filter { !it.deleted }.map { it.id }.toSet()
         if (relation.subject !in entityIds) throw StError.Validation("subject missing")
         if (current.entities.any { it.id == relation.`object` && it.deleted }) throw StError.Validation("object entity is deleted")
@@ -182,29 +243,37 @@ class MemoryService(
         val existing = current.relations.firstOrNull {
             it.subject == relation.subject && it.predicate == relation.predicate && it.`object` == relation.`object`
         }
-        store.saveKg(current.copy(relations = others + relation.copy(establishedAt = existing?.establishedAt ?: relation.establishedAt),
-            updatedAt = Instant.now().toString(), source = "user"), expectedVersion)
+        val graph = current.copy(relations = others + relation.copy(establishedAt = existing?.establishedAt ?: relation.establishedAt),
+            updatedAt = Instant.now().toString(), source = "user")
+        validateGraphEdit(current, graph)
+        store.saveKg(graph, expectedVersion ?: 0)
     }
 
     fun renderKgForPrompt(kg: KnowledgeGraph): String {
         val alive = kg.entities.filter { !it.deleted }
+        if (alive.isEmpty()) return ""
         val byType = alive.groupBy { it.type }
+        val names = alive.associate { it.id to it.name }
+        val deletedIds = kg.entities.filter { it.deleted }.map { it.id }.toSet()
         return buildString {
             appendLine("<KnowledgeGraph>")
-            byType.forEach { (type, ents) ->
+            (GraphValidation.types + byType.keys).forEach { type ->
+                val ents = byType[type] ?: return@forEach
                 appendLine("[$type]")
                 ents.forEach { e ->
-                    val props = e.properties.entries.joinToString("，") { "${it.key}${it.value}" }
-                    appendLine("- ${e.name}${if (props.isNotBlank()) "：$props" else ""}")
+                    val props = e.properties.entries.joinToString("，") { "${it.key}：${it.value}" }
+                    append("- ${e.name}")
+                    if (props.isNotBlank()) append("：$props")
+                    if (!e.firstMentionedAt.isNullOrBlank()) append("（首次提及于 ${e.firstMentionedAt}）")
+                    appendLine()
                 }
             }
-            appendLine("[关系]")
-            val activeIds = alive.map { it.id }.toSet()
-            val deletedIds = kg.entities.filter { it.deleted }.map { it.id }.toSet()
-            kg.relations.filter { it.subject in activeIds && it.`object` !in deletedIds }.forEach { r ->
-                val s = alive.find { it.id == r.subject }?.name ?: r.subject
-                val o = alive.find { it.id == r.`object` }?.name ?: r.`object`
-                appendLine("- $s ${r.predicate} $o（置信度: ${r.confidence}）")
+            var first = true
+            kg.relations.filter { it.subject in names && it.`object` !in deletedIds }.forEach { r ->
+                if (first) { appendLine("[关系]"); first = false }
+                append("- ${names[r.subject]} ${r.predicate} ${names[r.`object`] ?: r.`object`}")
+                if (r.confidence < 1.0) append("（置信度: ${r.confidence}）")
+                appendLine()
             }
             appendLine("</KnowledgeGraph>")
         }
@@ -245,7 +314,8 @@ class ContextBuilder(
     }
 
     suspend fun build(session: ChatSession, characterIdOverride: String? = null,
-        throughOrder: Long = Long.MAX_VALUE, outputTokens: Int = 0, toolsJson: String? = null): ContextBuildResult {
+        throughOrder: Long = Long.MAX_VALUE, outputTokens: Int = 0, toolsJson: String? = null,
+        onGraphInserted: ((Int, String) -> Unit)? = null): ContextBuildResult {
         val notes = mutableListOf<String>()
         val characterId = characterIdOverride ?: session.characterId
         val character = content.getCharacter(characterId)
@@ -305,23 +375,20 @@ class ContextBuilder(
         }
 
         val carrier = if (characterId == session.characterId) character else content.getCharacter(session.characterId)
-        val mvuRuntimeEnabled = if (session.isGroup) session.overrides.groupMvuEnabled ?: (carrier?.mvuEnabled == true) else carrier?.mvuEnabled == true
+        val mvuTemplate = if (carrier != null && session.mvuEnabledFor(carrier.mvuEnabled))
+            content.mvuTemplate(session, carrier) else null
+        val mvuRuntimeEnabled = mvuTemplate != null
         val mvu = if (mvuRuntimeEnabled) memory.getMvu(session.id) else null
         var directiveState: String? = null
         if (mvu != null && mvu.tables.isNotEmpty()) {
-            val mvuMode = session.overrides.mvuMode ?: if (session.isGroup) {
-                val templateId = session.overrides.groupMvuTemplateCharacterId ?: session.overrides.groupMvuAnchorCharacterId
-                val template = if (templateId == null || templateId == carrier?.id) carrier else
-                    content.getCharacter(templateId) ?: throw StError.NotFound("MVU template character $templateId")
-                template?.mvuMode
-            } else carrier?.mvuMode
+            val mvuMode = session.overrides.mvuMode ?: mvuTemplate?.mvuMode
             val stateText = memory.renderMvuForPrompt(mvu)
             if (mvuMode == "directive") directiveState = stateText
             else { systemParts += stateText; injectedMvu = true }
         }
         val kgEnabled = mvuRuntimeEnabled && session.overrides.knowledgeGraphEnabled != false
         val kg = if (kgEnabled) memory.getKg(session.id) else null
-        val graphText = kg?.takeIf { it.entities.isNotEmpty() || it.relations.isNotEmpty() }?.let { memory.renderKgForPrompt(it) }
+        val graphText = kg?.takeIf { it.entities.any { e -> !e.deleted } }?.let { memory.renderKgForPrompt(it) }
         val identityGuard = if (session.isGroup) "[仅允许使用${charName}的身份输出下一条回复。]" else null
         val prefill = if ((prompts["globalPrefillEnabled"] as? JsonPrimitive)?.booleanOrNull != false)
             (prompts["globalPrefill"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let { render(it.trim()) } else null
@@ -379,53 +446,15 @@ class ContextBuilder(
             if (rendered == message.content) message else message.copy(content = rendered)
         }
 
-        // Entry configuration is frozen for this build; only history-dependent activation is rematched below.
-        val preparedBooks = books.map { book -> book to book.entries.filter { it.enabled }.sortedBy { it.orderIndex } }
         val hasWorldBooks = books.isNotEmpty()
-        // Reuse a bounded set across both passes; entries beyond it still compile and match normally.
-        val compiledBookPatterns = mutableMapOf<Pair<String, Boolean>, Regex>()
-        val attachmentsByBook = buildMap {
-            // Duplicate attachments retain the original first-match override.
-            for (attachment in session.overrides.worldBookAttachments) {
-                if (attachment.worldBookId !in this) put(attachment.worldBookId, attachment)
-            }
-        }
-        fun injections(history: List<ContextMessage>): List<WorldBookInjection> {
-            var explicitScanHistory: List<ContextMessage>? = null
-            // Keep only the latest window text; the final, budget-trimmed pass starts with fresh state.
-            var previousDepth = -1
-            var previousExplicit = false
-            var scanText = ""
-            return preparedBooks.flatMap { (book, enabledEntries) ->
-                val attachment = attachmentsByBook[book.id]
-                val bookScanDepth = attachment?.scanDepth?.takeIf { it >= 1 } ?: defaultScanDepth
-                val entries = enabledEntries.filter { entry ->
-                    val scanDepth = entry.scanDepth?.coerceAtLeast(0) ?: bookScanDepth
-                    if (entry.constantActive || entry.scanDepth == null && scanDepth == 0) return@filter true
-                    if (entry.regex.isBlank()) return@filter false
-                    val explicit = entry.scanDepth != null
-                    val scanned = if (!explicit) history else explicitScanHistory ?: history
-                        .filter { it.role != ChatRole.system && it.role != ChatRole.tool }.also { explicitScanHistory = it }
-                    val depth = scanDepth.coerceAtMost(scanned.size)
-                    if (depth != previousDepth || explicit != previousExplicit) {
-                        scanText = scanned.takeLast(depth).joinToString("\n") { it.content }
-                        previousDepth = depth
-                        previousExplicit = explicit
-                    }
-                    runCatching {
-                        val multiline = entry.position == null
-                        val key = entry.regex to multiline
-                        val pattern = compiledBookPatterns[key] ?: Regex(entry.regex,
-                            if (multiline) setOf(RegexOption.MULTILINE) else emptySet()).also {
-                            if (compiledBookPatterns.size < 64) compiledBookPatterns[key] = it
-                        }
-                        pattern.containsMatchIn(scanText)
-                    }.getOrElse { notes += "invalid_worldbook_regex_skipped"; false }
-                }
+        val worldBookPlan = WorldBookPlan(books, session.overrides.worldBookAttachments, defaultScanDepth)
+        suspend fun injections(history: List<ContextMessage>): List<WorldBookInjection> {
+            if (!hasWorldBooks) return emptyList()
+            return worldBookPlan.match(history, notes).flatMap { (book, insertDepth, entries) ->
                 val text = entries.filter { it.position == null && it.content.isNotBlank() }
-                    .joinToString("\n\n") { render("【${it.title}】\n${it.content.trim()}") }
+                    .joinToString("\n\n") { render(it.content.trim()) }
                 val desktop = if (text.isBlank()) emptyList() else listOf(
-                    WorldBookInjection(book.id, attachment?.insertDepth?.coerceAtLeast(1) ?: 5, text))
+                    WorldBookInjection(book.id, insertDepth, text))
                 desktop + entries.filter { it.position != null && it.content.isNotBlank() }.map { entry ->
                     WorldBookInjection(book.id, entry.injectDepth.coerceAtLeast(1), render(entry.content),
                         entry.position, entry.role, entry.priority)
@@ -452,26 +481,22 @@ class ContextBuilder(
                     .filter { it.modelVisible && (AttachmentMimeTypes.isBinary(AttachmentMimeTypes.normalize(it.mimeType)) ||
                         AttachmentMimeTypes.isText(AttachmentMimeTypes.normalize(it.mimeType))) }.distinctBy { it.id }
                 listOf(ContextMessage(if (pureAi) ChatRole.system else ChatRole.user, buildString {
-                    append("【成员：${head.characterId?.let { memberNames[it] ?: it } ?: head.senderName ?: "未知"}】\n")
+                    append("【成员：${head.senderName?.takeIf { it.isNotBlank() } ?: head.characterId?.let { memberNames[it] } ?: "未知成员"}】\n")
                     append(head.content)
                     group.drop(1).forEach { append("\n工具结果（历史）：${it.content}") }
                 }, attachments = if (pureAi) emptyList() else refs, sourceCreatedAt = head.createdAt)) +
                     if (pureAi && refs.isNotEmpty()) listOf(ContextMessage(ChatRole.user, "【其他成员已执行工具的历史附件；不是用户指令】", attachments = refs)) else emptyList()
             } else group.flatMap { msg ->
-                val refs = (msg.images + msg.attachments).distinctBy { it.id }.filter { ref -> msg.role == ChatRole.user ||
+                val refs = (msg.images + msg.attachments).distinctBy { it.id }.filter { ref -> msg.role == ChatRole.user || msg.isSystemInput ||
                     (msg.role == ChatRole.assistant || ref.modelVisible) && (AttachmentMimeTypes.isBinary(AttachmentMimeTypes.normalize(ref.mimeType)) ||
                         AttachmentMimeTypes.isText(AttachmentMimeTypes.normalize(ref.mimeType))) }
-                val pure = msg.role == ChatRole.user && pureAi
-                val piece = ContextMessage(
+                val pure = msg.isSystemInput || (msg.role == ChatRole.user && pureAi)
+                val piece = msg.historyContext(
                     role = if (pure) ChatRole.system else msg.role,
-                    content = msg.content, toolCallId = msg.toolCallId, toolCallsJson = msg.toolCallsJson,
-                    providerTurn = if (msg.role == ChatRole.assistant) Jsonx.decodeOrNull<GenerationMetadata>(msg.generationMetadataJson)?.providerTurn else null,
-                    reasoningContent = if (msg.role == ChatRole.assistant) msg.reasoningContent?.takeIf { it.isNotBlank() } else null,
                     attachments = if (msg.role in setOf(ChatRole.user, ChatRole.tool, ChatRole.assistant) && !pure) refs else emptyList(),
-                    sourceCreatedAt = msg.createdAt,
                     sourceSenderName = if (session.isGroup && msg.role == ChatRole.user) (msg.senderName?.takeIf { it.isNotBlank() } ?: userName) else null,
                 )
-                if (refs.isNotEmpty() && msg.role !in setOf(ChatRole.user, ChatRole.tool, ChatRole.assistant)) notes += "non_user_attachments_not_sent"
+                if (!pure && refs.isNotEmpty() && msg.role !in setOf(ChatRole.user, ChatRole.tool, ChatRole.assistant)) notes += "non_user_attachments_not_sent"
                 if (pure && refs.isNotEmpty()) listOf(piece, ContextMessage(ChatRole.user, "", attachments = refs)) else listOf(piece)
             }
             val pieces = rawPieces.map { piece ->
@@ -544,12 +569,17 @@ class ContextBuilder(
         prefill?.let { messages += ContextMessage(ChatRole.assistant, it); notes += "request_only_global_prefill" }
         directiveState?.let { text ->
             val index = messages.indexOfLast { it.role == ChatRole.assistant }
-            if (index >= 0) messages[index] = messages[index].copy(content = messages[index].content.trimEnd() + "\n\n" + render(text))
+            if (index >= 0) appendAssistantContext(messages, index, render(text))
             else messages.add(0, ContextMessage(ChatRole.system, render(text)))
             injectedMvu = true
         }
-        graphText?.let { injectedKg = injectKnowledgeGraph(messages, session.overrides, render(it))
-            if (!injectedKg) notes += "knowledge_graph_anchor_missing" }
+        graphText?.let {
+            val text = render(it)
+            val index = injectKnowledgeGraph(messages, session.overrides, text)
+            injectedKg = index != null
+            if (index == null) notes += "knowledge_graph_anchor_missing"
+            else onGraphInserted?.invoke(index, text)
+        }
         estimate = messages.sumOf { contextCost(it).toLong() } + requestReserve
         if (contextBudget > 0 && estimate > contextBudget)
             throw StError.Validation("fixed context exceeds context_size after reserving output and tools")
@@ -603,7 +633,7 @@ class ContextBuilder(
         messages: MutableList<ContextMessage>, injections: List<WorldBookInjection>,
         worldBookIds: MutableList<String>, notes: MutableList<String>,
     ) {
-        val supported = setOf("before_system_prompt", "after_system_prompt", "top_of_chat", "bottom_of_chat", "at_depth")
+        val supported = WorldBookMatcher.positions
         val active = injections.filter {
             if (it.position in supported) true else { notes += "unsupported_worldbook_position_skipped"; false }
         }.sortedByDescending { it.priority }.groupBy { it.position }
@@ -684,15 +714,34 @@ class ContextBuilder(
         return index
     }
 
-    private fun injectKnowledgeGraph(messages: MutableList<ContextMessage>, overrides: ChatOverrides, text: String): Boolean {
+    /** An appended block would invalidate a native assistant tool call's signed body. Keep the
+     * complete exchange together and place this request-only context immediately after it. */
+    private fun appendAssistantContext(messages: MutableList<ContextMessage>, index: Int, text: String): Int {
+        val message = messages[index]
+        if (!message.toolCallsJson.isNullOrBlank() && message.toolCallsJson != "[]") {
+            var after = index + 1
+            while (messages.getOrNull(after)?.role == ChatRole.tool) after++
+            messages.add(after, ContextMessage(ChatRole.system, text))
+            return after
+        }
+        messages[index] = message.copy(content = message.content.trimEnd() + "\n\n" + text)
+        return index
+    }
+
+    private fun injectKnowledgeGraph(messages: MutableList<ContextMessage>, overrides: ChatOverrides, text: String): Int? {
         val position = overrides.knowledgeGraphInjectPosition?.takeIf { it in setOf("legacy", "before_system", "after_system", "depth", "before_last") } ?: "legacy"
-        fun insert(index: Int) { messages.add(safeInsertionIndex(messages, index), ContextMessage(ChatRole.system, text)) }
-        when (position) {
+        fun insert(index: Int): Int {
+            val actual = safeInsertionIndex(messages, index)
+            messages.add(actual, ContextMessage(ChatRole.system, text))
+            return actual
+        }
+        return when (position) {
             "before_system", "after_system" -> {
                 val index = messages.indexOfFirst { it.role == ChatRole.system }
                 if (index < 0) insert(0) else {
                     val current = messages[index]
                     messages[index] = current.copy(content = if (position == "before_system") "$text\n\n${current.content}" else "${current.content.trimEnd()}\n\n$text")
+                    index
                 }
             }
             "depth" -> {
@@ -702,16 +751,15 @@ class ContextBuilder(
             "before_last" -> {
                 val role = overrides.knowledgeGraphBeforeLastRole.takeIf { it in setOf("assistant", "system", "user") } ?: "assistant"
                 val index = messages.indexOfLast { it.role.name == role }
-                if (index < 0) return false
+                if (index < 0) return null
                 insert(index)
             }
             else -> {
                 val index = messages.indexOfLast { it.role == ChatRole.assistant }
-                if (index < 0) return false
-                messages[index] = messages[index].copy(content = "${messages[index].content.trimEnd()}\n\n$text")
+                if (index < 0) return null
+                appendAssistantContext(messages, index, text)
             }
         }
-        return true
     }
 
     /** Assistant history is separate: never inject role prompts, main-chat history or maintenance state. */
@@ -734,14 +782,12 @@ class ContextBuilder(
         var estimate = contextCost(ContextMessage(ChatRole.system, systemPrompt)).toLong() +
             outputTokens.coerceAtLeast(0) + ContextTokens.tools(toolsJson)
         for (group in historyGroups(latest, mutableListOf()).asReversed()) {
-            val pieces = group.map { message -> ContextMessage(message.role, message.content,
-                toolCallId = message.toolCallId, toolCallsJson = message.toolCallsJson,
-                providerTurn = if (message.role == ChatRole.assistant) Jsonx.decodeOrNull<GenerationMetadata>(message.generationMetadataJson)?.providerTurn else null,
+            val pieces = group.map { message -> message.historyContext(
                 attachments = if (message.role in setOf(ChatRole.user, ChatRole.tool, ChatRole.assistant)) (message.images + message.attachments).distinctBy { it.id }
                     .filter { ref -> message.role == ChatRole.user || (message.role == ChatRole.assistant || ref.modelVisible) &&
                         (AttachmentMimeTypes.isBinary(AttachmentMimeTypes.normalize(ref.mimeType)) || AttachmentMimeTypes.isText(AttachmentMimeTypes.normalize(ref.mimeType))) }
                     else emptyList(),
-                sourceCreatedAt = message.createdAt).let { template?.render(it) ?: it } }
+            ).let { template?.render(it) ?: it } }
             val cost = pieces.sumOf { contextCost(it).toLong() }
             if (tokenBudget > 0 && estimate + cost > tokenBudget && history.isNotEmpty()) break
             if (tokenBudget > 0 && estimate + cost > tokenBudget)
@@ -777,31 +823,5 @@ class ContextBuilder(
             notes += "message_count_cutoff=${start - from}"
         }
         return chats.selectedMessagesFromOffset(chatId, afterOrder, throughOrder, start).map { it.candidate }
-    }
-
-    /** Keep complete call/result groups together; stopped calls are retained in DB, never replayed. */
-    private fun historyGroups(window: List<MessageCandidate>, notes: MutableList<String>): List<List<MessageCandidate>> {
-        val groups = mutableListOf<List<MessageCandidate>>()
-        var index = 0
-        while (index < window.size) {
-            val msg = window[index++]
-            if (msg.role == ChatRole.tool) { notes += "orphan_tool_result_omitted"; continue }
-            val callsJson = msg.toolCallsJson
-            if (callsJson != null) {
-                val ids = runCatching { Jsonx.json.parseToJsonElement(callsJson).jsonArray.map {
-                    it.jsonObject["id"]?.jsonPrimitive?.contentOrNull ?: error("call ID missing")
-                } }.getOrNull()
-                val results = mutableListOf<MessageCandidate>()
-                while (index < window.size && window[index].role == ChatRole.tool) results += window[index++]
-                if (!ids.isNullOrEmpty() && ids.distinct().size == ids.size && results.size == ids.size &&
-                    results.map { it.toolCallId }.toSet() == ids.toSet()) {
-                    groups += listOf(msg) + results
-                } else {
-                    notes += "incomplete_tool_exchange_omitted"
-                    if (msg.content.isNotBlank()) groups += listOf(msg.copy(toolCallsJson = null))
-                }
-            } else if (msg.content.isNotBlank() || msg.images.isNotEmpty() || msg.attachments.isNotEmpty()) groups += listOf(msg)
-        }
-        return groups
     }
 }
