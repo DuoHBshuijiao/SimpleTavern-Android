@@ -1,4 +1,6 @@
-# 安卓前端现状（2026-10-29）
+# 原安卓前端历史记录（2026-10-29）
+
+> 传统版进度见[功能对照与开发路线](design/classic-roadmap.md)。以下记录早期实现。
 
 > 新前端的场景设定和开发顺序已定，见 [design/scene-spec.md](design/scene-spec.md) 和 [design/dev-plan.md](design/dev-plan.md)。本文记录的是旧的 Compose 2.5D 前端，M1 完成后整体删除（见 dev-plan「阶段 4 之后」）。
 

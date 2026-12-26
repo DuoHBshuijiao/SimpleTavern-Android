@@ -1,5 +1,13 @@
 # 原生备份 v1 契约
 
+## 传统版情景记忆补充（classic-02）
+
+本机聊天草稿使用 source_blobs 的保留命名空间 `local:composer:v1`。所有导出模式都排除该命名空间，导入时拒绝同名命名空间和保留的主键前缀。当前会话的草稿不跟随归档替换。同一编号在恢复后若要变更所属角色或群聊类型，需先处理本机草稿。草稿附件复用普通受管文件，打开附件备份时这些文件仍会被打包。工具问题的未提交答案只在当前应用进程内保存。
+
+情景正文、名称及版本保存在 source_blobs 的 scenario 记录里，挂载关系在 chats 的会话设置中，总结位置在会话及 long_term_memories 中。完整迁移请用包含数据库、配置和记忆的原生备份。界面的默认全量备份沿用现有表结构。
+
+仅在 Core 指定部分备份时，情景记录随 includeMemory 开关。关闭时不导出这些记录及 MEMORY_SUMMARY 任务快照，聊天和用户文件中原有的文字仍会保留。只选择记忆时，source_blobs 只含情景记录，不能凭此重建未备份的角色或挂载关系。恢复前检查记录编号和所属角色命名空间。旧版仅记忆归档可能完全没有 source_blobs，仍可预检。旧客户端可能无法打开新增 source_blobs 的仅记忆归档。
+
 ## 文档 URI 备份输出与结构预检（2026-10-09）
 
 Core新增 `startBackup(destination: Uri, options=BackupOptions(), password=null)` 返回原BACKUP任务，以及 `exportBackup(destination: Uri, options=BackupOptions(), password=null)` 等待成功并返回原URI。原File输出/overwrite参数保留；URI入口是明确替换用户授权文档的字节，没有不覆盖承诺，通常由宿主ACTION_CREATE_DOCUMENT取得目标。`preflightNativeBackup(archive: Uri)` 返回原NativeBackupPreflight，补齐文档选择器输入；原File预检仍可用。

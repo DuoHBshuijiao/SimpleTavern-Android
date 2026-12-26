@@ -1,5 +1,7 @@
 # SimpleTavern 交接文档
 
+> **传统版分支说明**　当前开发入口为 `ui/MainActivity.kt`。请先看 [开发进度与路线图](design/classic-roadmap.md)、[当前构建](builds/classic-14.md) 和 [产品范围](PRODUCT.md)。以下旧分工、场景开发计划、Filament 构建和测试参数仅适用于原工作树。
+
 写给接手本仓库的任何工具或人（Claude Code、Codex 等）。更新于 2026-11-02。
 
 **分工**：
