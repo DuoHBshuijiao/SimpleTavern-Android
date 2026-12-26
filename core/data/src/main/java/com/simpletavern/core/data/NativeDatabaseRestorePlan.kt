@@ -240,8 +240,12 @@ class NativeDatabaseRestorePlan private constructor(
                         ref("chatId", "chats")
                         val entities = decode("entitiesJson", string("entitiesJson")!!) { Jsonx.decode<List<KgEntity>>(it) }
                         val relations = decode("relationsJson", string("relationsJson")!!) { Jsonx.decode<List<KgRelation>>(it) }
-                        val ids = entities.map { it.id }.toSet()
-                        if (ids.size != entities.size || relations.any { it.subject !in ids || it.`object` !in ids }) report("INVALID_GRAPH_REFERENCES")
+                        val ids = entities.associateBy { it.id }
+                        // An object that is not an entity ID is a legal literal, e.g. a colour.
+                        // Only subjects require an active ID. Tombstones are never literal targets.
+                        if (ids.size != entities.size || ids.keys.any { it.isBlank() } || relations.any {
+                                ids[it.subject]?.deleted != false || it.`object`.isBlank() || ids[it.`object`]?.deleted == true
+                            }) report("INVALID_GRAPH_REFERENCES")
                     }
                     "mvu_work_logs" -> ref("chatId", "chats", historical = true)
                     "attachments" -> { ref("chatId", "chats", historical = true); ref("messageCandidateId", "message_candidates", historical = true) }
@@ -937,6 +941,16 @@ class NativeDatabaseRestorePlan private constructor(
                         bind(statement, table.columns, row)
                         statement.executeInsert(); applied++
                     } else if (mode == NativeRestoreMode.REPLACE_INCLUDED) {
+                        // Local drafts aren't part of a backup. Preserve them for the same chat, and
+                        // never silently transfer unsent text to a different character or group.
+                        if (table.name == "chats" && (cells.read("chats", "characterId", oldId) != row["characterId"] ||
+                                cells.read("chats", "isGroup", oldId) != row["isGroup"])) {
+                            val chatId = row.getValue("id").jsonPrimitive.content
+                            val draft = db.imports().getBlob(ChatDraftStore.key(chatId))
+                            if (!draft?.sourcePath.isNullOrEmpty())
+                                throw StError.Conflict("备份会改变有草稿的会话所属角色，请先处理草稿或改用仅添加模式")
+                            ChatDraftStore(db).delete(chatId)
+                        }
                         var same = true
                         for (column in table.columns) if (cells.read(table.name, column.name, oldId) != row[column.name]) { same = false; break }
                         if (!same) live.compileStatement("UPDATE `${table.name}` SET ${names.joinToString { "`$it`=?" }} WHERE $where").use { update ->
@@ -1031,6 +1045,17 @@ class NativeDatabaseRestorePlan private constructor(
                                 }
                                 for (column in listOf("orderIndex", "candidateIndex", "selectedIndex", "groupDelayMs", "groupSystemInjectDepth", "version", "revision", "size"))
                                     row[column]?.takeIf { it != JsonNull }?.let { if (it.jsonPrimitive.long < 0) throw StError.Validation("negative native index/version/size") }
+                                if (table.name == "source_blobs" &&
+                                    (row.getValue("namespace").jsonPrimitive.content == ChatDraftStore.NAMESPACE ||
+                                        row.getValue("id").jsonPrimitive.content.startsWith(ChatDraftStore.key(""))))
+                                    throw StError.Validation("local drafts cannot be restored from an archive")
+                                if (table.name == "source_blobs" && !manifest.options.includeDatabase && !manifest.options.includeConfig) {
+                                    val story = Jsonx.decodeOrNull<Scenario>(row.getValue("contentJson").jsonPrimitive.content)
+                                        ?: throw StError.Validation("invalid scenario in memory backup")
+                                    if (row.getValue("namespace").jsonPrimitive.content != "scenario:${story.characterId}" ||
+                                        row.getValue("id").jsonPrimitive.content != "scenario:${story.id}")
+                                        throw StError.Validation("invalid scenario identity in memory backup")
+                                }
                                 val normalized = plan.normalize(table.name, row)
                                 statement.clearBindings()
                                 trusted.forEachIndexed { index, column ->
