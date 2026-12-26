@@ -1,6 +1,6 @@
 # SimpleTavern 安卓前端开发顺序
 
-依据：[scene-spec.md](scene-spec.md)。编码在本机 Claude Code 里进行；后端（`core/*`、`runtime/*`）原由 GPT/Codex 编写；2026-10-31 起前端发现的后端问题由我们自己修，修法记进 `E:\SimpleTavern\问题报告.md`。
+依据：[scene-spec.md](scene-spec.md)。编码在本机 Claude Code 里进行；后端（`core/*`、`runtime/*`）原由 GPT/Codex 编写；2026-10-31 起前端发现的后端问题由我们自己修，修复记录见[后端问题汇总](../android/ISSUE_FIXES_2026-10-29.md)。
 
 总原则：
 
@@ -28,7 +28,7 @@
 - 光：主光是暖色聚光灯（地面上形成光池、投软阴影）；环境反射由 `scene/StudioLight.kt` 程序化生成（顶部柔光箱、镜头后方的宽幅补光和一条偏轴灯条，让金边在牌摆动时扫过高光，背后两条轮廓灯），运行时预过滤，不需要 HDR 资源，以后可以按角色换色。
 - 开场镜头（纯时间函数，可冻结截图）：牌背朝上躺在格子里，镜头 50° 俯视；牌近端掀起翻向镜头，镜头同时降到平视，牌轻弹一下停稳，之后缓慢摆动。拖动让牌倾斜（松手弹回），双击翻面，单击切换「生成中」氛围：顶部流光变高变亮（持续到生成结束）；屏幕边缘光只在开始生成时跑一次——从底部中央沿两侧向上扫到顶部汇合，接上顶部流光，然后暗下去消失（`EdgeGlowLayer`，约 2 秒；截图用 `--ef sweep <秒>` 冻结）。
 - 构建类型 `profile`：与 debug 同包名同签名、不可调试，可以覆盖安装并保留数据，用来看真实帧率。`gradle.properties` 里设置了 connected 测试结束后不卸载应用（否则会清掉手机上的聊天数据）。
-- 截图：`SceneScreenshotTest`（`gradlew :app:connectedDebugAndroidTest`，再 `adb pull /data/local/tmp/stage-shots`）在设备上按固定时间点截全屏三层合成图；日常迭代用 `tools/stage-shots/shot.sh`（`--ef time 6 --ef energy 1` 冻结时间和氛围）。本机有一个模拟器（`E:\SimpleTavern\.tools\avd`，API 34，1179×2619，用宿主 GPU），模拟器上的 GPU 耗时不代表真机。
+- 截图：`SceneScreenshotTest`（`gradlew :app:connectedDebugAndroidTest`，再 `adb pull /data/local/tmp/stage-shots`）在设备上按固定时间点截全屏三层合成图；日常迭代用 `tools/stage-shots/shot.sh`（`--ef time 6 --ef energy 1` 冻结时间和氛围）。原测试模拟器使用 API 34、1179×2619 分辨率和宿主 GPU，耗时不代表真机。数据保留在 Android 仓库同级的 `.tools/avd`。
 - 已知：启动时在主线程生成纹理和环境光，profile 包约 0.8s，之后挪到后台线程。
 - 真机（8 Gen 2，2026-10-30 第一版）：屏幕停在 60Hz，Filament GPU 约 15ms/帧，离 120Hz（8.3ms）差很多。之后加了：更强的高刷请求（`preferredRefreshRate`，Android 15 起 `View.requestedFrameRate`），HUD 第一行显示「当前/最高」刷新率；HUD 下方的开发开关（MSAA、辉光、阴影 软/硬/关、渲染分辨率 100/85/70%）用来在真机上找出 GPU 开销在哪，按结果定默认画质。jank 改为每秒计数。部分厂商系统需要在系统设置里把刷新率固定为高刷，应用才能拿到 120Hz。
 - 真机（2026-10-30 第二版）：8 Elite 平板 120/144Hz 下跑 120fps，GPU 8.2ms，jank 0。小米 13 Ultra（8 Gen 2，HyperOS）系统设为 120Hz，但应用停在 60Hz，系统的单应用刷新率设置显示「跟随应用内设置」、无法改；60Hz 下 60fps 稳定无掉帧。HyperOS 似乎只要应用自己设了刷新率偏好就把选择权交给应用，却又不给高刷（Obsidian 在小米 13 Pro 上有同样的报告）。HUD 加了「高刷」开关在三种请求方式间切换并记住：模式（显示模式 id + 刷新率 + Android 15 的 view 帧率类别）、帧率（不带模式 id）、不请求（交给系统的单应用设置）。按 13 Ultra 上的结果定默认值。
@@ -72,7 +72,7 @@
   - 系统只带常规字重的思源宋体，加粗靠系统按字重合成；拉丁字母用 NotoSerif 自带的粗体。
   - HUD 第三行显示牌面实际用的字体文件，手机上不看日志也能确认中文用上了宋体。
   - 检查方法：`SceneScreenshotTest#faceSamples` 按纹理分辨率输出 `FaceSamples` 里的合成样例；`#realFaces` 读手机上 `/data/local/tmp/stage-faces.txt` 里的真实消息（文件不进仓库）。场景里用 `--es face <样例名>` 换顶牌的牌面。
-  - 测试数据：`E:\SimpleTavern\.tools\testdata\desktop-export.zip`，由新版桌面端（v0.810）直接读旧数据的副本导出，包含 16 个角色、20 个会话、2265 条消息，最长的会话 624 条。**ZIP 里有明文 API Key，不要外传。** 桌面端导入再导出会丢知识图谱、工作区和用量，所以用的是直接导出的这一份。
+  - 测试数据：`../.tools/testdata/desktop-export.zip`，由新版桌面端（v0.810）直接读旧数据的副本导出，包含 16 个角色、20 个会话、2265 条消息，最长的会话 624 条。**ZIP 里有明文 API Key，不要外传。** 桌面端导入再导出会丢知识图谱、工作区和用量，所以用的是直接导出的这一份。
   - 模拟器冷启动后台画牌面约 0.66s（之前约 0.3–0.5s），多出来的主要是 Markdown 和渐隐图层；阶段 2 做纹理池时一起看。
 - 真机（2026-10-30 17:55，小米 13 Ultra，stage1b 包）：HUD 显示 `NotoSerif-Regular.ttf + NotoSerifCJK-Regular.ttc#2`，HyperOS 上中文用上了思源宋体。按阴影模式：DPCF 79fps、skip 41/s、GPU 12.6ms；VSM 98fps、skip 22/s、GPU 10.1ms；硬阴影 120fps、skip 1/s、GPU 8.2ms；关 118fps、skip 1/s。VSM 在这台手机上仍然太贵，默认保持硬阴影；要软阴影只能以后在牌的材质里自己做接触阴影。
 - 还没做：纹理池和远近分级（阶段 2 有一列牌时再做）。说话人、会话名、模型名准备放在左上角的悬浮小字里（阶段 2 有真实会话时做，等作者确认）。
@@ -96,7 +96,7 @@
 - 补光（作者要求）：镜头下方一盏不投影的暖色聚光，向上斜照上方最近那张牌（它牌面朝下、背着主光，原来只靠环境光，发暗）。灯放在镜头下方约 1.2 个单位处：放在镜头旁边时，当前牌的清漆会把它反射成一块白色高光，往下挪远后反光点落到牌面以外。参数在 `SessionScene` 的 `FILL_*`。
 - 牌面：`scene/FacePool.kt`，9 个高清槽位跟着当前位置，后台线程从近到远逐张画，每帧最多上传一张；没画好的牌先显示空白牌面。所有牌面共用一张工艺图（纸面加金框），每张牌只画颜色图，上传量减半。牌背印会话名。
 - 手势：上下拖动，手指直接带着牌走（约半张牌高的距离走一张，同预演）；松手后按速度甩出去并停在整张上，甩得越快走得越远（走的张数 = 速度 ×（0.18 + 0.08 × 速度）），首尾有橡皮筋回弹。
-- 截图：`--ei chat <列表序号> --ef pos <位置>` 打开某一局并冻结位置。模拟器上导入测试数据：`TestDataImport`（只有显式传参才跑，绝不对手机运行），用去掉 `"tts": null` 的副本 ZIP `desktop-export-android.zip`（后端问题见 `E:\SimpleTavern\问题报告.md` 第 11 条）。
+- 截图：`--ei chat <列表序号> --ef pos <位置>` 打开某一局并冻结位置。模拟器上导入测试数据：`TestDataImport`（只有显式传参才跑，绝不对手机运行），用去掉 `"tts": null` 的副本 ZIP `desktop-export-android.zip`（后端问题见 [问题 11](../android/ISSUE_FIXES_2026-10-29.md)）。
 - 模拟器上检查过：624 条的会话里任意位置、位置 300 到 301 之间的连续翻牌、两端、慢拨一张和快甩一百张都正常。模拟器帧率（十几帧）不作数。
 - 真机第一轮反馈（2026-10-30 晚）及处理：
   - 顺序颠倒：`pageMessages` 实际从旧到新分页（只有 `observeMessages` 是从新到旧，接口注释写错了，见问题报告第 13 条），前端多反转了一次。已改。
@@ -111,7 +111,7 @@
 - 全屏阅读（scene-spec §12）：双击正对的牌进入，再双击或返回键退出（返回键先退全屏，再退会话）。镜头边退边收窄视角（58° → 24°，推拉变焦），牌长到屏高的 102%，左右超出屏幕，透视随之变平；左上角信息淡出，手牌沉到屏幕下方。文字放在屏幕实际露出的牌面中间（`CardPrint.FULL`，验收后改过，见下），长条按屏幕像素密度印，所以全屏下字是清楚的。`card.mat` 有两层文字，先淡出原排版、再淡入全屏排版（不同时出现，避免重影）。全屏长条没画好之前镜头不动，所以屏幕上不会看到文字重排。全屏时整屏上下滑都是滚文字，牌列不动。截图参数 `--ef fullAt <0..1>` 冻结推近的程度。
 - 每张牌滚到哪里会记住（按滚动距离，同一张牌排版不变），翻走再翻回来停在原处。只在本次打开会话内记住。
 - 远处的低清牌面不做：快速甩动时每秒掠过上百张，低清图也画不过来；停下来时当前位置上下各 4 张都是高清。等真机上如果觉得甩动时的空白牌面扎眼再说。
-- 阶段 2 验收清单（2026-10-30 晚，包 `build/SimpleTavern-stage2d-profile.apk`）：见当晚对话；要点是 624 条会话里快速翻阅不掉帧、不跳动（帧时间在会话里挪到屏幕底部的 HUD 看），以及上面各项的手感。
+- 阶段 2 验收清单（2026-10-30 晚）：见当晚对话；要点是 624 条会话里快速翻阅不掉帧、不跳动（帧时间在会话里挪到屏幕底部的 HUD 看），以及上面各项的手感。
 - 真机验收结果（2026-10-31 凌晨，17 项）：除下面三点外都正常。收牌动画以后补。
   - 帧率：进会话前 110，会话里拖动和静止都在 90 左右，稳定、没有特别低的帧。原因还没定位（模拟器测不出 GPU 开销）。会话比牌桌多了一盏补光，每个像素多算一盏灯，嫌疑最大，所以会话里的 HUD 加了「补光 开/关」开关，在手机上对比。
   - 滚动记忆（第 11 项）：读到末尾翻走，那张牌回到开头几行；翻回来停稳后又跳到末尾。原因是记住的位置只用在长条上，牌面还是从头印的。改为牌面也按记住的位置印（`CardPrint.faceArt` 的 `scroll`，顶部带渐隐，和长条一致）：离开一张滚过的牌时，按新位置重印它的牌面，重印好之前这张牌继续挂着自己的长条（最多留 3 条），所以翻走、翻回都不会露出开头。在重印完之前翻回来，就直接接着用那条长条。模拟器上用 `--ez live true`（按 `pos` 打开但不冻结）加 `adb shell input swipe` 实测过。
@@ -174,7 +174,7 @@
 - 截图参数：`--ei chat <n>` 从地上升起第 n 个会话（按最后游玩排序），`--ef enterAt <0..1>` 冻结升起进度；加 `--ef pos` 则直接站着打开。
 - 模拟器上看过：地面、升起过程各阶段、新建会话推牌、按返回收牌。帧率、预测性返回手势要在手机上看。
 
-**stage4a 真机反馈与修正（2026-10-31，包 `build/SimpleTavern-stage4b-profile.apk`）**：
+**stage4a 真机反馈与修正（2026-10-31）**：
 
 - 模型与思考深度（把阶段 6「本局用哪个预设」提前，照桌面端 ModelControlPanel 的做法）：会话里右下、手牌上方一颗胶囊，写本局模型和思考深度；点开是从底部升起的面板，按预设列出各自的模型，点一下就用，思考深度（按预设/关闭/极低/低/中/高/极高/上限）放在最下面离拇指最近。选择写在会话上（`presetId` + 参数里的 `model`、`reasoning_effort`），不改会话的最后游玩时间。新开的局和没有可用预设的局用上次选的。面板里可以新建、编辑、测试、删除预设，拉取模型列表；API Key 和桌面端一样用密码框显示、点「显示」看明文（后端加了 `getProviderCredential`）。`session/ModelPanel.kt`。
 - 思考内容：每张牌带各版本的思考内容。有思考的牌在窗口下方印「思考 N 字 · 双击全屏查看」，全屏时右下有「正文 / 思考」切换，思考也能滚动。生成中思考阶段印「思考中」，牌面跟着最新的思考滚动。
@@ -186,7 +186,7 @@
 - 回复写完时的跳变：用本地假模型服务（`tools/mock-llm/server.py`，OpenAI 兼容流式接口，带 reasoning_content，约 200 字/秒，`adb reverse tcp:8765 tcp:8765` 后预设地址填 `http://127.0.0.1:8765`）走真实后端链路录屏逐帧看过，思考到正文到存好，牌的位置和张数都不变。
 - 工具：`tools/stage-shots/rec.sh`（录屏切帧）、`tools/stage-shots/grid.py`（带帧号的网格图）。模拟器在转场时只画得出几帧，转场改用 `enterAt` 冻结多个进度截图检查。
 
-**stage4b 真机反馈与修正（2026-10-31 夜，包 `build/SimpleTavern-stage4c-profile.apk`）**：作者录了 4 段屏，逐帧看出下面几处。
+**stage4b 真机反馈与修正（2026-10-31 夜）**：作者录了 4 段屏，逐帧看出下面几处。
 
 - 升起：牌组升到离地 55 cm（`LIFT` 5.5，牌高 88 mm 合 0.88），会话就站在那个高度（`slotY` = `HOLD_Y` + 升高，镜头、补光、牌列、牌堆都跟着）。镜头先以 0.8 倍速度跟着往上，牌组越来越近、地面往下远去，再转到平视。进场 3.4 秒、退场 2.6 秒（作者能接受 5 秒以内的纯动画）。地面的雾推迟到展开时才起。
 - 牌堆中途消失：空白牌原来在展开一开始就飞去最新那张牌下方，从镜头里看是侧对着的细线，像消失了，停稳后才显出来。现在空白牌是空中牌组的底部，等上面的牌飞走后，跟着最新那张一起去它下方（`BLANKS_FROM`），厚度在路上慢慢补足。
@@ -222,7 +222,7 @@
 6. 修全屏斜体变淡。
 7. 发 stage-m0 包，附说明。
 
-**进度（2026-11-02，全部做完，包 `build/SimpleTavern-stage-m0-profile.apk`，说明见 [../builds/stage-m0.md](../builds/stage-m0.md)，待真机验收）**：
+**进度（2026-11-02，全部做完，待真机验收）**：
 
 - **假模型**：`testing/fakes/.../FakeLlmServer.kt`，自己用 ServerSocket 写的，不依赖其他库。应用启动时在 8770 端口起服务（`app/.../dev/DevTools.kt`），并补齐固定 id 为 `fake-llm` 的预设「假模型」，key 是 `sk-fake-local`。快照读档或清空之后预设会自动补回来。
 - **存档与读档**：`dev/DevSnapshots.kt`，快照放在 `app_dev_snapshots/<时间>/`。
@@ -277,7 +277,7 @@
 
 #### 进度（M1a）
 
-2026-11-02 做完，包 `build/SimpleTavern-stage-m1a-profile.apk`，说明 `docs/builds/stage-m1a.md`，`gradlew unitTests` 91 个全过。
+2026-11-02 做完，`gradlew unitTests` 91 个全过。
 
 - **入口**：
   - 长按：`floorDrags` / `sessionDrags` 计时，手指不动满长按时间就算长按。会话里只认正在读、停稳的那张牌（`SessionScene.heldCard`）。长按后这一下的抬手被吃掉，不会再触发单击或双击。
@@ -295,7 +295,7 @@
 
 #### 进度（M1b）
 
-2026-11-03 做完，包 `build/SimpleTavern-stage-m1b-profile.apk`，说明 `docs/builds/stage-m1b.md`。
+2026-11-03 做完。
 
 - **入口**：「设置」多了模型预设、世界书、导入与备份；「本局」多了世界书、记忆、搜索这一局。牌桌上没有角色时自动弹「开张」页（G15），空牌桌中间的字也能点开它。
 - **预设**（`ModelPanel.kt`）：模型面板不在会话里也能打开（`chatId` 为空时只管预设、不选模型、不显示思考深度）。
@@ -319,7 +319,7 @@
 
 #### 进度（M1c 前一半）
 
-2026-11-03 做完六项，包 `build/SimpleTavern-stage-m1c1-profile.apk`，说明 `docs/builds/stage-m1c1.md`，`gradlew unitTests` 110 个全过。剩下提示词注入（X15）、角色工具开关与每局工作区（X11、X14）、情景记忆（Me07，先和作者定数据模型）放到 stage-m1c2。
+2026-11-03 做完六项，`gradlew unitTests` 110 个全过。剩下提示词注入（X15）、角色工具开关与每局工作区（X11、X14）、情景记忆（Me07，先和作者定数据模型）放到 stage-m1c2。
 
 - **回传思考（M10）**：预设配置 `replayReasoningContent`；`ProviderConfig.replayReasoning`；历史里的回复带上 `ContextMessage.reasoningContent`（工具续轮也带）；只在 OpenAI 兼容协议的请求里写 `reasoning_content`。
 - **全局搜索（F02）**：`MessageDao.searchAll` 按候选的 `createdAt` 倒序；`searchAllMessages` 返回 `MessageHit`（会话、节点、候选）。前端打开那一局后，用 `jump` 在会话站稳时翻到那张牌（`SessionScene.goTo`），需要时切版本。
@@ -330,7 +330,7 @@
 
 #### 进度（M1c 后一半）
 
-2026-11-04 做完，包 `build/SimpleTavern-stage-m1c2-profile.apk`，说明 `docs/builds/stage-m1c2.md`，`gradlew unitTests` 116 个全过。模拟器重启后看过：提示词注入库和编辑页、角色卡的「提示词注入」「工具」两节、本局记忆的情景一节（新建、挂上、删掉）、「问你」从提问页到回复的整个流程、旧记忆搬家（模拟器上 3 局有记忆，各成一个情景）。工作区在模拟器上建不了（要 arm64 的 PRoot），只看了报错。
+2026-11-04 做完，`gradlew unitTests` 116 个全过。模拟器重启后看过：提示词注入库和编辑页、角色卡的「提示词注入」「工具」两节、本局记忆的情景一节（新建、挂上、删掉）、「问你」从提问页到回复的整个流程、旧记忆搬家（模拟器上 3 局有记忆，各成一个情景）。工作区在模拟器上建不了（要 arm64 的 PRoot），只看了报错。
 
 - **情景（Me07）**：作者定的模型：情景属于一个角色，有名字和一份记忆；一局最多挂一个（`ChatOverrides.scenarioId`），不挂没有记忆；几局可以共用；新局挂这个角色上一次玩的那局的情景。存成 source blob（命名空间 `scenario:<角色 id>`），不加表，备份恢复照常带上。`MemoryStore.getMemory` 的文字和版本取情景的，总结覆盖到哪条消息（anchor）还是每局自己的，存在原来的 `long_term_memories` 行里（文字留空）。`saveMemory` 写到情景；没挂情景时写入非空记忆，自动建一个用会话名的情景并挂上，所以总结和导入都不会丢。旧数据：`settleLegacyMemories` 在启动时把每个有记忆文字的会话搬进一个用会话名的情景（作者改的：一局一个，不合并），没记忆的不建。
 - **提示词注入（X15）**：`PromptInjection`（名字、开关、优先级、位置、深度、口吻、内容），全局库存成 source blob（`prompt-injections`）。角色在 `CharacterSettings.promptInjectionIds` 里选。`ContextBuilder` 在世界书之后，用世界书的定位代码（`injectPositionedWorldBooks`，就是 rikkahub 模式注入的五个位置，插入点会避开工具调用和结果）放进去。
@@ -357,13 +357,13 @@
 
 #### 进度（M2 第一批）
 
-2026-11-06 做完，包 `build/SimpleTavern-stage-m2a-profile.apk`，说明 `docs/builds/stage-m2a.md`，`gradlew unitTests` 138 个全过。S26 牌下小字（`CardStats`，选择存手机上）、S23 上下文起点（牌的长按菜单 + `SessionContextPage`）、S16 保存并发送（`FullEditor` 的第二个出口，只给用户牌）、S32 本局系统提示、G09 用量（`UsagePage`，不按模型分）、I13 清理附件（`AttachmentCleaner`：id 或路径出现在任何表的任何文字列里就算在用，一天内的不动）。下一批从 G13 和「低」频开始排。
+2026-11-06 做完，`gradlew unitTests` 138 个全过。S26 牌下小字（`CardStats`，选择存手机上）、S23 上下文起点（牌的长按菜单 + `SessionContextPage`）、S16 保存并发送（`FullEditor` 的第二个出口，只给用户牌）、S32 本局系统提示、G09 用量（`UsagePage`，不按模型分）、I13 清理附件（`AttachmentCleaner`：id 或路径出现在任何表的任何文字列里就算在用，一天内的不动）。下一批从 G13 和「低」频开始排。
 
 作者加的一条（stage-m2b）：思考和工具调用用方框和正文分开，按发生顺序排在同一张牌上，点开查看。`LiveSession.publish` 把带 tool_calls 的轮次和 tool 消息收成 run，挂到它们引向的回复牌上（`StageCard.process`、`runNodes`），没有回复的 run 单独成牌。方框走 Markdown：`CardProcess.compose` 写成带 `st-process` 信息串的代码块，`CardMarkdown` 画成 `ProcessBox`，所以牌面、条带、全屏都一样；`SessionScene.tapProcess` 从屏幕坐标找到方框，原地重印不退全屏。全屏的「正文 / 思考」切换去掉了。
 
 #### 进度（M2 第二批）
 
-2026-11-06 做完，包 `build/SimpleTavern-stage-m2c-profile.apk`，说明 `docs/builds/stage-m2c.md`，`gradlew unitTests` 157 个全过。M12（`createChat` 继承角色上一局的预设和参数）、S31（`context_size` 预选）、S27（`UsageSummary.fullInputTokens`）、S24、S38（source blob `quick-messages`）、I05、W04、G13、M08（只做请求头）、I10。没做 C05、C06、W03、`maxTokenField`，原因见说明。
+2026-11-06 做完，`gradlew unitTests` 157 个全过。M12（`createChat` 继承角色上一局的预设和参数）、S31（`context_size` 预选）、S27（`UsageSummary.fullInputTokens`）、S24、S38（source blob `quick-messages`）、I05、W04、G13、M08（只做请求头）、I10。没做 C05、C06、W03、`maxTokenField`，原因见说明。
 
 ### M3 起：逐步换上演出
 

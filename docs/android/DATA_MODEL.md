@@ -367,7 +367,7 @@ Room 实体见 `core/data/.../Entities.kt`。消息为 `message_nodes` + `messag
 - 第十一批将 runtime:host 接为现有生成/总结/状态任务的平台宿主。登记前确认前台提升、Room Flow 驱动通知、task-specific PendingIntent 直接停止单任务；不依赖 App 动态广播接收器，也不因停止一个任务停全部服务。
 - dataSync 尊重平台启动和时间限制，START_NOT_STICKY；超时/销毁中断全部已登记活动任务并保留第一停止原因。CPU wake lock 有有限超时且只在运行/清理持有，不以服务存在冒充设备后台保证。独立沙箱/import/backup 的全任务登记尚未完成。
 - core 的 get/create 共用进程单例，避免前台服务拿到另一组无法停止的 worker。旧 create 名字保留兼容，但不再开独立 scope。
-- 实际工作区为 E:/SimpleTavern/SimpleTavern-Android，桌面源码只读参考 E:/SimpleTavern/SimpleTavern-Desktop，不依赖旧 D: 路径。
+- Android 工程与桌面工程并列放置，桌面源码只读参考 `../SimpleTavern-Desktop`。
 - 当前 Room schema v2，仅在 v1 上增加正文规则影子/提取表，迁移不删库。
 - 四协议客户端函数使用同一规范化声明、审批/执行和任务取消；仅在 HTTP 边界转换原生消息。原生 reasoning/签名状态放在既有生成元数据 JSON，不把它当作可执行工具或凭据，也不做哈希/签名验证。
 - Responses 请求 store=false，客户端保存与回传完整支持的输出项；Anthropic/Gemini 保留各自内容块/parts 的原位置。不伪造或跨模型复用 opaque 状态；已执行且正文/模型/协议变化的旧工具组按惰性历史保留。
@@ -380,7 +380,7 @@ Room 实体见 `core/data/.../Entities.kt`。消息为 `message_nodes` + `messag
 - 工程位于仓库根目录多模块 Gradle（非 `android/` 子目录），与 README 说明一致。
 - Cursor 本轮不实现 Compose 业务界面；`app` 仅含 DEBUG 诊断宿主与前台服务。
 - 不引入仓库内自动化测试框架（无 `src/test` 业务测试套件）。
-- 桌面 Python 核心不复用；行为参考 `D:\SimpleTavern\SimpleTavern-master`。
+- 桌面 Python 核心不复用；行为参考 `../SimpleTavern-Desktop`。
 
 ### 假设与选定默认值
 

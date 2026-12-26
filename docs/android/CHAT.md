@@ -598,4 +598,4 @@ RikkaHub 角色按原来源映射依赖成对的助手配置，若对应角色�
 
 导入映射和基线不删除，因此原按字段三方合并继续保留本地卡片/Persona/主聊天删除，以及其它群聊成员与 Persona 解绑。重新导入不是撤销删除接口；没有执行真实用户数据删除或导入。
 
-实现依据：桌面 [角色删除路由](E:/SimpleTavern/SimpleTavern-Desktop/backend/app/routes/characters.py:140) 和 `storage.delete_character`，Android 以原结构化存储清理关联并保留共享文件。普通离线构建通过1分34秒；真实设备、备份与并发表现尚未运行验证。
+实现依据：桌面 [角色删除路由](../../../SimpleTavern-Desktop/backend/app/routes/characters.py#L140) 和 `storage.delete_character`，Android 以原结构化存储清理关联并保留共享文件。普通离线构建通过1分34秒；真实设备、备份与并发表现尚未运行验证。

@@ -4,7 +4,7 @@
 
 **分工**：
 - 安卓前端（`app`）由 Claude 做。
-- 后端（`core/*`、`runtime/*`）原由 GPT/Codex 编写。2026-10-31 起，前端工作中发现的后端问题由我们自己修，修法记进 `E:\SimpleTavern\问题报告.md`。桌面端的后端修复提交到 `SimpleTavern-Desktop` 自己的仓库。
+- 后端（`core/*`、`runtime/*`）原由 GPT/Codex 编写。2026-10-31 起，前端工作中发现的后端问题由我们自己修，修复记录见[后端问题汇总](android/ISSUE_FIXES_2026-10-29.md)。桌面端的后端修复提交到 `SimpleTavern-Desktop` 自己的仓库。
 
 ## 1. 项目初衷
 
@@ -48,10 +48,10 @@
 
 ## 4. 工程现状
 
-- 仓库：`E:\SimpleTavern\SimpleTavern-Android`，本地 `main`，**从不推送**。
+- 仓库：`SimpleTavern-Android`，本地 `main`，**从不推送**。
   - compileSdk/targetSdk 35，minSdk 26。
   - Kotlin 2.0.21，AGP 8.7.3，Gradle 8.11.1。
-  - Android SDK 在 `E:/SimpleTavern/.android-sdk`（见 `local.properties`）。
+  - Android SDK 在 `../.android-sdk`（见 `local.properties`）。
 - 后端：`core/*` 8 个模块、`runtime/*` 2 个模块。
   - 门面是单例 `SimpleTavernCore.get(context)`，没有 DI 框架。
   - 前端用到的接口在 [`docs/android/FRONTEND_API.md`](android/FRONTEND_API.md)，更完整的说明在 `docs/android/CORE_API.md`。
@@ -64,10 +64,10 @@
 
 ## 5. 前端现状
 
-### 两套前端
+### 启动入口
 
 - **新前端（牌桌）**：Filament 三维场景，代码在 `app/src/main/java/com/simpletavern/app/stage/`，入口 `StageActivity`，桌面图标「牌桌」。这是现在开发的前端。
-- **旧前端**：Compose 2.5D，原入口 `MainActivity`。2026-10-29 停止开发，记录在 [FRONTEND_STATUS.md](FRONTEND_STATUS.md)。M1b 已整体删除（`ui/` 包、`MainActivity`、它的截图测试），牌桌 `StageActivity` 是唯一的启动入口。
+- **旧前端**：Compose 2.5D，原入口 `MainActivity`。2026-10-29 停止开发。M1b 已整体删除（`ui/` 包、`MainActivity`、它的截图测试），牌桌 `StageActivity` 是唯一的启动入口。
 
 ### 设计文档
 
@@ -77,6 +77,8 @@
 
 ### 进度
 
+旧测试包的手测要点已合并到[验收清单](android/ACCEPTANCE.md)。
+
 | 阶段 | 内容 | 状态 | 提交 |
 |---|---|---|---|
 | 0 | Filament 地基：不透明 SurfaceView、背景作为第一个 view、硬阴影（DPCF 在 13 Ultra 上太贵）、离线 IBL | 验收 | 79ba591 |
@@ -84,17 +86,17 @@
 | 2 | 会话牌列（只读）：真实会话翻牌、牌内滚动与滚动记忆、全屏阅读（推拉镜头 + 两层正文） | 验收 | 3b1bf20、c48749d |
 | 3 | 写牌与生成：抽输入牌、键盘时镜头下压、上甩发送、流式出字与金光、停止、换版本与重新生成、思考内容 | 验收 | 2f96951 |
 | 4 | 牌桌首页与转场：地面网格（行 = 角色，A 列 = 角色牌组，其后是会话）、升起与收牌转场、新会话、预测性返回；提前做了本局模型面板（`ModelPanel`） | 验收 | 2f96951、734f1fc，stage4c 修正见下 |
-| M0 | 测试底座：测试台（存档与读档、测试数据重置）、应用内假模型、门面层与会话层自动测试（`gradlew unitTests`）、全屏斜体变淡修好 | 待真机验收（`build/SimpleTavern-stage-m0-profile.apk`，说明 [builds/stage-m0.md](builds/stage-m0.md)） | f34a29a（桌面端 d36078f） |
-| M1a | 日常操作：长按牌组和牌的选项、「设置」「本局」按钮、角色卡编辑、身份（Persona）、消息编辑删除与从这里重新生成、分叉、整局分支、全屏编辑与查找、报错详情、牌面字号、选开场 | 真机大部分正常；测到的三个问题（断流多一张牌、思考中停止丢牌、报错后一直省略号）在 stage-m1a2 修了，待真机复测（`build/SimpleTavern-stage-m1a2-profile.apk`，说明 [builds/stage-m1a2.md](builds/stage-m1a2.md)） | 6a41446 |
+| M0 | 测试底座：测试台（存档与读档、测试数据重置）、应用内假模型、门面层与会话层自动测试（`gradlew unitTests`）、全屏斜体变淡修好 | 待真机验收 | f34a29a（桌面端 d36078f） |
+| M1a | 日常操作：长按牌组和牌的选项、「设置」「本局」按钮、角色卡编辑、身份（Persona）、消息编辑删除与从这里重新生成、分叉、整局分支、全屏编辑与查找、报错详情、牌面字号、选开场 | 真机大部分正常；测到的三个问题（断流多一张牌、思考中停止丢牌、报错后一直省略号）在 stage-m1a2 修了，待真机复测 | 6a41446 |
 | M1b | 资料与连接：预设复制、供应商目录、Vertex 服务账号；世界书书库与本局挂载（作者裁定的「跟着角色、单独记」）；记忆与手动总结；会话内搜索；附件发送与查看；导入、备份、恢复；开张页；删旧前端 | 真机全部正常（作者 2026-11-03） | 5cb756c |
-| M1c 前一半 | 回传思考、全局搜索、附件复用、清理会话、导出与导入一局、HTTP 日志 | 真机全部正常（作者 2026-11-04；说明 [builds/stage-m1c1.md](builds/stage-m1c1.md)） | 667529e |
-| M1c 后一半 | 情景记忆（一局挂一个情景，旧记忆一局一个情景）、提示词注入库、角色的工具开关与每局工作区、审批与提问页、附件复用改引用、假模型 fake-tool | 待真机验收（`build/SimpleTavern-stage-m1c2-profile.apk`，说明 [builds/stage-m1c2.md](builds/stage-m1c2.md)）；模拟器上看过除工作区外的页面 | 667529e |
-| M1c 修正 | 角色卡的工具对 RikkaHub 导入的角色也生效（`AssistantToolSession.plus` 合并）；工作区页说明模型能不能用，挂工作区时自动打开开关；HTTP 日志把流式返回拼成完整响应（`StreamedResponse`） | 待真机验收（`build/SimpleTavern-stage-m1c4-profile.apk`，说明 [builds/stage-m1c4.md](builds/stage-m1c4.md)、[builds/stage-m1c3.md](builds/stage-m1c3.md)） | ae2efd6 |
-| M2 第一批 | 牌下小字（`session/CardStats.kt`）、上下文起点、保存并发送、本局系统提示、用量（`pages/SessionExtraPages.kt`）、清理附件（`core/api/AttachmentCleaner.kt`） | 待真机验收（`build/SimpleTavern-stage-m2a-profile.apk`，说明 [builds/stage-m2a.md](builds/stage-m2a.md)） | 06ebcf9 |
-| 思考和工具方框 | 一次回复的思考、工具调用按顺序排在一张牌上，方框点开查看（`session/CardProcess.kt`、`CardMarkdown.ProcessBox`、`LiveSession.publish` 的 run、`SessionScene.tapProcess`） | 待真机验收（`build/SimpleTavern-stage-m2b-profile.apk`，说明 [builds/stage-m2b.md](builds/stage-m2b.md)） | 06ebcf9 |
-| M2 第二批 | 新局继承模型、上下文总长、缓存命中率、追加消息、快捷消息、导入角色卡、世界书条目编辑、通知、请求头、挑几条导出（`pages/MessagePages.kt`） | 待真机验收（`build/SimpleTavern-stage-m2c-profile.apk`，说明 [builds/stage-m2c.md](builds/stage-m2c.md)） | 未提交 |
+| M1c 前一半 | 回传思考、全局搜索、附件复用、清理会话、导出与导入一局、HTTP 日志 | 真机全部正常（作者 2026-11-04） | 667529e |
+| M1c 后一半 | 情景记忆（一局挂一个情景，旧记忆一局一个情景）、提示词注入库、角色的工具开关与每局工作区、审批与提问页、附件复用改引用、假模型 fake-tool | 待真机验收；模拟器上看过除工作区外的页面 | 667529e |
+| M1c 修正 | 角色卡的工具对 RikkaHub 导入的角色也生效（`AssistantToolSession.plus` 合并）；工作区页说明模型能不能用，挂工作区时自动打开开关；HTTP 日志把流式返回拼成完整响应（`StreamedResponse`） | 待真机验收 | ae2efd6 |
+| M2 第一批 | 牌下小字（`session/CardStats.kt`）、上下文起点、保存并发送、本局系统提示、用量（`pages/SessionExtraPages.kt`）、清理附件（`core/api/AttachmentCleaner.kt`） | 待真机验收 | 06ebcf9 |
+| 思考和工具方框 | 一次回复的思考、工具调用按顺序排在一张牌上，方框点开查看（`session/CardProcess.kt`、`CardMarkdown.ProcessBox`、`LiveSession.publish` 的 run、`SessionScene.tapProcess`） | 待真机验收 | 06ebcf9 |
+| M2 第二批 | 新局继承模型、上下文总长、缓存命中率、追加消息、快捷消息、导入角色卡、世界书条目编辑、通知、请求头、挑几条导出（`pages/MessagePages.kt`） | 待真机验收 | 未提交 |
 
-stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的修正：
+stage4c是 stage4b 真机反馈的修正：
 - 牌组升到离地 55 cm，会话就站在那里。进场 3.4 秒，收牌 2.6 秒。
 - 空白牌留在空中牌组底部，最后才落下。
 - 收牌时输入牌一起合拢。
@@ -146,10 +148,10 @@ stage4c（`build/SimpleTavern-stage4c-profile.apk`）是 stage4b 真机反馈的
 
 按 dev-plan「阶段 4 之后」：
 
-1. **M0 测试底座**：做完了，等真机验收（手测清单见 [builds/stage-m0.md](builds/stage-m0.md)）。
+1. **M0 测试底座**：做完了，等真机验收。
 2. **M1 能日常用的 MVP**（进行中）。范围是 [design/feature-matrix.md](design/feature-matrix.md) 里标「高」的 68 项，分三批出包，见 dev-plan「M1」：
    - M1a 日常操作：入口、角色、Persona、消息操作、全屏编辑、报错详情、字号。
-   - M1b 资料与连接：预设、世界书、记忆、搜索、附件、导入备份、首次打开，旧前端已删。做完了，等真机验收（[builds/stage-m1b.md](builds/stage-m1b.md)）。
+   - M1b 资料与连接：预设、世界书、记忆、搜索、附件、导入备份、首次打开，旧前端已删。做完了，等真机验收。
    - M1c 先补后端的：回传思考（从 M1b 挪来，后端没实现）、全局搜索、附件复用、清理会话、导出、HTTP 日志、提示词注入、情景记忆，以及角色的工具开关和每局挂工作区。
 3. **M2 功能补齐**：对照桌面端和 `E:\Rikkahub` 整理功能对照表，按作者标的频率成批接入。
 4. **M3 起**：按使用频率把入口逐个换成 scene-spec 里的演出。
@@ -170,11 +172,11 @@ M1 的新页面都用 `stage/ledger/LedgerPage.kt`。每加一种行为，就在
   - 录屏后逐帧看，模拟器上用冻结进度截图（`--ef enterAt`、`--ef pos` 等，见 `tools/stage-shots/`）。
   - 作者能一眼看出运动中的瑕疵，单帧看不出的接缝也算问题。
 - **信息怎么展示跟桌面端走**（`SimpleTavern-Desktop/frontend/src`）。不要自作主张隐藏信息，比如 API key 是遮罩加显示开关。
-- **真实生成链路**用本地假模型测：`python -u tools/mock-llm/server.py`，再 `adb reverse tcp:8765 tcp:8765`。模拟器上已有预设「Mock」。
+- **真实生成链路**用本地假模型测：`python -u tools/mock-llm/server.py`，再 `adb reverse tcp:8765 tcp:8765`。保留的虚拟机数据中已有预设「Mock」。
 
 ## 8. 安全红线
 
-- `E:\SimpleTavern\.tools\testdata\desktop-export.zip` 里有 10 个明文 API key。不要分享、发布，也不要推到手机上。
+- `../.tools/testdata/desktop-export.zip` 里有 10 个明文 API key。不要分享、发布，也不要推到手机上。
 - 手机上的 `com.simpletavern.app.debug` 有真实聊天数据。**不要卸载、不要清数据**；connected test 已配置为保留安装。
 - `TestDataImport` 会写应用数据。只在模拟器上、显式传 `importTestData=true` 时运行，不要对手机运行。
 - 能放到手机上的测试数据只有 `desktop-export-test.zip`：它由 `tools/testdata/strip-keys.py` 去掉了 key，脚本也扫描确认过。测试台同样会拒绝带 key 字段的数据包。
@@ -184,15 +186,17 @@ M1 的新页面都用 `stage/ledger/LedgerPage.kt`。每加一种行为，就在
 
 ## 9. 构建与工具
 
-- 国内网络下 Gradle 拉 Google/Maven Central 时常 TLS 中断。用本机 init 脚本 `E:/SimpleTavern/.tools/mirrors.init.gradle.kts`（阿里云镜像，内容也在 `FRONTEND_STATUS.md` §6），依赖进缓存后加 `--offline`：
+下列路径与命令以 Android 仓库根目录为基准。
+
+- 国内网络下 Gradle 拉 Google/Maven Central 时常 TLS 中断。用本机 init 脚本 `../.tools/mirrors.init.gradle.kts`（阿里云镜像），依赖进缓存后加 `--offline`：
   ```powershell
-  .\gradlew.bat --offline -q -I E:/SimpleTavern/.tools/mirrors.init.gradle.kts :app:assembleProfile
+  .\gradlew.bat --offline -q -I ../.tools/mirrors.init.gradle.kts :app:assembleProfile
   ```
-- Filament 固定 1.75.1（1.76 起要 compileSdk 37）。工具在 `E:/SimpleTavern/.tools/filament-1.75.1/bin/`：
+- Filament 固定 1.75.1（1.76 起要 compileSdk 37）。工具在 `../.tools/filament-1.75.1/bin/`：
   - matc：`local.properties` 里的 `filament.matc`，构建时重编材质。
   - matinfo：查看生成的着色器。
   - cmgen：`tools/studio-light/studio.py` 用它重新生成 IBL。
-- 模拟器：AVD `st34` 在 `E:/SimpleTavern/.tools/avd`（API 34，1179×2619，`-gpu host`）。画面发灰、HUD 不见时，是主机 GPU 管道卡住了：`adb emu kill` 后重启。模拟器上的 GPU 耗时没有参考价值。
+- 已保留 `../.tools/avd/st34.avd` 的用户数据、密钥和配置。恢复时安装 Android Emulator 和 `system-images;android-34;google_apis;x86_64`，将 `ANDROID_AVD_HOME` 指向 `../.tools/avd` 的绝对路径，再冷启动 `st34`。不要清空用户数据。
 - 截图与录屏（`tools/stage-shots/`）：
   - `shot.sh`：冻结时间截图。应用启动要 10–16 秒，用 `WAIT=10~16`。
   - `rec.sh`：录屏并切帧。模拟器会降到 720×1280。
