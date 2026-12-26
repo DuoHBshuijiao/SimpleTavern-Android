@@ -13,11 +13,13 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 
 W, H = 1024, 512
-CMGEN = sys.argv[1] if len(sys.argv) > 1 else "E:/SimpleTavern/.tools/filament-1.75.1/bin/cmgen.exe"
+ROOT = Path(__file__).resolve().parents[2]
+CMGEN = sys.argv[1] if len(sys.argv) > 1 else ROOT.parent / ".tools/filament-1.75.1/bin/cmgen.exe"
 
 
 def norm(v):
@@ -92,13 +94,12 @@ def write_hdr(path, img):
 
 
 def main():
-    root = os.getcwd()
-    work = os.path.join(root, "build", "studio-light")
+    work = os.path.join(ROOT, "build", "studio-light")
     os.makedirs(work, exist_ok=True)
     hdr = os.path.join(work, "studio.hdr")
     write_hdr(hdr, paint())
     subprocess.run([CMGEN, "-q", "--format=ktx", "--size=256", f"--deploy={work}", hdr], check=True)
-    assets = os.path.join(root, "app", "src", "main", "assets", "ibl")
+    assets = os.path.join(ROOT, "app", "src", "main", "assets", "ibl")
     os.makedirs(assets, exist_ok=True)
     # cmgen names its output after the deploy directory.
     shutil.copy(os.path.join(work, "studio-light_ibl.ktx"), os.path.join(assets, "studio_ibl.ktx"))
