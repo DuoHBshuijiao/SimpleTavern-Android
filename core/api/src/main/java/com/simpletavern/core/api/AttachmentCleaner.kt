@@ -1,6 +1,9 @@
 package com.simpletavern.core.api
 
 import androidx.sqlite.db.SimpleSQLiteQuery
+import androidx.room.withTransaction
+import java.io.File
+import java.io.IOException
 import com.simpletavern.core.data.StoragePaths
 import com.simpletavern.core.data.db.AppDatabase
 import com.simpletavern.core.data.db.AttachmentEntity
@@ -23,14 +26,29 @@ internal class AttachmentCleaner(private val db: AppDatabase, private val paths:
     suspend fun find(everything: Boolean): AttachmentCleanReport = withContext(Dispatchers.IO) { report(unused(everything)) }
 
     suspend fun clean(everything: Boolean): AttachmentCleanReport = withContext(Dispatchers.IO) {
-        val rows = unused(everything)
-        val done = report(rows)
-        rows.forEach { row ->
+        val candidates = unused(everything)
+        if (candidates.isEmpty()) return@withContext AttachmentCleanReport(0, 0)
+        val columns = textColumns()
+        val removed = mutableListOf<AttachmentEntity>()
+        for (row in candidates) db.withTransaction {
+            // A draft may have acquired an old attachment while the initial scan was in flight.
+            if (db.attachments().get(row.id) != row || columns.any { (table, column) -> mentioned(table, column, row) })
+                return@withTransaction
+            val file = managedPath(row) ?: return@withTransaction
+            val bytes = file.length()
+            if (file.exists() && (!file.isFile || !file.delete())) return@withTransaction
             db.attachments().delete(row.id)
-            paths.attachmentFile(row.relativePath).delete()
+            removed.add(row.copy(size = bytes))
         }
-        done
+        report(removed)
     }
+
+    private fun managedPath(row: AttachmentEntity): File? = try {
+        val root = paths.attachments.canonicalFile
+        val child = root.resolve(row.relativePath)
+        child.takeIf { it.absoluteFile == it.canonicalFile && it.path.startsWith(root.path + File.separator) &&
+            (!it.exists() || it.isFile) }
+    } catch (_: IOException) { null }
 
     private fun report(rows: List<AttachmentEntity>) =
         AttachmentCleanReport(rows.size, rows.sumOf { row -> row.size ?: paths.attachmentFile(row.relativePath).length() })
@@ -49,7 +67,7 @@ internal class AttachmentCleaner(private val db: AppDatabase, private val paths:
         val rest = old.filter { it.id !in onMessages }
         if (rest.isEmpty()) return emptyList()
         val columns = textColumns()
-        return rest.filter { row -> columns.none { (table, column) -> mentioned(table, column, row) } }
+        return rest.filter { row -> managedPath(row) != null && columns.none { (table, column) -> mentioned(table, column, row) } }
     }
 
     private fun mentioned(table: String, column: String, row: AttachmentEntity): Boolean =

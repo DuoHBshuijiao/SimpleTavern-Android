@@ -33,13 +33,10 @@ internal class ChatAttachmentService(private val store: AttachmentStore, private
             AttachmentRef(row.id, row.filename, row.mimeType, row.relativePath, row.size)
         }
     }
-    /** Images and readable files sent before, newest first, one of each name and size (feature F06). */
+    /** A single row per managed id. Separate uploads may have identical filenames and byte lengths. */
     suspend fun recent(limit: Int, offset: Int): List<AttachmentRef> {
         if (limit !in 1..500 || offset < 0) throw StError.Validation("attachment page must be 1..500")
-        return store.recent(limit, offset).filter { row ->
-            val mime = AttachmentMimeTypes.normalize(row.mimeType)
-            !mime.startsWith("audio/") && (AttachmentMimeTypes.isText(mime) || AttachmentMimeTypes.isBinary(mime))
-        }.distinctBy { it.filename to it.size }.map { AttachmentRef(it.id, it.filename, it.mimeType, it.relativePath, it.size) }
+        return store.recent(limit, offset).map { AttachmentRef(it.id, it.filename, it.mimeType, it.relativePath, it.size) }
     }
 
     /**

@@ -52,17 +52,17 @@ internal class AssistantService(private val content: ContentRepository, private 
     }
 
     suspend fun prepare(session: ChatSession, override: ProviderConfig?,
-        throughOrder: Long = Long.MAX_VALUE): AssistantGenerationPlan? {
+        throughOrder: Long = Long.MAX_VALUE, offline: Boolean = false): AssistantGenerationPlan? {
         val binding = session.overrides.assistant ?: return null
         val config = configuration(binding.assistantId)
         val settings = NativeJsonInput.parse(config.settingsJson) as? JsonObject ?: throw StError.Validation("assistant settings must be an object")
         if (override != null && config.sourceNamespace != session.sourceNamespace) throw StError.Conflict("assistant configuration source differs from its conversation")
         val provider = override ?: providers.resolve(providers.assistantConnection(session, config, settings))
         val (prompt, _) = assistantPrompt(config, settings)
-        val contextSize = settings.integer("context_size", 0, 1_000_000) ?: 0
+        val contextSize = assistantContextSize(session, settings)
         val maxToolTurns = settings.integer("maxToolTurns", 1, 64) ?: 8
         val maxToolsPerTurn = settings.integer("maxToolsPerTurn", 1, 128)
-        val tools = toolSession(session, binding, settings, config)
+        val tools = toolSession(session, binding, settings, config, offline)
         try {
             val messages = contexts.buildAssistant(contextSession(session, settings), prompt, contextSize,
                 assistantMessageLimit(session, settings), throughOrder = throughOrder,
@@ -91,11 +91,22 @@ internal class AssistantService(private val content: ContentRepository, private 
         val settings = NativeJsonInput.parse(config.settingsJson) as? JsonObject ?: throw StError.Validation("assistant settings must be an object")
         val messageLimit = assistantMessageLimit(session, settings)
         val (prompt, hasSourceMemory) = assistantPrompt(config, settings)
-        val messages = contexts.buildAssistant(contextSession(session, settings), prompt,
-            settings.integer("context_size", 0, 1_000_000) ?: 0, messageLimit)
+        val contextSize = assistantContextSize(session, settings)
+        val messages = contexts.buildAssistant(contextSession(session, settings), prompt, contextSize, messageLimit)
         return ContextBuildResult(messages, hasSourceMemory, emptyList(), false, false, messages.sumOf { com.simpletavern.core.memory.ContextTokens.message(it) },
-            listOf("token_estimate_strategy=${com.simpletavern.core.memory.ContextTokens.STRATEGY}", "history_source=all_selected_messages", "context_message_limit=$messageLimit", "media_tokens_conservatively_estimated"),
+            listOf("token_estimate_strategy=${com.simpletavern.core.memory.ContextTokens.STRATEGY}", "history_source=all_selected_messages", "context_size=$contextSize", "context_message_limit=$messageLimit", "media_tokens_conservatively_estimated"),
             "assistant=true main_chat_autoinjected=false maintenance_state_autoinjected=false")
+    }
+
+    /** An assistant inherits its own history budget only. No character or main-chat defaults. */
+    private fun assistantContextSize(session: ChatSession, settings: JsonObject): Int {
+        val params = session.overrides.paramsJson?.takeIf { it.isNotBlank() }?.let {
+            NativeJsonInput.parse(it) as? JsonObject ?: throw StError.Validation("会话参数格式无效")
+        }
+        if (params != null) for (key in listOf("context_size", "contextSize")) {
+            if (key in params) return params.integer(key, 0, Int.MAX_VALUE) ?: 0
+        }
+        return settings.integer("context_size", 0, 1_000_000) ?: 0
     }
 
     private fun assistantMessageLimit(session: ChatSession, settings: JsonObject): Int =
@@ -112,7 +123,8 @@ internal class AssistantService(private val content: ContentRepository, private 
         return parts.joinToString("\n\n") to (sourceMemory != null)
     }
 
-    private suspend fun toolSession(session: ChatSession, binding: AssistantChatBinding, settings: JsonObject, config: AssistantConfig): AssistantToolSession {
+    private suspend fun toolSession(session: ChatSession, binding: AssistantChatBinding, settings: JsonObject, config: AssistantConfig,
+        offline: Boolean): AssistantToolSession {
         val definitions = mutableListOf<JsonElement>()
         val categories = linkedMapOf<String, ApprovalCategory>()
         val sourceMemory = content.assistantMemoryPool(config)?.takeIf { it.enabled }?.let {
@@ -249,7 +261,7 @@ internal class AssistantService(private val content: ContentRepository, private 
         }
         val readLimit = settings.integer("tool_read_max_messages", 1, 200) ?: 100
         val readTokens = settings.integer("tool_read_max_tokens", 1, 1_000_000)
-        val remoteTools = mcp.prepare(config)
+        val remoteTools = mcp.prepare(config, offline)
         definitions.addAll(remoteTools.definitions); categories.putAll(remoteTools.categories)
         return AssistantToolSession(UUID.randomUUID().toString(), JsonArray(definitions), categories,
             remoteSchemaTools = remoteTools.categories.keys, forceApprovalTools = remoteTools.forceApprovalTools + localTools.forceApprovalTools,
@@ -456,7 +468,8 @@ internal class AssistantService(private val content: ContentRepository, private 
                     KgEntity(args.text("entity_id") ?: id(), required("name"), required("type"), properties)
                 }
                 val saved = memory.upsertKgEntity(chat.id, entity, expected)
-                val entityId = saved.entities.first { it.id == entity.id || it.name == entity.name && it.type == entity.type && !it.deleted }.id
+                val key = GraphValidation.key(entity.name, entity.type)
+                val entityId = saved.entities.first { it.id == entity.id || !it.deleted && GraphValidation.key(it.name, it.type) == key }.id
                 buildJsonObject { put("entityId", entityId); put("version", saved.version) }
             }
             "kg_upsert_relation" -> chats.transaction {

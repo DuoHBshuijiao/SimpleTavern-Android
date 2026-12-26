@@ -4,7 +4,9 @@ import android.os.SystemClock
 import android.util.Base64
 import com.simpletavern.core.data.*
 import com.simpletavern.core.llm.ProviderHttpOptions
+import com.simpletavern.core.model.ModelPreset
 import com.simpletavern.core.model.StError
+import java.io.IOException
 import java.net.*
 import java.security.*
 import java.security.spec.RSAPublicKeySpec
@@ -15,8 +17,6 @@ import java.security.spec.ECPublicKeySpec
 import java.math.BigInteger
 import java.util.UUID
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
@@ -32,37 +32,47 @@ data class ProviderSubscriptionUsage(val provider: String, val state: String, va
 
 /** Public SIWC flow and isolated xAI device compatibility flow. No Codex endpoints or API-key fallback. */
 internal class SubscriptionAuthService(private val content: ContentRepository,
-    private val credentials: CredentialStore, private val gate: DataOperationGate) {
+    private val credentials: CredentialStore, private val gate: DataOperationGate,
+    private val http: ProviderAuthHttp = ProviderAuthHttp()) {
     @Serializable
     private class Record(val provider: String, val clientId: String, val access: String, val refresh: String,
         val expires: Long, val scope: String, val subject: String? = null, val email: String? = null,
-        val idToken: String? = null) {
+        val idToken: String? = null, val loginScope: String? = null) {
         override fun toString() = "SubscriptionCredential(<redacted>)"
     }
-    private class Attempt(var view: ProviderDeviceLogin, val client: String, val redirect: String = "",
+    private class Attempt(val preset: ModelPreset, var view: ProviderDeviceLogin, val client: String, val redirect: String = "",
         val state: String = "", val nonce: String = "", val verifier: String = "", val device: String = "",
         val socket: ServerSocket? = null, val subject: String? = null) {
         var job: Job? = null
         val deadline = SystemClock.elapsedRealtime() + (view.expiresAt - System.currentTimeMillis()).coerceAtLeast(0)
         var nextPoll = SystemClock.elapsedRealtime() + view.intervalSeconds * 1000L
     }
-    private val lock = Mutex()
-    private val http = ProviderAuthHttp()
+    private val lock = ProviderAuthOperations()
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val attempts = linkedMapOf<String, Attempt>()
 
-    suspend fun startBrowser(id: String): ProviderBrowserLogin = gate.write { lock.withLock {
-        check(id, CHATGPT); prepare(id)
-        val old = read(id, CHATGPT)
+    suspend fun startBrowser(id: String): ProviderBrowserLogin = gate.write { lock.withLock(id) {
+        val preset = check(id, CHATGPT); prepare(preset)
+        val old = read(preset, CHATGPT)
         val client = old?.clientId ?: credentials.getOAuthSecret(registration(id)) ?: "dynamic_agent_client"
+        ProviderHttpOptions.validateSecret(client)
+        if (client.isBlank() || client.startsWith("{") || client.startsWith("[")) invalid()
         val hostKey = CredentialStore.OAUTH_PREFIX + "openai-chatgpt:host"
         val host = credentials.getOAuthSecret(hostKey) ?: ("urn:uuid:" + UUID.randomUUID()).also { credentials.putSecret(hostKey, it) }
-        val socket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 900_000 }
+        if (!host.matches(Regex("urn:uuid:[0-9a-fA-F-]{36}"))) invalid()
+        content.requireAuthPreset(preset)
+        val socket = ServerSocket()
+        try {
+            withContext(Dispatchers.IO) { socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 4) }
+        } catch (error: Throwable) {
+            socket.close()
+            throw error
+        }
         val redirect = "http://127.0.0.1:${socket.localPort}/auth/callback"
         val state = random(); val nonce = random(); val verifier = random()
         val view = ProviderDeviceLogin("chatgpt:" + UUID.randomUUID(), id, CHATGPT, "", redirect,
             System.currentTimeMillis() + 900_000, 1, 0, method = "pkce")
-        val attempt = Attempt(view, client, redirect, state, nonce, verifier, socket = socket, subject = old?.subject)
+        val attempt = Attempt(preset, view, client, redirect, state, nonce, verifier, socket = socket, subject = old?.subject)
         attempts[view.loginId] = attempt
         val params = linkedMapOf("client_id" to client, "ext_agent_host_id" to host,
             "response_type" to "code", "redirect_uri" to redirect, "scope" to SCOPES,
@@ -71,39 +81,63 @@ internal class SubscriptionAuthService(private val content: ContentRepository,
         if (client == "dynamic_agent_client") params["agent_name_hint"] = "SimpleTavern"
         attempt.job = jobs.launch {
             try {
-                withTimeout(900_000) {
-                    while (isActive && !socket.isClosed) {
-                        val callback = withContext(Dispatchers.IO) {
-                            socket.accept().use { peer ->
-                                peer.soTimeout = 5_000
-                                val line = peer.getInputStream().bufferedReader().readLine().orEmpty()
-                                val target = line.split(' ').getOrNull(1).orEmpty()
-                                val body = "Login received. Return to SimpleTavern."
-                                peer.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n" + body).toByteArray())
-                                if (line.startsWith("GET ") && target.length <= 16_384 && target.startsWith("/auth/callback?")) redirect + target.substringAfter("/auth/callback") else null
-                            }
-                        }
-                        if (callback != null) {
-                            try { completeBrowser(view.loginId, callback); break }
-                            catch (_: StError.Validation) { /* Ignore unsolicited callbacks; retain the pending state. */ }
-                        }
-                    }
+                while (isActive && !socket.isClosed && !expired(attempt)) {
+                    socket.soTimeout = (attempt.deadline - SystemClock.elapsedRealtime()).coerceIn(1, 900_000).toInt()
+                    val callback = try { socket.accept().use { peer -> readCallback(peer, attempt) } }
+                        catch (_: SocketTimeoutException) { null }
+                        catch (_: IOException) { if (socket.isClosed) break else null }
+                    if (callback == null) continue
+                    try { completeBrowser(view.loginId, callback); break }
+                    catch (_: StError.Validation) { /* Unsolicited callback: retain the pending state. */ }
                 }
-            } catch (_: Exception) {
-                lock.withLock { if (attempt.view.state == "pending") finish(attempt, "expired", "callback_timeout") }
-            } finally { socket.close() }
+            } catch (_: Exception) { /* Never log a callback URL or a provider response. */ }
+            finally {
+                socket.close()
+                withContext(NonCancellable) { lock.withLock {
+                    if (attempt.view.state == "pending") {
+                        if (expired(attempt)) finish(attempt, "expired", "callback_timeout")
+                        else finish(attempt, "failed", "callback_failed")
+                    }
+                } }
+            }
         }
         ProviderBrowserLogin(view.loginId, id, CHATGPT,
             "$AUTH/api/accounts/authorize?" + params.entries.joinToString("&") { enc(it.key) + "=" + enc(it.value) }, redirect, view.expiresAt)
     } }
 
-    suspend fun completeBrowser(loginId: String, callback: String): ProviderDeviceLogin = gate.write { lock.withLock {
+    private fun readCallback(peer: Socket, attempt: Attempt): String? {
+        val end = minOf(attempt.deadline, SystemClock.elapsedRealtime() + 5_000)
+        val input = peer.getInputStream().buffered()
+        val line = StringBuilder()
+        while (line.length <= 16_384) {
+            val remaining = end - SystemClock.elapsedRealtime()
+            if (remaining <= 0) return null
+            peer.soTimeout = remaining.toInt()
+            val byte = input.read()
+            if (byte == 13 || byte == 10) break
+            if (byte !in 32..126) return null
+            line.append(byte.toChar())
+        }
+        if (line.length > 16_384 || !line.startsWith("GET /auth/callback?")) return null
+        val target = line.toString().substringAfter("GET ").substringBefore(' ')
+        val body = "Return to SimpleTavern to check the sign-in result."
+        runCatching {
+            peer.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n" +
+                "Referrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n" + body).toByteArray())
+        }
+        return attempt.redirect + target.substringAfter("/auth/callback")
+    }
+
+    suspend fun completeBrowser(loginId: String, callback: String): ProviderDeviceLogin = gate.write { lock.withLock(loginId = loginId) {
         val a = attempt(loginId)
+        if (a.view.providerId != CHATGPT) throw StError.Validation("not a browser login")
         if (a.view.state != "pending") return@withLock a.view
         if (expired(a)) return@withLock finish(a, "expired", "expired_token")
-        check(a.view.presetId, CHATGPT)
-        val uri = runCatching { URI(callback) }.getOrNull()
-        if (callback.length > 16_384 || uri == null || uri.scheme != "http" || uri.host != "127.0.0.1" ||
+        lock.bind(a.view.presetId)
+        if (content.getPreset(a.view.presetId) != a.preset) return@withLock finish(a, "failed", "preset_changed")
+        if (callback.length > 16_384) throw StError.Validation("invalid ChatGPT callback URI")
+        val uri = runCatching { URI(callback.trim()) }.getOrNull()
+        if (uri == null || uri.scheme != "http" || uri.host != "127.0.0.1" ||
             uri.port != URI(a.redirect).port || uri.rawPath != "/auth/callback" || uri.rawFragment != null || uri.rawUserInfo != null)
             throw StError.Validation("invalid ChatGPT callback URI")
         val pairs = runCatching { uri.rawQuery.orEmpty().split('&').map { URLDecoder.decode(it.substringBefore('='), "UTF-8") to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8") } }
@@ -116,10 +150,12 @@ internal class SubscriptionAuthService(private val content: ContentRepository,
             ?: throw StError.Validation("ChatGPT registration did not issue a client ID") else a.client.also {
                 if (values["client_id"] != null && values["client_id"] != it) throw StError.Validation("ChatGPT client ID mismatch") }
         ProviderHttpOptions.validateSecret(client)
-        // Persist the issued registration before consuming the one-use authorization code.
-        credentials.putSecret(registration(a.view.presetId), client)
         val code = values["code"]?.takeIf(String::isNotBlank) ?: throw StError.Validation("ChatGPT callback has no code")
+        ProviderHttpOptions.validateSecret(code)
         try {
+            // Persist only a complete registration, before consuming the one-use authorization code.
+            if (!content.saveAuthSecret(a.preset, credentials, registration(a.view.presetId), client, a.deadline))
+                return@withLock finish(a, "expired", "expired_token")
             val obj = http.request("$AUTH/api/accounts/oauth/token", form("grant_type" to "authorization_code", "client_id" to client,
                 "code" to code, "code_verifier" to a.verifier, "redirect_uri" to a.redirect, "resource" to RESOURCE)).requireObject()
             val token = obj.text("id_token") ?: invalid()
@@ -127,40 +163,48 @@ internal class SubscriptionAuthService(private val content: ContentRepository,
             val subject = claims.text("sub") ?: invalid()
             if (a.subject != null && a.subject != subject) throw StError.Validation("ChatGPT account changed; use a separate preset")
             val record = record(CHATGPT, client, obj, subject = subject, email = claims.text("email"), idToken = token)
-            check(a.view.presetId, CHATGPT)
-            credentials.putSecret(key(CHATGPT, a.view.presetId), Jsonx.json.encodeToString(record))
-            finish(a, "completed")
+            save(a, record)
+        } catch (e: CancellationException) {
+            if (a.view.state == "pending") finish(a, "cancelled")
+            throw e
         } catch (e: Exception) { finish(a, "failed", "token_exchange_failed"); throw e }
     } }
 
-    suspend fun startDevice(id: String): ProviderDeviceLogin = gate.write { lock.withLock {
-        val config = check(id, XAI); prepare(id)
+    suspend fun startDevice(id: String): ProviderDeviceLogin = gate.write { lock.withLock(id) {
+        val preset = check(id, XAI); prepare(preset)
         val meta = xaiMetadata()
-        val client = (config["providerParams"] as? JsonObject)?.text("client_id") ?: XAI_CLIENT
+        val client = xaiClient(preset) ?: XAI_CLIENT
         ProviderHttpOptions.validateSecret(client)
         val obj = http.request(meta.text("device_authorization_endpoint")!!, form("client_id" to client,
             "scope" to "openid profile email offline_access grok-cli:access api:access")).requireObject()
         val device = obj.text("device_code") ?: invalid()
+        ProviderHttpOptions.validateSecret(device)
         val verification = obj.text("verification_uri") ?: invalid()
-        val target = URI(verification)
-        if (target.scheme != "https" || target.host !in setOf("auth.x.ai", "accounts.x.ai", "grok.com", "x.ai")) invalid()
+        val target = runCatching { URI(verification) }.getOrNull() ?: invalid()
+        if (target.scheme != "https" || target.host !in setOf("auth.x.ai", "accounts.x.ai", "grok.com", "x.ai") ||
+            target.port !in setOf(-1, 443) || target.rawUserInfo != null || target.rawFragment != null ||
+            verification.length > 2048 || verification.contains(device)) invalid()
         val seconds = obj["expires_in"]?.jsonPrimitive?.longOrNull?.takeIf { it in 1..3600 } ?: invalid()
         val interval = obj["interval"]?.jsonPrimitive?.intOrNull?.takeIf { it in 1..300 } ?: 5
-        val view = ProviderDeviceLogin("xai:" + UUID.randomUUID(), id, XAI, obj.text("user_code") ?: invalid(),
+        val code = obj.text("user_code")?.takeIf { it.length <= 64 && it.all { c -> c.code in 33..126 } && it != device } ?: invalid()
+        val view = ProviderDeviceLogin("xai:" + UUID.randomUUID(), id, XAI, code,
             verification, System.currentTimeMillis() + seconds * 1000, interval, System.currentTimeMillis() + interval * 1000)
-        attempts[view.loginId] = Attempt(view, client, device = device)
+        content.requireAuthPreset(preset)
+        attempts[view.loginId] = Attempt(preset, view, client, device = device)
         view
     } }
-    suspend fun poll(id: String): ProviderDeviceLogin = gate.write { lock.withLock {
+    suspend fun poll(id: String): ProviderDeviceLogin = gate.write { lock.withLock(loginId = id) {
         val a = attempt(id)
         if (a.view.state != "pending") return@withLock a.view
+        lock.bind(a.view.presetId)
         if (expired(a)) return@withLock finish(a, "expired", "expired_token")
+        if (content.getPreset(a.view.presetId) != a.preset) return@withLock finish(a, "failed", "preset_changed")
         if (a.view.providerId == CHATGPT || SystemClock.elapsedRealtime() < a.nextPoll) return@withLock a.view
-        check(a.view.presetId, XAI)
         a.nextPoll = SystemClock.elapsedRealtime() + a.view.intervalSeconds * 1000L
         a.view = a.view.copy(nextPollAt = System.currentTimeMillis() + a.view.intervalSeconds * 1000L)
         val reply = http.request(xaiMetadata().text("token_endpoint")!!, form("grant_type" to "urn:ietf:params:oauth:grant-type:device_code",
             "client_id" to a.client, "device_code" to a.device))
+        if (expired(a)) return@withLock finish(a, "expired", "expired_token")
         when (reply.body?.text("error")) {
             "authorization_pending" -> return@withLock a.view
             "slow_down" -> { val interval = (a.view.intervalSeconds + 5).coerceAtMost(300)
@@ -171,28 +215,38 @@ internal class SubscriptionAuthService(private val content: ContentRepository,
         }
         try {
             val record = record(XAI, a.client, reply.requireObject())
-            check(a.view.presetId, XAI)
-            credentials.putSecret(key(XAI, a.view.presetId), Jsonx.json.encodeToString(record))
-            finish(a, "completed")
+            save(a, record)
+        } catch (e: CancellationException) {
+            if (a.view.state == "pending") finish(a, "cancelled")
+            throw e
         } catch (e: Exception) { finish(a, "failed", "device_login_failed"); throw e }
     } }
-    suspend fun cancel(id: String): ProviderDeviceLogin = lock.withLock {
-        val a = attempt(id); a.socket?.close(); a.job?.cancel()
-        if (a.view.state == "pending") finish(a, "cancelled") else a.view
+    private suspend fun save(a: Attempt, record: Record): ProviderDeviceLogin {
+        val saved = content.saveAuthSecret(a.preset, credentials, key(a.view.providerId, a.view.presetId),
+            Jsonx.json.encodeToString(record), a.deadline) { finish(a, "completed") }
+        return if (saved) a.view else finish(a, "expired", "expired_token")
     }
-    suspend fun logout(id: String) = gate.write { lock.withLock {
+    suspend fun cancel(id: String): ProviderDeviceLogin {
+        lock.cancel(id)
+        return lock.withLock {
+            val a = attempt(id); a.socket?.close(); a.job?.cancel()
+            if (a.view.state == "pending") finish(a, "cancelled") else a.view
+        }
+    }
+    fun interrupt(id: String) = lock.logout(id)
+    suspend fun logout(id: String) = gate.write { interrupt(id); lock.withLock {
         attempts.values.filter { it.view.presetId == id }.forEach { it.socket?.close(); it.job?.cancel() }
         attempts.entries.removeAll { it.value.view.presetId == id }
         credentials.remove(key(CHATGPT, id)); credentials.remove(key(XAI, id))
     } }
-    suspend fun status(id: String, provider: String): ProviderOAuthStatus = gate.write { lock.withLock {
-        check(id, provider); val r = read(id, provider)
+    suspend fun status(id: String, provider: String): ProviderOAuthStatus = gate.write { content.transaction {
+        val r = read(check(id, provider), provider)
         ProviderOAuthStatus(id, provider, r != null, r?.expires, r != null && r.expires <= System.currentTimeMillis() + 300_000, r?.email ?: r?.subject,
             subscriptionAuthorized = if (provider == CHATGPT) r?.scope?.split(' ')?.contains("chatgpt.tokens.use.direct") == true else null)
     } }
-    suspend fun connection(id: String, provider: String, refresh: Boolean, allow: Boolean): ProviderOAuthService.Connection = gate.write { lock.withLock {
-        check(id, provider)
-        var r = read(id, provider) ?: throw StError.Validation("subscription login is required")
+    suspend fun connection(id: String, provider: String, refresh: Boolean, allow: Boolean): ProviderOAuthService.Connection = gate.write { lock.connection(id, allow) {
+        val preset = check(id, provider)
+        var r = read(preset, provider) ?: throw StError.Validation("subscription login is required")
         if (allow && (refresh || r.expires <= System.currentTimeMillis() + 300_000)) {
             val endpoint = if (provider == CHATGPT) "$AUTH/api/accounts/oauth/token" else xaiMetadata().text("token_endpoint")!!
             val args = mutableListOf("grant_type" to "refresh_token", "refresh_token" to r.refresh, "client_id" to r.clientId)
@@ -204,21 +258,23 @@ internal class SubscriptionAuthService(private val content: ContentRepository,
                 if (claims.text("sub") != r.subject) throw StError.Validation("ChatGPT refresh changed account identity")
             }
             r = record(provider, r.clientId, obj, r, r.subject, r.email, updatedId ?: r.idToken)
-            check(id, provider)
-            credentials.putSecret(key(provider, id), Jsonx.json.encodeToString(r))
+            content.saveAuthSecret(preset, credentials, key(provider, id), Jsonx.json.encodeToString(r))
         }
         if (provider == CHATGPT && "chatgpt.tokens.use.direct" !in r.scope.split(' '))
             throw StError.Validation("ChatGPT plan permission was not granted; sign in again")
         ProviderOAuthService.Connection(r.access, listOf(r.refresh) + listOfNotNull(r.idToken),
-            if (provider == CHATGPT) "https://api.openai.com/v1" else "https://api.x.ai/v1", emptyMap(), chatgptSubscription = provider == CHATGPT)
+            if (provider == CHATGPT) "https://api.openai.com/v1" else "https://api.x.ai/v1", emptyMap(),
+            chatgptSubscription = provider == CHATGPT, loginScope = r.loginScope)
     } }
-    suspend fun usage(id: String, provider: String): ProviderSubscriptionUsage {
-        val signed = status(id, provider).loggedIn
-        return ProviderSubscriptionUsage(provider, if (signed) "unsupported" else "not_logged_in", java.time.Instant.now().toString(),
-            manageUrl = if (provider == CHATGPT) "https://chatgpt.com/settings/usage" else "https://grok.com/settings",
-            errorCode = if (signed) "usage_endpoint_not_documented" else null)
-    }
-    private suspend fun validateIdToken(token: String, client: String, nonce: String?): JsonObject {
+    suspend fun usage(id: String, provider: String): ProviderSubscriptionUsage =
+        status(id, provider).subscriptionUsage()
+    private suspend fun validateIdToken(token: String, client: String, nonce: String?): JsonObject = try {
+        verifyClaims(token, client, nonce)
+    } catch (e: CancellationException) { throw e }
+    catch (e: StError) { throw e }
+    catch (_: Exception) { invalid() }
+
+    private suspend fun verifyClaims(token: String, client: String, nonce: String?): JsonObject {
         val parts = token.split('.')
         if (parts.size != 3 || token.length > 32_768) invalid()
         val header = Jsonx.json.parseToJsonElement(String(unb64(parts[0]), Charsets.UTF_8)).jsonObject
@@ -260,7 +316,7 @@ internal class SubscriptionAuthService(private val content: ContentRepository,
         val obj = http.request("https://auth.x.ai/.well-known/openid-configuration").requireObject()
         if (obj.text("issuer") != "https://auth.x.ai") invalid()
         for (field in listOf("device_authorization_endpoint", "token_endpoint")) {
-            val uri = URI(obj.text(field) ?: invalid())
+            val uri = runCatching { URI(obj.text(field) ?: invalid()) }.getOrNull() ?: invalid()
             if (uri.scheme != "https" || uri.host != "auth.x.ai" || uri.port !in setOf(-1,443) || uri.rawUserInfo != null || uri.rawFragment != null) invalid()
         }
         return obj
@@ -273,26 +329,35 @@ internal class SubscriptionAuthService(private val content: ContentRepository,
         if (obj.text("token_type")?.equals("Bearer", true) != true) invalid()
         val seconds = obj["expires_in"]?.jsonPrimitive?.longOrNull?.takeIf { it in 1..31_536_000 } ?: invalid()
         val scope = obj.text("scope") ?: old?.scope ?: ""
-        return Record(provider, client, access, refresh, System.currentTimeMillis() + seconds * 1000, scope, subject, email, idToken)
+        return Record(provider, client, access, refresh, System.currentTimeMillis() + seconds * 1000, scope, subject, email, idToken,
+            loginScope = if (old == null) UUID.randomUUID().toString() else old.loginScope)
     }
-    private suspend fun check(id: String, provider: String): JsonObject {
+    private suspend fun check(id: String, provider: String): ModelPreset {
         key(provider, id)
         val preset = content.getPreset(id) ?: throw StError.NotFound("model preset")
         val config = NativeJsonInput.parse(preset.configJson) as? JsonObject ?: throw StError.Validation("invalid model preset")
         if (config.text("providerId") != provider) throw StError.Conflict("subscription provider changed")
         ProviderConnectionSettings.select(config, "")
-        return config
+        return preset
     }
-    private suspend fun read(id: String, provider: String): Record? {
-        val raw = credentials.getOAuthSecret(key(provider, id)) ?: return null
+    private fun xaiClient(preset: ModelPreset): String? =
+        (NativeJsonInput.parse(preset.configJson).jsonObject["providerParams"] as? JsonObject)?.text("client_id")
+    private suspend fun read(preset: ModelPreset, provider: String): Record? {
+        val raw = credentials.getOAuthSecret(key(provider, preset.id)) ?: return null
         val r = runCatching { Jsonx.json.decodeFromString<Record>(raw) }.getOrElse { throw StError.Validation("invalid subscription credentials; sign in again") }
         if (r.provider != provider || r.clientId == "dynamic_agent_client" || r.access.isBlank() || r.refresh.isBlank()) invalid()
+        // A new explicit client selects a different registration. Keep legacy implicit registrations usable.
+        if (provider == XAI && xaiClient(preset)?.let { it != r.clientId } == true) return null
         ProviderHttpOptions.validateSecret(r.access); ProviderHttpOptions.validateSecret(r.refresh)
         return r
     }
-    private fun prepare(id: String) {
-        attempts.entries.removeAll { if (expired(it.value) || it.value.view.state != "pending") { it.value.socket?.close(); it.value.job?.cancel(); true } else false }
-        if (attempts.values.any { it.view.presetId == id }) throw StError.Conflict("subscription login already pending")
+    private fun prepare(preset: ModelPreset) {
+        attempts.entries.removeAll { (_, a) ->
+            if (expired(a) || a.view.state != "pending" || a.preset.id == preset.id && a.preset != preset) {
+                a.socket?.close(); a.job?.cancel(); true
+            } else false
+        }
+        if (attempts.values.any { it.view.presetId == preset.id }) throw StError.Conflict("subscription login already pending")
         if (attempts.size >= 16) throw StError.Conflict("too many pending subscription logins")
     }
     private fun attempt(id: String) = attempts[id] ?: throw StError.NotFound("subscription login")
@@ -310,6 +375,9 @@ internal class SubscriptionAuthService(private val content: ContentRepository,
         private const val XAI_CLIENT = "b1a00492-073a-47ea-816f-4c329264a828"
         fun key(provider: String, id: String): String {
             if (id.isBlank() || id.length > 900 || id.any(Char::isISOControl)) throw StError.Validation("invalid OAuth preset identity")
+            // Imported preset names can collide with the installation ID or another preset's registration.
+            if (provider == CHATGPT && (id == "host" || id.endsWith(":registration")))
+                return CredentialStore.OAUTH_PREFIX + "openai-chatgpt-preset:" + b64(id.toByteArray(Charsets.UTF_8))
             return CredentialStore.OAUTH_PREFIX + provider + ":" + id
         }
         private fun registration(id: String) = key(CHATGPT, id) + ":registration"

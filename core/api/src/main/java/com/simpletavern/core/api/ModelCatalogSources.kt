@@ -247,7 +247,7 @@ internal object ModelCatalogSources {
         if (text.length > MAX_DECIMAL_TEXT_LENGTH) return null
         val decimal = text.toBigDecimalOrNull() ?: return null
         if (decimal.signum() < 0 || decimal.precision() > MAX_DECIMAL_PRECISION ||
-            decimal.scale() !in MIN_DECIMAL_SCALE..MAX_DECIMAL_SCALE
+            decimal.scale() !in MIN_DECIMAL_SCALE..MAX_PER_TOKEN_SCALE
         ) return null
         val perMillion = decimal.movePointRight(6)
         val perMillionText = perMillion.toPlainString()
@@ -271,5 +271,7 @@ internal object ModelCatalogSources {
     private const val MAX_DECIMAL_TEXT_LENGTH = 64
     private const val MAX_DECIMAL_PRECISION = 64
     private const val MIN_DECIMAL_SCALE = -12
-    private const val MAX_DECIMAL_SCALE = 18
+    const val MAX_DECIMAL_SCALE = 18
+    // OpenRouter quotes per token rather than per million. Moving the decimal point is exact.
+    const val MAX_PER_TOKEN_SCALE = MAX_DECIMAL_SCALE + 6
 }

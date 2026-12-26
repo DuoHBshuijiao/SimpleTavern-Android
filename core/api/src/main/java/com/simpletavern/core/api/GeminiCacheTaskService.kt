@@ -21,7 +21,9 @@ import kotlinx.serialization.json.*
 internal class GeminiCacheTaskService(private val chats: ChatRepository, private val providers: ProviderResolver,
     private val tasks: TaskStore, private val gate: DataOperationGate, private val scope: CoroutineScope,
     private val prices: GeminiCachePriceStore, private val attachments: MessageAttachmentReader,
-    private val client: GeminiCacheClient = GeminiCacheClient()) {
+    private val credentials: CredentialStore, private val client: GeminiCacheClient = GeminiCacheClient()) {
+    private val previews = java.util.WeakHashMap<GeminiCachePrefixPreview, GeminiPrefixProof>()
+    private val activeUses = mutableMapOf<Pair<String, String?>, Int>()
     private val epoch = UUID.randomUUID().toString()
     private val control = Mutex()
     private val workers = ConcurrentHashMap<String, Job>()
@@ -44,17 +46,29 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
     fun signalHostInterruption(reason: TaskTerminalReason) = signals.interrupt(reason, workers)
 
     fun selection(chatId: String, characterId: String?) = providers.selectedCache(chatId, characterId)
+
+    /** Offline compatibility check. prepareUse still verifies the complete binding and request. */
+    suspend fun searchMode(selection: GeminiCacheGenerationSelection): String? = control.withLock {
+        val binding = bindings[selection.taskId] ?: return@withLock null
+        binding.webSearchMode.takeIf { Instant.now().isBefore(OffsetDateTime.parse(binding.metadata.expireTime).toInstant()) }
+    }
+
     suspend fun select(chatId: String, selection: GeminiCacheGenerationSelection?, characterId: String?): GeminiCacheGenerationSelection? =
         withContext(Dispatchers.IO) { gate.write {
-            if (selection == null) { providers.selectCache(chatId, characterId, null); return@write null }
-            val (owner, provider) = connection(chatId, characterId)
+            // Choosing a local binding never refreshes credentials. Clearing works even after logout.
+            val local = selection?.let { previewConnection(chatId, characterId) }
             control.withLock {
-                pruneBindings()
-                val saved = progress(selection.taskId)
-                val binding = bindings[selection.taskId] ?: throw StError.Conflict("cache has no live context binding in this process")
-                if (saved.action != GeminiCacheAction.CREATE || saved.owner != owner || saved.processEpoch != epoch ||
-                    !binding.matchesConnection(provider)) throw StError.Conflict("selected cache belongs to a different chat, member or connection")
-                if (resourceKey(owner, binding.metadata.name) in busy) throw StError.Conflict("cache management is in progress")
+                if ((activeUses[chatId to characterId] ?: 0) > 0 && providers.selectedCache(chatId, characterId) != selection)
+                    throw StError.Conflict("正在使用缓存，生成结束后再切换")
+                if (selection != null) {
+                    val (owner, provider) = requireNotNull(local)
+                    pruneBindings()
+                    val saved = progress(selection.taskId)
+                    val binding = bindings[selection.taskId] ?: throw StError.Conflict("cache has no live context binding in this process")
+                    if (saved.action != GeminiCacheAction.CREATE || saved.owner != owner || saved.processEpoch != epoch ||
+                        !binding.matchesConnection(provider)) throw StError.Conflict("selected cache belongs to a different chat, member or connection")
+                    if (resourceKey(owner, binding.metadata.name) in busy) throw StError.Conflict("cache management is in progress")
+                }
                 providers.selectCache(chatId, characterId, selection)
                 selection
             }
@@ -67,6 +81,16 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
         client.validateConnection(provider)
         val owner = plan.owner
         val lease = gate.sharedLease()
+        val sessionKey = owner.chatId to owner.characterId
+        var reserved = false
+        suspend fun release(): Unit = withContext(NonCancellable) {
+            try {
+                if (reserved) control.withLock {
+                    val remaining = activeUses.getValue(sessionKey) - 1
+                    if (remaining == 0) activeUses.remove(sessionKey) else activeUses[sessionKey] = remaining
+                }
+            } finally { lease.close() }
+        }
         var use: GeminiCacheUse? = null
         var handedOff = false
         try {
@@ -76,6 +100,14 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
             val (currentOwner, currentProvider) = connection(owner.chatId, owner.characterId)
             if (currentOwner != owner || !GeminiCacheConnection(provider).matches(currentProvider))
                 throw StError.Conflict("explicit cache connection changed before preparation")
+            // Reserve before automatically deleting or creating a billable prefix. A selection
+            // changed after provider resolution must not silently start the old plan.
+            control.withLock {
+                if (providers.selectedCache(owner.chatId, owner.characterId) != plan.selection)
+                    throw StError.Conflict("cache selection changed before use")
+                activeUses[sessionKey] = (activeUses[sessionKey] ?: 0) + 1
+                reserved = true
+            }
             automatic.withLock {
                 currentCoroutineContext().ensureActive()
                 val selection = plan.selection
@@ -88,11 +120,11 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
                     selection.taskId
                 } else run {
                     val system = request.messages.filter { it.role == ChatRole.system }.joinToString("\n") { it.content }
-                    val history = if (plan.historyTail) request.messages.filter { it.role != ChatRole.system }.dropLast(1) else emptyList()
+                    val history = if (plan.historyTail) geminiHistoryPrefix(request.messages) else emptyList()
                     val sourceFiles = files.select(history)
                     // Like desktop, no cache operation applies when there is no immutable context to cache.
                     if (system.isBlank() && (body["tools"] as? JsonArray).isNullOrEmpty() && history.isEmpty()) {
-                        use = GeminiCacheUse(provider.copy(cachePlan = null)) { lease.close() }
+                        use = GeminiCacheUse(provider.copy(cachePlan = null)) { release() }
                         return@withLock
                     }
                     val retired = control.withLock {
@@ -184,7 +216,7 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
                         try { control.withLock {
                             val count = (inUse[key] ?: 1) - 1
                             if (count == 0) inUse.remove(key) else inUse[key] = count
-                        } } finally { lease.close() }
+                        } } finally { release() }
                     }
                 }
             }
@@ -192,13 +224,72 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
             val prepared = use ?: throw StError.Conflict("cache use was not prepared")
             handedOff = true
             return prepared
-        } finally { if (!handedOff) { if (use != null) use!!.close() else lease.close() } }
+        } finally { if (!handedOff) { if (use != null) use!!.close() else release() } }
     }
 
-    suspend fun create(request: GeminiCacheCreateRequest): TaskSnapshot = withContext(Dispatchers.IO) {
+    private suspend fun cacheSession(chatId: String, characterId: String?): ChatSession {
+        val chat = chats.getSession(chatId) ?: throw StError.NotFound("cache chat missing")
+        if (characterId != null && characterId != chat.characterId && characterId !in chat.memberIds)
+            throw StError.Validation("cache character does not belong to this chat")
+        return chat
+    }
+
+    private fun owner(chat: ChatSession, member: String?, provider: ProviderConfig): GeminiCacheOwner {
+        val owner = GeminiCacheOwner(chat.id, member, chat.sourceNamespace, provider.providerId, provider.model,
+            provider.baseUrl, ProviderHttpOptions.normalizeAuth(provider.httpOptions.authStyle, provider.protocol), provider.presetId)
+        GeminiCacheTaskMetadata.validateOwner(owner)
+        if (provider.containsCredential(Jsonx.encode(owner))) throw StError.Validation("cache owner metadata contains credential material")
+        return owner
+    }
+
+    private suspend fun offlineConnection(chat: ChatSession, member: String?): Pair<GeminiCacheOwner, ProviderConfig> {
+        val (selection, headers, output) = providers.previewCache(chat, member)
+        val provider = offlineCacheProvider(selection, headers, output, credentials)
+        return owner(chat, member, provider) to provider
+    }
+
+    internal suspend fun previewConnection(chatId: String, characterId: String?) =
+        offlineConnection(cacheSession(chatId, characterId), characterId)
+
+    internal suspend fun previewOwner(chatId: String, characterId: String? = null) =
+        previewConnection(chatId, characterId).first
+
+    private suspend fun prefix(core: SimpleTavernCore, chatId: String, member: String?, history: Boolean, ttl: Long): GeminiPrefixInput {
+        val chat = cacheSession(chatId, member)
+        val (owner, provider) = offlineConnection(chat, member)
+        return core.cachePrefix(chat, owner, provider, history, ttl, prices.freeze(owner, now()))
+    }
+
+    suspend fun preview(core: SimpleTavernCore, chatId: String, characterId: String?, historyTail: Boolean,
+        ttlSeconds: Long): GeminiCachePrefixPreview = withContext(Dispatchers.IO) { gate.write {
+        val input = prefix(core, chatId, characterId, historyTail, ttlSeconds)
+        if (input.preview.canCreate) synchronized(previews) { previews[input.preview] = input.proof }
+        input.preview
+    } }
+
+    suspend fun create(core: SimpleTavernCore, preview: GeminiCachePrefixPreview): TaskSnapshot = withContext(Dispatchers.IO) { gate.write {
+        if (!preview.canCreate) throw StError.Validation(preview.warning ?: "无法创建缓存")
+        val approved = synchronized(previews) { previews.remove(preview) }
+            ?: throw StError.Conflict("预览已失效，请重新确认")
+        val input = prefix(core, preview.owner.chatId, preview.owner.characterId, preview.historyTail, preview.ttlSeconds)
+        if (!input.preview.canCreate || preview.owner != input.preview.owner || preview.pricing != input.preview.pricing ||
+            !approved.matches(input.provider, input.proof)) throw StError.Conflict("缓存前缀、连接或价格已变化，请重新预览")
+        enqueueCreate(input.request, input)
+    } }
+
+    suspend fun create(request: GeminiCacheCreateRequest): TaskSnapshot = enqueueCreate(request, null)
+
+    private suspend fun enqueueCreate(request: GeminiCacheCreateRequest, expected: GeminiPrefixInput?): TaskSnapshot = withContext(Dispatchers.IO) {
         if (request.ttlSeconds !in 1..604800 || request.contents.size > 4096 ||
             Jsonx.encode(request).toByteArray(Charsets.UTF_8).size > 1_048_576)
             throw StError.Validation("cache request exceeds input budget")
+        val tools = request.toolsJson?.let {
+            Jsonx.decodeOrNull<JsonArray>(it) ?: throw StError.Validation("cache tools must be an array")
+        }
+        if (request.system.isBlank() && tools.isNullOrEmpty() && !request.nativeWebSearch &&
+            request.contents.none { it.content.isNotBlank() || it.attachments.isNotEmpty() ||
+                it.providerTurn != null || !it.toolCallsJson.isNullOrBlank() })
+            throw StError.Validation("cache requires a nonempty context prefix")
         // A public request selects attachment IDs, not caller-supplied paths/remote capabilities.
         val input = request.copy(contents = request.contents.map { it.copy(attachments = it.attachments.toList(), media = emptyList()) })
         val lease = gate.sharedLease()
@@ -206,8 +297,11 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
         try {
             val (owner, provider) = connection(input.chatId, input.characterId)
             val at = now()
+            val price = prices.freeze(owner, at)
+            if (expected != null && (expected.preview.owner != owner || expected.preview.pricing != price ||
+                !expected.proof.matchesConnection(provider))) throw StError.Conflict("缓存连接或价格已变化，请重新预览")
             val state = GeminiCacheTaskProgress(newId(), owner, GeminiCacheAction.CREATE, at, at, epoch,
-                ttlSeconds = input.ttlSeconds, accountingVersion = 1, pricing = prices.freeze(owner, at), lifecycleVersion = 1)
+                ttlSeconds = input.ttlSeconds, accountingVersion = 1, pricing = price, lifecycleVersion = 1)
             val key = "create:${owner.chatId}:${owner.characterId.orEmpty()}"
             val task = enqueue(state, provider, lease, key, { transferred = true }) { checkpoint, updateFiles ->
                 val contents = attachments.prepare(input.contents)
@@ -371,16 +465,10 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
     } }
 
     private suspend fun connection(chatId: String, characterId: String?): Pair<GeminiCacheOwner, ProviderConfig> {
-        val chat = chats.getSession(chatId) ?: throw StError.NotFound("cache chat missing")
-        if (characterId != null && characterId != chat.characterId && characterId !in chat.memberIds)
-            throw StError.Validation("cache character does not belong to this chat")
+        val chat = cacheSession(chatId, characterId)
         val provider = providers.resolveCacheConnection(chat, characterId)
         client.validateConnection(provider)
-        val owner = GeminiCacheOwner(chat.id, characterId, chat.sourceNamespace, provider.providerId, provider.model,
-            provider.baseUrl, ProviderHttpOptions.normalizeAuth(provider.httpOptions.authStyle, provider.protocol),
-            provider.presetId)
-        if (provider.containsCredential(Jsonx.encode(owner))) throw StError.Validation("cache owner metadata contains credential material")
-        return owner to provider
+        return owner(chat, characterId, provider) to provider
     }
     private data class Result(val metadata: GeminiCacheMetadata?, val binding: GeminiCachedContext? = null,
         val page: GeminiCachePage? = null, val listingSession: ListingSession? = null)
@@ -485,6 +573,8 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
         finally {
             withContext(NonCancellable + Dispatchers.IO) {
                 try { control.withLock {
+                    // Nobody can observe a terminal task with a stale busy flag after this lock is released.
+                    busy.remove(resourceKey)
                     val current = tasks.get(initial.id)?.let(signals::effective) ?: return@withLock
                     if (current.status.isTerminal) return@withLock
                     val remote = result
@@ -522,7 +612,11 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
                             if (saved.owner == state.owner && saved.resourceName == name && state.action != GeminiCacheAction.CREATE) {
                                 if (state.action != GeminiCacheAction.DELETE && remote.metadata != null && bindings.getValue(id).matchesConnection(provider))
                                     bindings[id] = bindings.getValue(id).updated(remote.metadata)
-                                else bindings.remove(id)
+                                else {
+                                    bindings.remove(id)
+                                    if (providers.selectedCache(saved.owner.chatId, saved.owner.characterId)?.taskId == id)
+                                        providers.selectCache(saved.owner.chatId, saved.owner.characterId, null)
+                                }
                             }
                         }
                         if (state.action == GeminiCacheAction.DELETE) confirmations.remove(state.owner to name) else {
@@ -539,7 +633,7 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
                         }
                     }
                     latest.value = state
-                } } finally { control.withLock { busy.remove(resourceKey) }; lease.close(); handoff?.close() }
+                } } finally { lease.close(); handoff?.close() }
             }
         }
     }
@@ -572,6 +666,23 @@ internal class GeminiCacheTaskService(private val chats: ChatRepository, private
             throw StError.Validation("cache expiration exceeds its uploaded source file lifetime")
     }
     private fun resourceKey(owner: GeminiCacheOwner, name: String) = Jsonx.encode(listOf(owner.providerId, owner.baseUrl, name))
+    /** Public metadata only. Listing the screen never refreshes tokens, lists an account or creates a cache. */
+    internal suspend fun sessionView(chatId: String, characterId: String?): GeminiCacheInspection =
+        withContext(Dispatchers.IO) { gate.write {
+            val local = try { previewConnection(chatId, characterId) } catch (_: StError) { null }
+            val owner = local?.first
+            val records = tasks.cacheResourceHistory(chatId)
+            val pending = tasks.nonTerminal().filter { it.chatId == chatId &&
+                it.kind in setOf(TaskKind.GEMINI_CACHE_OPERATION, TaskKind.GEMINI_CACHE_LIST) }
+                .map { progress(it.id) }.filter { it.endedAt == null }
+            val runtime = control.withLock {
+                CacheRuntime(epoch, bindings.filterValues { local != null && it.matchesConnection(local.second) }.keys,
+                    confirmations.filterValues { local != null && it.connection.matches(local.second) }.mapValues { it.value.taskId },
+                    busy + inUse.filterValues { it > 0 }.keys, selection(chatId, characterId))
+            }
+            inspectCacheHistory(owner, characterId, records, runtime, pending, resourceKey = ::resourceKey)
+        } }
+
     private fun resourceViewKey(owner: GeminiCacheOwner, name: String) = buildJsonArray { add(Jsonx.encode(owner)); add(name) }.toString()
     /** control owns the live map; expired private prefixes are not retained as a replay index. */
     private suspend fun pruneBindings() {

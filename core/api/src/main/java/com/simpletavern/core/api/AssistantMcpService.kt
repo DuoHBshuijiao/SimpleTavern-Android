@@ -344,8 +344,10 @@ internal class AssistantMcpService(
             McpCompletion(values, (result["total"] as? JsonPrimitive)?.intOrNull, result.flag("hasMore", false))
         }
 
-    suspend fun prepare(config: AssistantConfig): AssistantMcpSession {
+    suspend fun prepare(config: AssistantConfig, offline: Boolean = false): AssistantMcpSession {
         val servers = gate.write { selected(config).filter { it.enabled } }
+        if (offline && servers.isNotEmpty())
+            throw StError.Unsupported("已启用 MCP 工具，需要联网获取定义。请使用生成时的自动缓存，或先停用这些工具。")
         val clients = linkedMapOf<String, McpClient>()
         val descriptors = mutableListOf<McpToolDescriptor>()
         val boundConnections = linkedMapOf<String, ConnectionValues>()
