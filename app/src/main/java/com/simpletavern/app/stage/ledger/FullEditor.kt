@@ -7,6 +7,14 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,16 +39,26 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 
+@Composable
+private fun EditorAction(label: String, onClick: () -> Unit) {
+    Box(Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).clickable(role = Role.Button, onClick = onClick)
+        .padding(horizontal = 7.dp), contentAlignment = Alignment.Center) {
+        BasicText(label, style = Ledger.action, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 /**
  * Writing long text with room (feature S39, rikkahub R-11): the whole screen is the page, the text scrolls inside
  * its own field so the keyboard coming up never shifts the page under the cursor, and 「查找」 jumps from match to
  * match. [onDone] gets the text when saved; closing with changes asks first, as every ledger page does.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FullEditor(title: String, initial: String, onDone: (String) -> Unit, onClose: () -> Unit, saveLabel: String = "保存",
-    sendLabel: String? = null, sendConfirm: String? = null, onSend: (String) -> Unit = {}) {
+    sendLabel: String? = null, sendConfirm: String? = null, onSend: (String) -> Unit = {},
+    restored: TextFieldValue? = null, onField: (TextFieldValue) -> Unit = {}) {
     var confirming by remember { mutableStateOf(false) }
-    var value by remember { mutableStateOf(TextFieldValue(initial, TextRange(initial.length))) }
+    var value by remember { mutableStateOf(restored ?: TextFieldValue(initial, TextRange(initial.length))) }
     var finding by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var asking by remember { mutableStateOf(false) }
@@ -56,6 +74,7 @@ fun FullEditor(title: String, initial: String, onDone: (String) -> Unit, onClose
         if (matches.isEmpty()) return
         val next = FullEditorSearch.next(matches, value.selection.min, at, step)
         value = value.copy(selection = TextRange(next, next + query.length))
+        onField(value)
         field.requestFocus()
     }
 
@@ -65,20 +84,20 @@ fun FullEditor(title: String, initial: String, onDone: (String) -> Unit, onClose
             .background(Ledger.paper)
             .clickable(remember { MutableInteractionSource() }, indication = null) { },
     ) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding().padding(start = 20.dp, end = 16.dp, top = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    BasicText(title, style = Ledger.section, maxLines = 1)
-                    BasicText("${value.text.length} 字", style = Ledger.note)
+        Column(Modifier.align(Alignment.TopCenter).widthIn(max = 800.dp).fillMaxSize()
+            .statusBarsPadding().navigationBarsPadding().imePadding().pageEntrance()
+            .padding(start = 16.dp, end = 12.dp, top = 8.dp)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Column(Modifier.weight(1f).widthIn(min = 80.dp).heightIn(min = 48.dp), verticalArrangement = Arrangement.Center) {
+                    BasicText(title, style = Ledger.section, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    BasicText("${value.text.length} 字", style = Ledger.note, maxLines = 1)
                 }
-                BasicText("查找", style = Ledger.action.copy(color = if (finding) Ledger.ink else Ledger.muted), modifier = Modifier.clickable { finding = !finding }.padding(8.dp))
+                EditorAction("查找") { finding = !finding }
                 sendLabel?.let { label ->
-                    BasicText(label, style = Ledger.action.copy(color = Ledger.ink), modifier = Modifier.clickable {
-                        if (sendConfirm != null) confirming = true else onSend(value.text)
-                    }.padding(8.dp))
+                    EditorAction(label) { if (sendConfirm != null) confirming = true else onSend(value.text) }
                 }
-                BasicText(saveLabel, style = Ledger.action.copy(color = Ledger.ink), modifier = Modifier.clickable { onDone(value.text) }.padding(8.dp))
-                BasicText("合上", style = Ledger.action, modifier = Modifier.clickable { close() }.padding(8.dp))
+                EditorAction(saveLabel) { onDone(value.text) }
+                EditorAction("关闭") { close() }
             }
             if (confirming) {
                 LedgerNote(sendConfirm.orEmpty())
@@ -109,14 +128,14 @@ fun FullEditor(title: String, initial: String, onDone: (String) -> Unit, onClose
                         },
                         style = Ledger.note, modifier = Modifier.padding(horizontal = 8.dp),
                     )
-                    BasicText("上一个", style = Ledger.action, modifier = Modifier.clickable { jump(-1) }.padding(6.dp))
-                    BasicText("下一个", style = Ledger.action, modifier = Modifier.clickable { jump(1) }.padding(6.dp))
+                    EditorAction("上一个") { jump(-1) }
+                    EditorAction("下一个") { jump(1) }
                 }
             }
-            Box(Modifier.padding(top = 8.dp, bottom = 8.dp).fillMaxWidth().height(1.dp).background(Ledger.ink.copy(alpha = 0.45f)))
+            Box(Modifier.padding(top = 8.dp, bottom = 8.dp).fillMaxWidth().height(1.dp).background(Ledger.rule))
             BasicTextField(
                 value = value,
-                onValueChange = { value = it },
+                onValueChange = { value = it; onField(it) },
                 textStyle = Ledger.body.copy(fontSize = Ledger.body.fontSize * 1.05f, lineHeight = Ledger.body.lineHeight * 1.12f),
                 cursorBrush = SolidColor(Ledger.ink),
                 modifier = Modifier.fillMaxWidth().weight(1f).focusRequester(field).padding(bottom = 12.dp),

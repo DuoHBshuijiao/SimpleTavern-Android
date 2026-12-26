@@ -4,7 +4,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,6 +27,7 @@ import com.simpletavern.core.api.AttachmentCleanReport
 import com.simpletavern.core.api.SimpleTavernCore
 import com.simpletavern.core.model.UsageFilter
 import com.simpletavern.core.model.UsageSummary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -34,77 +37,144 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 
-/**
- * This session's own system prompt (feature S32) and where its context starts (feature S23): the card a long press
- * made the start, and how many messages before it to keep.
- */
+private enum class ContextDiscard { CLOSE, RELOAD }
+
+/** The cutoff buttons edit a draft. Only the footer writes to the chat. */
 @Composable
-fun SessionContextPage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) {
+fun SessionContextPage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) = key(chatId) {
     val scope = rememberCoroutineScope()
-    var loaded by remember { mutableStateOf(false) }
-    var on by remember { mutableStateOf(true) }
-    var mode by remember { mutableStateOf("append") }
-    var prompt by remember { mutableStateOf("") }
-    var anchor by remember { mutableStateOf<String?>(null) }
-    var anchorText by remember { mutableStateOf("") }
-    var keep by remember { mutableStateOf("") }
-    var budget by remember { mutableStateOf<Int?>(null) }
-    var saved by remember { mutableStateOf(listOf<Any?>()) }
-    var line by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    fun state() = listOf(on, mode, prompt, anchor, keep, budget)
-    LaunchedEffect(chatId) {
-        runCatching {
-            withContext(Dispatchers.IO) {
-                val o = core.getChat(chatId).overrides
-                on = o.sessionSystemPromptEnabled
-                mode = o.sessionSystemPromptMode
-                prompt = o.prompt.orEmpty()
-                anchor = o.contextStartMessageId
-                keep = o.contextStartKeepBeforeMessages?.takeIf { it > 0 }?.toString().orEmpty()
-                budget = SessionPromptWords.budgetOf(o.paramsJson)
-                anchorText = o.contextStartMessageId?.let { id ->
-                    runCatching { core.getMessageNode(id) }.recoverCatching { core.getMessageNodeForCandidate(id) }.getOrNull()?.selected?.content
-                }.orEmpty().trim().replace(Regex("\\s+"), " ").take(60)
-            }
-        }.onSuccess { saved = state(); loaded = true }.onFailure { line = DataWords.readable(it) to true }
-    }
-    fun save() = scope.launch {
-        runCatching {
-            withContext(Dispatchers.IO) {
-                val chat = core.getChat(chatId)
-                core.saveChat(chat.copy(overrides = chat.overrides.copy(
-                    prompt = prompt.ifBlank { null }, sessionSystemPromptMode = mode, sessionSystemPromptEnabled = on,
-                    contextStartMessageId = anchor, contextStartKeepBeforeMessages = keep.toIntOrNull()?.takeIf { it > 0 && anchor != null },
-                    paramsJson = SessionPromptWords.withBudget(chat.overrides.paramsJson, budget),
-                )))
-            }
-        }.onSuccess { saved = state(); line = "存好了。" to false }.onFailure { line = DataWords.readable(it) to true }
-    }
-    LedgerPage("系统提示和上下文", "只管这一局", onClose) {
-        line?.let { (t, bad) -> BasicText(t, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
-        if (!loaded) { LedgerNote("正在读…"); return@LedgerPage }
-        LedgerSection("这一局的系统提示")
-        LedgerRow((if (on) "开" else "关") + " · 用这段提示", "关着时文字留着，只是不发", picked = on) { on = !on }
-        for ((key, words) in SessionPromptWords.modes) {
-            LedgerRow(words.first, words.second, picked = mode == key) { mode = key }
+    var editor by remember { mutableStateOf<SessionContextEditor?>(null) }
+    var draft by remember { mutableStateOf<SessionContextDraft?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var discard by remember { mutableStateOf<ContextDiscard?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var reloads by remember { mutableIntStateOf(0) }
+    // Both the pinned header and Back can retain the close callback across edits. Read the
+    // latest draft when either invokes it, including after a clear or a reload.
+    val dirty by remember { derivedStateOf { draft != editor?.original } }
+
+    LaunchedEffect(reloads) {
+        error = null
+        try {
+            val loaded = SessionContextEditor.read(core, chatId)
+            editor = loaded
+            draft = loaded.original
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = DataWords.readable(e)
+        } finally {
+            busy = false
         }
-        LedgerField("提示内容", prompt, { prompt = it }, hint = "比如：这一局用第一人称写")
-        LedgerSection("上下文总长")
-        LedgerButtons {
-            LedgerButton(if (budget == null) "【跟随预设】" else "跟随预设") { budget = null }
-            for ((size, label) in SessionPromptWords.budgets) LedgerButton(if (budget == size) "【$label】" else label) { budget = size }
+    }
+    fun reload() {
+        if (busy) return
+        discard = null
+        error = null
+        editor = null
+        draft = null
+        busy = true
+        reloads++
+    }
+    fun update(value: SessionContextDraft) {
+        if (!busy) {
+            error = null
+            draft = value
         }
-        budget?.takeIf { b -> SessionPromptWords.budgets.none { it.first == b } }?.let { LedgerNote("现在是 $it token。") }
-        LedgerNote("连提示词一起的 token 上限，超过时从最早的消息开始不发。")
+    }
+    fun close() {
+        if (busy) return
+        when {
+            discard != null -> discard = null
+            dirty -> discard = ContextDiscard.CLOSE
+            else -> onClose()
+        }
+    }
+
+    LedgerPage("系统提示和上下文", if (dirty) "有未保存的更改" else "仅当前会话", ::close) {
+        val page = editor
+        val value = draft
+        if (page == null || value == null) {
+            val message = error
+            if (message == null) LedgerNote("正在读取会话…") else {
+                BasicText(message, style = Ledger.error)
+                LedgerButtons { LedgerButton("重新载入", onClick = ::reload) }
+            }
+            return@LedgerPage
+        }
+        val pending = discard
+        if (pending != null) {
+            LedgerSection("放弃未保存的更改？")
+            LedgerNote("系统提示、上下文起点和生成参数将保留上次保存的设置。")
+            LedgerButtons {
+                LedgerButton("继续编辑", selected = true) { discard = null }
+                if (pending == ContextDiscard.RELOAD) LedgerButton("放弃并重新载入", danger = true, onClick = ::reload)
+                else LedgerButton("放弃更改", danger = true, onClick = onClose)
+            }
+            return@LedgerPage
+        }
+
         LedgerSection("上下文起点")
-        if (anchor == null) LedgerNote("没设起点，所有消息都发给模型。想从某张牌算起：在牌上长按，选「从这张起算上下文」。")
-        else {
-            LedgerRow("从这张牌起", anchorText.ifEmpty { "（没有正文）" })
-            LedgerField("向前再保留几条", keep, { v -> keep = v.filter(Char::isDigit).take(4) }, hint = "不填就是 0", singleLine = true)
-            LedgerNote("更早的消息留在牌堆里，只是不发给模型。")
-            LedgerButtons { LedgerButton("取消起点") { anchor = null; keep = "" } }
+        val preview = page.preview(value)
+        when {
+            value.start == null -> LedgerNote("未设起点。也可以长按消息，选择「从这里开始上下文」。")
+            preview == null -> BasicText("原起点已失效，请恢复完整上下文或重新选择起点。", style = Ledger.error)
+            else -> LedgerRow("从这条消息起", preview, picked = true)
         }
-        LedgerButtons { LedgerButton("保存", enabled = saved != state()) { save() } }
+        when {
+            page.marker == null -> LedgerNote("此会话还没有已存记忆标记。完成一次记忆总结后即可使用。")
+            page.markerText == null -> LedgerNote("记忆对应的消息已删除或切换了版本，请重新核对记忆。")
+            page.marker == value.start -> LedgerNote("起点位于已存记忆处。")
+            else -> LedgerRow("已存记忆处", page.markerText)
+        }
+        LedgerButtons {
+            LedgerButton("从已存记忆处截断", enabled = !busy && page.markerText != null && value.start != page.marker) {
+                update(page.fromMemory(value))
+            }
+            LedgerButton("恢复完整上下文", enabled = !busy && value.start != null) { update(value.copy(start = null)) }
+        }
+        LedgerField("向前保留（条）", value.keep, { text ->
+            if (text.all { it in '0'..'9' }) update(value.copy(keep = text))
+        }, hint = "不填就是 0", singleLine = true, numeric = true)
+        if (!value.validKeep) BasicText("请输入 0 到 ${Int.MAX_VALUE} 之间的整数。", style = Ledger.error)
+        LedgerNote("截断时会保留起点及其后的消息，也会带上指定条数的更早消息。恢复后保留这个数值。两项操作都不会删除聊天记录。")
+
+        val validation = parameterErrors(value, page.temperatureCap)
+        SessionParameters(page, value, validation, !busy, ::update)
+
+        LedgerSection("当前会话的系统提示")
+        LedgerRow((if (value.enabled) "开" else "关") + " · 用这段提示", "关闭时保留文字，发送时略过", picked = value.enabled) {
+            update(value.copy(enabled = !value.enabled))
+        }
+        for ((mode, words) in SessionPromptWords.modes) {
+            LedgerRow(words.first, words.second, picked = value.mode == mode) { update(value.copy(mode = mode)) }
+        }
+        LedgerField("提示内容", value.prompt, { update(value.copy(prompt = it)) }, hint = "例如，当前会话用第一人称写")
+        error?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 10.dp)) }
+        LedgerButtons {
+            LedgerButton(if (busy) "保存中…" else "保存", enabled = dirty && value.validKeep && validation.isEmpty() && !busy, selected = true) {
+                if (!busy) {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        try {
+                            page.save(core, value)
+                            onClose()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            error = DataWords.readable(e)
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            }
+            LedgerButton("撤销更改", enabled = dirty && !busy) { update(page.original) }
+            if (!dirty || error != null) LedgerButton("重新载入", enabled = !busy) {
+                if (dirty) discard = ContextDiscard.RELOAD else reload()
+            }
+        }
     }
 }
 
@@ -112,10 +182,15 @@ object SessionPromptWords {
     val budgets = listOf(128_000 to "128K", 256_000 to "256K", 512_000 to "512K", 1_000_000 to "1M")
 
     /** The session's own context_size in its parameters; null leaves it to the preset. */
-    fun budgetOf(params: String?): Int? = runCatching { JSONObject(params ?: "{}").takeIf { it.has("context_size") }?.getInt("context_size") }.getOrNull()
+    fun budgetOf(params: String?): Int? = runCatching {
+        val values = JSONObject(params ?: "{}")
+        val name = if (values.has("context_size")) "context_size" else "contextSize"
+        if (!values.has(name)) null else if (values.isNull(name)) 0 else values.getInt(name)
+    }.getOrNull()
 
     fun withBudget(params: String?, budget: Int?): String? {
         val p = runCatching { JSONObject(params ?: "{}") }.getOrDefault(JSONObject())
+        p.remove("contextSize")
         if (budget == null) p.remove("context_size") else p.put("context_size", budget)
         return if (p.length() == 0) null else p.toString()
     }
@@ -134,16 +209,22 @@ fun UsagePage(core: SimpleTavernCore, chatId: String?, onClose: () -> Unit) {
     var range by remember { mutableStateOf(UsageWords.ranges.first().first) }
     var summary by remember { mutableStateOf<UsageSummary?>(null) }
     var line by remember { mutableStateOf<String?>(null) }
+    var prices by remember { mutableStateOf(false) }
     LaunchedEffect(range) {
         summary = null
         runCatching { withContext(Dispatchers.IO) { core.usageSummary(UsageFilter(chatId = chatId, since = UsageWords.since(range))) } }
             .onSuccess { summary = it; line = null }.onFailure { line = DataWords.readable(it) }
     }
-    LedgerPage("用量", if (chatId == null) "所有会话" else "这一局", onClose) {
+    if (prices) {
+        PricingPage(core, chatId) { prices = false }
+        return
+    }
+    LedgerPage("用量", if (chatId == null) "所有会话" else "当前会话", onClose) {
         line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
         LedgerButtons {
             for ((key, label) in UsageWords.ranges) LedgerButton(if (key == range) "【$label】" else label) { range = key }
         }
+        LedgerRow("模型价格", "自定义规则、参考目录和费用试算") { prices = true }
         val s = summary
         if (s == null) { if (line == null) LedgerNote("正在算…"); return@LedgerPage }
         LedgerRow("请求 ${s.eventCount} 次")
@@ -153,12 +234,14 @@ fun UsagePage(core: SimpleTavernCore, chatId: String?, onClose: () -> Unit) {
         if (s.searchEventCount > 0) LedgerRow("搜索 ${s.searchEventCount} 次")
         if (s.speechEventCount > 0) LedgerRow("语音 ${s.speechEventCount} 次", "${s.speechInputCharacters} 字")
         LedgerSection("费用")
-        if (s.costsByCurrency.isEmpty()) LedgerNote("算不出费用：模型预设里没有价格，供应商也没报。")
+        if (s.eventCount == 0L) LedgerNote("所选时段还没有用量记录。")
+        else if (s.costsByCurrency.isEmpty()) LedgerNote("暂无可确认的费用。历史记录不会按新价格补算。")
+        if (s.unknownCostCount > 0) LedgerNote("${s.unknownCostCount} 条费用未知，未计入合计。")
         s.costsByCurrency.forEach { c ->
             LedgerRow("${c.totalKnownAmount} ${c.currency}", "供应商报告 ${c.providerAmount}，按价格估算 ${c.estimatedOnlyAmount}")
         }
-        val unknown = maxOf(s.unknownInputCount, s.unknownOutputCount)
-        if (unknown > 0) LedgerNote("有 $unknown 次供应商没报用量，没算在里面。")
+        if (s.unknownInputCount > 0 || s.unknownOutputCount > 0)
+            LedgerNote("未提供输入数量 ${s.unknownInputCount} 次，未提供输出数量 ${s.unknownOutputCount} 次。")
     }
 }
 
@@ -198,7 +281,7 @@ fun AttachmentCleanPage(core: SimpleTavernCore, onClose: () -> Unit) {
         line?.let { (t, bad) -> BasicText(t, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
         LedgerNote("消息、头像、语音还在用的文件不会动。一天内存进来的也不动，它们可能正等着发出去。清掉的文件不再出现在「用过的…」里。")
         LedgerRow("只算会话附件", "主要是删掉的会话留下的文件", picked = !everything) { everything = false; asking = false }
-        LedgerRow("全部", "也算上不属于哪一局的文件，比如导出的文件、试听语音", picked = everything) { everything = true; asking = false }
+        LedgerRow("全部", "也算上不属于哪个会话的文件，比如导出的文件、试听语音", picked = everything) { everything = true; asking = false }
         LedgerSection("查到的")
         val f = found
         when {

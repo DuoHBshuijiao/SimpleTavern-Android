@@ -2,10 +2,11 @@ package com.simpletavern.app.stage.pages
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -13,292 +14,443 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.simpletavern.app.stage.ledger.FullEditor
-import com.simpletavern.app.stage.ledger.FullEditorSearch
 import com.simpletavern.app.stage.ledger.Ledger
 import com.simpletavern.app.stage.ledger.LedgerButton
 import com.simpletavern.app.stage.ledger.LedgerButtons
+import com.simpletavern.app.stage.ledger.LedgerConfirm
 import com.simpletavern.app.stage.ledger.LedgerField
 import com.simpletavern.app.stage.ledger.LedgerNote
 import com.simpletavern.app.stage.ledger.LedgerPage
 import com.simpletavern.app.stage.ledger.LedgerRow
 import com.simpletavern.app.stage.ledger.LedgerSection
-import com.simpletavern.app.stage.session.StageCard
+import com.simpletavern.core.api.ScenarioState
 import com.simpletavern.core.api.SimpleTavernCore
-import com.simpletavern.app.stage.ledger.LedgerConfirm
-import com.simpletavern.core.model.ChatSession
-import com.simpletavern.core.model.LongTermMemory
-import com.simpletavern.core.model.Scenario
 import com.simpletavern.core.model.MemorySummaryJob
+import com.simpletavern.core.model.MemorySummaryProgress
+import com.simpletavern.core.model.Scenario
 import com.simpletavern.core.model.TaskStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * A session's long-term memory (features Me01, Me02, Me07). The memory belongs to the scenario the session
- * mounts: one story line of the character, shared by every session that mounts it. Here the scenario is
- * mounted, changed, renamed or deleted; its memory read and edited; and the messages not yet in it summarised
- * onto its end with the session's own model. A summary runs in the backend; leaving the page does not stop it,
- * and coming back shows it again.
- */
+private sealed interface MemoryPrompt {
+    data object Pick : MemoryPrompt
+    data class Switch(val target: Scenario?) : MemoryPrompt
+    data class Name(val original: Scenario?, val text: String) : MemoryPrompt
+    data object Delete : MemoryPrompt
+    data object Rebuild : MemoryPrompt
+    data object Auto : MemoryPrompt
+    data object Discard : MemoryPrompt
+}
+
+private fun summaryFailure(reason: String?): String = when {
+    reason.isNullOrBlank() -> "总结未完成，请重试。"
+    "no new completed messages" in reason -> "还没有可总结的新消息。"
+    "source messages or coverage changed" in reason -> "消息或记忆已变化，本次结果未写入。请核对后再试。"
+    "exceeds summary input budget" in reason -> "第一条新消息太长，请先缩短内容。"
+    else -> "总结未完成。$reason"
+}
+
+private fun MemorySummaryProgress.describe(): String {
+    val action = if (rebuild) "正在重建" else "正在总结"
+    if (totalChunks == 0) return "$action…"
+    val segment = activeChunk ?: (completedChunks + 1).coerceAtMost(totalChunks)
+    return "$action · 第 $segment / $totalChunks 段 · 已处理 $processedMessageCount / $sourceMessageCount 条"
+}
+
+/** Shared text belongs to the scenario. Summary coverage belongs to this chat alone. */
 @Composable
-fun MemoryPage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) {
+fun MemoryPage(core: SimpleTavernCore, chatId: String, onCompress: (() -> Unit)? = null, onClose: () -> Unit) {
+    key(core, chatId) { StoryPane(core, chatId, onCompress, onClose) }
+}
+
+@Composable
+private fun StoryPane(core: SimpleTavernCore, chatId: String, onCompress: (() -> Unit)?, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var memory by remember { mutableStateOf<LongTermMemory?>(null) }
-    var chat by remember { mutableStateOf<ChatSession?>(null) }
-    var scenario by remember { mutableStateOf<Scenario?>(null) }
-    var scenarios by remember { mutableStateOf<List<Scenario>>(emptyList()) }
-    var sharing by remember { mutableIntStateOf(0) }
-    var loaded by remember { mutableStateOf(false) }
+    var state by remember { mutableStateOf<ScenarioState?>(null) }
+    var prompt by remember { mutableStateOf<MemoryPrompt?>(null) }
     var editing by remember { mutableStateOf(false) }
-    var picking by remember { mutableStateOf(false) }
-    var naming by remember { mutableStateOf<String?>(null) }
-    var creating by remember { mutableStateOf<String?>(null) }
-    var deleting by remember { mutableStateOf(false) }
-    var job by remember { mutableStateOf<MemorySummaryJob?>(null) }
-    var progress by remember { mutableStateOf<String?>(null) }
-    var line by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    var reloads by remember { mutableIntStateOf(0) }
-    LaunchedEffect(reloads) {
-        runCatching {
-            withContext(Dispatchers.IO) {
-                val c = core.getChat(chatId)
-                val s = c.overrides.scenarioId?.let { runCatching { core.getScenario(it) }.getOrNull() }
-                val shared = s?.let { m -> core.listChats().count { it.overrides.scenarioId == m.id } } ?: 0
-                listOf(c, s, core.listScenarios(c.characterId), shared, core.getMemory(chatId),
-                    core.listMemorySummaryJobs(chatId).firstOrNull { !it.status.isTerminal })
-            }
-        }.onSuccess { r ->
-            chat = r[0] as ChatSession; scenario = r[1] as Scenario?
-            @Suppress("UNCHECKED_CAST")
-            scenarios = r[2] as List<Scenario>
-            sharing = r[3] as Int; memory = r[4] as LongTermMemory?
-            (r[5] as MemorySummaryJob?)?.let { job = it }
-            loaded = true
-        }.onFailure { line = DataWords.readable(it) to true; loaded = true }
-    }
-    // A summary being written: its progress until it ends, then the memory read again.
-    LaunchedEffect(job?.id) {
-        val id = job?.id ?: return@LaunchedEffect
-        while (true) {
-            val (j, p) = runCatching { withContext(Dispatchers.IO) { core.getMemorySummaryJob(id) to core.getMemorySummaryProgress(id) } }.getOrNull() ?: break
-            progress = if (p.totalChunks > 0) "正在总结… 第 ${(p.completedChunks + 1).coerceAtMost(p.totalChunks)} / ${p.totalChunks} 段，已读 ${p.processedMessageCount} / ${p.sourceMessageCount} 条" else "正在总结…"
-            if (j.status.isTerminal) {
-                line = when (j.status) {
-                    TaskStatus.SUCCEEDED -> "总结好了，接在了记忆后面。" to false
-                    TaskStatus.STOPPED -> "总结停了，记忆没有改。" to false
-                    else -> "总结没成功：" + (j.failureReason ?: "原因不明") to true
-                }
-                job = null; progress = null; reloads++
-                break
-            }
-            delay(700)
+    var draft by remember { mutableStateOf<String?>(null) }
+    var draftStory by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var readError by remember { mutableStateOf<String?>(null) }
+    var retrySummary by remember { mutableStateOf<Boolean?>(null) }
+    var compression by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf<MemorySummaryProgress?>(null) }
+
+    suspend fun refresh() {
+        try {
+            state = withContext(Dispatchers.IO) { core.readScenarioState(chatId) }
+            compression = state?.job?.let { job ->
+                withContext(Dispatchers.IO) { core.getTask(job.id).resultSummary == "history compression preview" }
+            } ?: false
+            readError = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            readError = DataWords.readable(e)
         }
     }
-    fun act(done: String?, block: suspend () -> Unit) = scope.launch {
-        runCatching { withContext(Dispatchers.IO) { block() } }
-            .onSuccess { line = done?.let { it to false } }.onFailure { line = DataWords.readable(it) to true }
-        reloads++
+    LaunchedEffect(Unit) { refresh() }
+
+    // Keep the submitted job id even if it finishes before the next read of active jobs.
+    fun submit(done: String? = null, command: suspend () -> MemorySummaryJob?) {
+        if (busy) return
+        busy = true
+        notice = null
+        error = null
+        retrySummary = null
+        scope.launch {
+            try {
+                val job = withContext(Dispatchers.IO) { command() }
+                prompt = null
+                draft = null
+                notice = done
+                progress = null
+                if (job != null) state = state?.copy(job = job) else refresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = when (val message = DataWords.readable(e)) {
+                    "memory version mismatch" -> "记忆已在其他会话更新，请核对最新内容。"
+                    else -> message
+                }
+                if (prompt !is MemoryPrompt.Name && prompt != MemoryPrompt.Auto) prompt = null
+                refresh()
+                if (state?.job != null) prompt = null
+            } finally {
+                busy = false
+            }
+        }
+    }
+    fun save(message: String, command: suspend () -> Unit) = submit(message) {
+        command()
+        null
     }
 
-    if (editing) {
-        FullEditor("编辑记忆", memory?.content.orEmpty(), onDone = { text ->
-            editing = false
-            act("记忆改好了。") { core.editMemory(chatId, text, memory?.version) }
-        }, onClose = { editing = false })
+    val job = state?.job
+    LaunchedEffect(job?.id, job?.status, busy, readError) {
+        if (job == null || busy || readError != null || job.status == TaskStatus.AWAITING_APPROVAL) return@LaunchedEffect
+        try {
+            while (true) {
+                val (current, detail) = withContext(Dispatchers.IO) {
+                    core.getMemorySummaryJob(job.id) to core.getMemorySummaryProgress(job.id)
+                }
+                if (current.status.isTerminal) {
+                    if (compression) notice = if (current.status == TaskStatus.SUCCEEDED) "历史摘要已生成，请到压缩历史中核对。" else "压缩未应用，原会话保留。"
+                    else when (current.status) {
+                        TaskStatus.SUCCEEDED -> notice = if (detail.rebuild) "已重建记忆。" else "已更新记忆。"
+                        TaskStatus.STOPPED -> notice = "已停止总结。"
+                        else -> {
+                            error = summaryFailure(current.failureReason)
+                            retrySummary = detail.rebuild
+                        }
+                    }
+                    progress = null
+                    refresh()
+                    break
+                }
+                progress = detail
+                if (current.status != job.status) {
+                    state = state?.copy(job = current)
+                    break
+                }
+                delay(800)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            readError = DataWords.readable(e)
+        }
+    }
+
+    val view = state
+    val mounted = view?.scenario
+    val text = view?.memory?.content.orEmpty()
+    val shared = (view?.sharing ?: 0) > 1
+    if (prompt == MemoryPrompt.Auto && view != null && readError == null) {
+        AutoSummaryPage(view, busy, error, onClose = { if (!busy) prompt = null }) { everyN, silent ->
+            save(if (everyN == null) "已关闭自动总结。" else "已保存自动总结设置。") {
+                core.setAutoMemorySummary(chatId, everyN, silent)
+            }
+        }
+        return
+    }
+    if (editing && view != null) {
+        FullEditor(if (shared) "编辑共享记忆" else "编辑记忆", draft ?: text, onDone = { changed ->
+            if (!busy) {
+                draft = changed
+                draftStory = mounted?.id
+                editing = false
+                save("已保存记忆。") {
+                    core.editScenarioMemory(chatId, changed, view.memory?.version ?: 0L, mounted?.id)
+                }
+            }
+        }, onClose = { if (!busy) editing = false })
         return
     }
 
-    val mounted = scenario
-    LedgerPage("本局记忆", mounted?.let { "情景「${it.name}」" + if (it.version > 0) " · 第 ${it.version} 版" else "" } ?: "没挂情景", onClose) {
-        line?.let { (t, bad) -> BasicText(t, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
-        if (!loaded) { LedgerNote("正在读…"); return@LedgerPage }
-        LedgerNote("长期记忆会放进每次请求里，让模型记得早先的事。记忆属于情景：一个角色的一条故事线。挂同一个情景的几局共用一份记忆，哪一局总结都接在它后面。")
+    val naming = prompt as? MemoryPrompt.Name
+    fun saveName() {
+        val form = naming ?: return
+        val original = form.original
+        if (original == null) {
+            save("已创建并挂载情景。") { core.createAndMountScenario(chatId, form.text) }
+        } else if (form.text.isNotBlank()) {
+            save("已重命名。") { core.saveScenario(original.id, form.text.trim(), original.content, original.version) }
+        }
+    }
+    fun close() {
+        when {
+            busy -> Unit
+            prompt != null -> prompt = null
+            draft != null -> prompt = MemoryPrompt.Discard
+            else -> onClose()
+        }
+    }
 
-        LedgerSection("情景")
+    val dirtyName = naming != null && naming.text != naming.original?.name.orEmpty()
+    LedgerPage("情景记忆", view?.chat?.title, ::close, dirty = dirtyName && !busy,
+        onSave = if (naming != null) ::saveName else null) {
+        readError?.let { problem ->
+            BasicText("读取失败。$problem", style = Ledger.error)
+            LedgerButtons {
+                LedgerButton("重新读取", enabled = !busy) {
+                    if (!busy) {
+                        busy = true
+                        scope.launch { try { refresh() } finally { busy = false } }
+                    }
+                }
+            }
+            return@LedgerPage
+        }
+        if (view == null) {
+            LedgerNote("正在读取记忆…")
+            return@LedgerPage
+        }
+        error?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
+        notice?.let { LedgerNote(it) }
+        if (busy) LedgerNote("正在处理…")
+
+        if (draft != null) {
+            if (busy) return@LedgerPage
+            LedgerSection("未保存的草稿")
+            val sameStory = draftStory == mounted?.id
+            LedgerNote(if (sameStory) "请对照当前记忆。再次保存会用草稿替换当前内容。"
+                else "会话已切换情景，无法写入原记忆。长按下方文字可复制草稿。")
+            if (prompt == MemoryPrompt.Discard) {
+                LedgerConfirm("放弃这份未保存的草稿？", "放弃草稿", onYes = { draft = null; prompt = null; error = null },
+                    onNo = { prompt = null })
+            } else LedgerButtons {
+                if (sameStory) LedgerButton("继续编辑", selected = true) { editing = true }
+                LedgerButton("放弃草稿", danger = true) { prompt = MemoryPrompt.Discard }
+            }
+            MemoryText(draft.orEmpty())
+            LedgerSection("当前记忆")
+            MemoryText(text)
+            return@LedgerPage
+        }
+
+        val idle = !busy && job == null
+        LedgerSection("当前情景")
         if (mounted == null) {
-            LedgerNote("这一局没挂情景，不带长期记忆。在这里写记忆或总结时，会新建一个用这一局名字的情景并挂上。")
+            LedgerNote("尚未挂载情景。首次写入记忆时会以本会话名称创建情景。")
         } else {
-            LedgerRow(mounted.name, if (sharing > 1) "$sharing 局挂着它" else "只有这一局挂着它")
+            val scopeLabel = if (shared) "${view.sharing} 个会话共享，修改会同步到所有会话" else "仅本会话使用"
+            LedgerRow(mounted.name, if (mounted.version > 0L) "$scopeLabel · 第 ${mounted.version} 版" else scopeLabel)
         }
-        val naming0 = naming
-        val creating0 = creating
+
+        when (val action = prompt) {
+            is MemoryPrompt.Name -> {
+                val creating = action.original == null
+                LedgerField("情景名称", action.text, { if (!busy) prompt = action.copy(text = it) },
+                    hint = view.chat.title, singleLine = true)
+                if (creating) LedgerNote("名称留空时使用会话标题。新情景的记忆为空，原记忆保留，本会话的总结进度将重置。")
+                LedgerButtons {
+                    LedgerButton(if (creating) "创建并挂载" else "确认重命名",
+                        selected = true, enabled = idle && (creating || action.text.isNotBlank() && dirtyName)) { saveName() }
+                    LedgerButton("取消", enabled = !busy) { prompt = null }
+                }
+            }
+            MemoryPrompt.Pick -> {
+                LedgerNote("选择此角色的情景，挂载后会共享它的记忆。")
+                view.scenarios.filter { it.id != mounted?.id }.forEach { story ->
+                    val preview = story.content.take(56).replace('\n', ' ').ifBlank { "暂时没有记忆" }
+                    LedgerRow(story.name, preview) { prompt = MemoryPrompt.Switch(story) }
+                }
+                LedgerButtons {
+                    LedgerButton("新建情景") { prompt = MemoryPrompt.Name(null, "") }
+                    LedgerButton("取消") { prompt = null }
+                }
+            }
+            is MemoryPrompt.Switch -> {
+                val target = action.target
+                val question = target?.let { "挂载「${it.name}」并使用它的记忆？" } ?: "卸下后本会话将不再使用情景记忆。"
+                LedgerConfirm(question + "原记忆保留，本会话的总结进度将重置。",
+                    if (target == null) "确认卸下" else "确认挂载", danger = false,
+                    onYes = {
+                        save(if (target == null) "已卸下情景。" else "已挂载情景。") { core.mountScenario(chatId, target?.id) }
+                    }, onNo = { prompt = null })
+            }
+            MemoryPrompt.Delete -> if (mounted != null) {
+                LedgerConfirm("永久删除「${mounted.name}」和全部记忆？${view.sharing} 个会话将同时卸下情景并重置总结进度。此操作无法撤销。",
+                    "确认删除", onYes = { save("已删除情景。") { core.deleteScenario(mounted.id) } }, onNo = { prompt = null })
+            }
+            else -> if (job == null && action == null) {
+                LedgerButtons {
+                    if (view.scenarios.any { it.id != mounted?.id }) {
+                        LedgerButton(if (mounted == null) "挂载情景" else "切换情景", enabled = idle) { prompt = MemoryPrompt.Pick }
+                    }
+                    LedgerButton("新建情景", enabled = idle) { prompt = MemoryPrompt.Name(null, "") }
+                    if (mounted != null) {
+                        LedgerButton("重命名", enabled = idle) { prompt = MemoryPrompt.Name(mounted, mounted.name) }
+                        LedgerButton("卸下", enabled = idle) { prompt = MemoryPrompt.Switch(null) }
+                        LedgerButton("删除情景", danger = true, enabled = idle) { prompt = MemoryPrompt.Delete }
+                    }
+                }
+            }
+        }
+        if (prompt != null && prompt != MemoryPrompt.Rebuild) return@LedgerPage
+
+        LedgerSection("总结进度")
+        val anchor = view.memory?.anchorMessageId ?: view.chat.overrides.lastAutoMemorySummaryAfterMessageId
+        MemoryCoverage(core, anchor)
         when {
-            deleting && mounted != null -> LedgerConfirm("删掉情景「${mounted.name}」和它的记忆？挂着它的 $sharing 局都会变成没挂情景。删了找不回来。", "删掉",
-                onYes = { deleting = false; act("情景删掉了。") { core.deleteScenario(mounted.id) } }, onNo = { deleting = false })
-            naming0 != null && mounted != null -> {
-                LedgerField("情景的名字", naming0, { naming = it }, singleLine = true)
+            job?.status == TaskStatus.AWAITING_APPROVAL -> {
+                LedgerNote("有一项自动总结待确认。会调用本会话模型并可能产生费用。")
                 LedgerButtons {
-                    LedgerButton("改名", enabled = naming0.isNotBlank()) {
-                        naming = null
-                        act("改好了。") { core.saveScenario(mounted.id, naming0, mounted.content, mounted.version) }
-                    }
-                    LedgerButton("算了") { naming = null }
+                    LedgerButton("开始总结", enabled = !busy, selected = true) { submit { core.confirmMemorySummary(job.id) } }
+                    LedgerButton("跳过本次", enabled = !busy) { save("已跳过本次总结。") { core.dismissMemorySummary(job.id) } }
                 }
             }
-            creating0 != null -> {
-                LedgerField("新情景的名字", creating0, { creating = it }, singleLine = true, hint = chat?.title)
-                LedgerNote("新情景的记忆是空的，建好就挂到这一局。")
+            job != null -> {
+                val stopping = job.status == TaskStatus.STOPPING
+                LedgerNote(if (stopping) "正在停止…" else if (compression) "正在生成历史摘要…" else progress?.describe() ?: "正在准备总结…")
                 LedgerButtons {
-                    LedgerButton("建好并挂上") {
-                        creating = null; picking = false
-                        act("挂上了新情景。") {
-                            val made = core.createScenario(chat!!.characterId, creating0.ifBlank { chat?.title.orEmpty() })
-                            core.mountScenario(chatId, made.id)
-                        }
-                    }
-                    LedgerButton("算了") { creating = null }
+                    LedgerButton("停止总结", enabled = !busy && !stopping) { save("已请求停止。") { core.stopTask(job.id) } }
                 }
             }
-            picking -> {
-                val others = scenarios.filter { it.id != mounted?.id }
-                if (others.isEmpty()) LedgerNote("这个角色还没有别的情景。")
-                others.forEach { s ->
-                    LedgerRow(s.name, s.content.replace(Regex("\\s+"), " ").take(40).ifBlank { "记忆是空的" }) {
-                        picking = false
-                        act("挂上了「${s.name}」。") { core.mountScenario(chatId, s.id) }
-                    }
-                }
-                LedgerButtons {
-                    LedgerButton("新建情景…") { creating = "" }
-                    LedgerButton("算了") { picking = false }
-                }
+            prompt == MemoryPrompt.Rebuild -> {
+                val impact = if (shared) "将替换 ${view.sharing} 个会话共享的记忆。其他会话的内容不会参与重建。"
+                    else "成功后会替换当前记忆。"
+                LedgerConfirm("只用本会话的完整历史从头总结。$impact 长会话可能产生多次请求费用，原消息保留。",
+                    "确认重建", onYes = { submit { core.startMemorySummary(chatId, rebuild = true) } }, onNo = { prompt = null })
             }
-            else -> LedgerButtons {
-                LedgerButton(if (mounted == null) "挂一个…" else "换一个…", enabled = job == null) { picking = true }
-                if (mounted != null) {
-                    LedgerButton("卸下", enabled = job == null) { act("卸下了，这一局不再带记忆。") { core.mountScenario(chatId, null) } }
-                    LedgerButton("改名…") { naming = mounted.name }
-                    LedgerButton("删掉…", danger = true, enabled = job == null) { deleting = true }
+            else -> {
+                LedgerNote("用本会话模型合并新消息与现有记忆，可能产生费用。")
+                LedgerButtons {
+                    LedgerButton(if (retrySummary == false) "重试总结" else "总结新消息", enabled = idle, selected = true) { submit { core.startMemorySummary(chatId) } }
+                    LedgerButton(if (retrySummary == true) "重试重建" else "从头重建", enabled = idle) { prompt = MemoryPrompt.Rebuild }
+                }
+                val settings = view.chat.overrides
+                val interval = settings.autoMemorySummaryEveryN?.takeIf { it > 0 }
+                val mode = if (settings.autoMemorySummarySilent) "静默总结" else "先询问"
+                LedgerRow("自动总结", interval?.let { "每 $it 条 · $mode" } ?: "已关闭") {
+                    if (idle) {
+                        error = null
+                        prompt = MemoryPrompt.Auto
+                    }
                 }
             }
         }
 
-        LedgerSection("记忆")
-        val text = memory?.content.orEmpty()
-        if (text.isBlank()) LedgerNote("还是空的。") else BasicText(text, style = Ledger.body, modifier = Modifier.padding(vertical = 6.dp))
-        LedgerButtons { LedgerButton("编辑", enabled = job == null) { editing = true } }
+        if (onCompress != null && prompt == null && !busy && (job == null || compression) && draft == null)
+            LedgerRow("压缩历史", "预览摘要并保留最近的消息。可另建分支，情景记忆保持不变", onClick = onCompress)
 
-        LedgerSection("总结")
-        val running = job
-        if (running != null) {
-            LedgerNote(progress ?: "正在总结…")
-            LedgerButtons {
-                LedgerButton("停止总结") {
-                    scope.launch { runCatching { withContext(Dispatchers.IO) { core.stopTask(running.id) } }.onFailure { line = DataWords.readable(it) to true } }
-                }
-            }
-        } else {
-            LedgerNote("用这一局现在的模型，把记忆之后的消息总结一段，接在记忆后面（不会从头重写）。会产生一次正常的请求费用。")
-            LedgerButtons {
-                LedgerButton("总结新的消息") {
-                    scope.launch {
-                        runCatching { withContext(Dispatchers.IO) { core.startMemorySummary(chatId) } }
-                            .onSuccess { job = it; line = null }.onFailure { line = DataWords.readable(it) to true }
-                    }
-                }
-            }
+        LedgerSection(if (shared) "共享记忆" else "长期记忆")
+        LedgerButtons {
+            LedgerButton("编辑记忆", enabled = idle && prompt == null) { editing = true }
+            if (text.isNotEmpty()) LedgerNote("${text.length} 字")
         }
+        MemoryText(text)
     }
 }
 
-/** One message found by a search: the card it is, which version, and the words around the match. */
-class SearchHit(val card: Int?, val version: Int, val number: Int?, val snippet: String)
+private enum class AutoMode { OFF, ASK, SILENT }
 
-object SessionSearch {
-    /** [around] characters either side of the first match of [query] in [text], on one line. */
-    fun snippet(text: String, query: String, around: Int = 40): String {
-        val flat = text.replace(Regex("\\s+"), " ").trim()
-        val at = FullEditorSearch.matches(flat, query).firstOrNull() ?: return flat.take(around * 2)
-        val from = (at - around).coerceAtLeast(0)
-        val to = (at + query.length + around).coerceAtMost(flat.length)
-        return (if (from > 0) "…" else "") + flat.substring(from, to) + if (to < flat.length) "…" else ""
-    }
-
-    /** Where candidate [candidateId] is among [cards]: the card and the version it is, or null for one not on the table. */
-    fun locate(cards: List<StageCard>, candidateId: String): Pair<Int, Int>? {
-        cards.forEachIndexed { i, c -> c.candidateIds.indexOf(candidateId).takeIf { it >= 0 }?.let { return i to it } }
-        return null
-    }
-}
-
-/**
- * Searching this session's messages (feature F01): every version of every message, newest result first, with the
- * words around the match; a tap goes to that card (and that version).
- */
+/** Only update this chat's policy. ConversationService decides when to start the next job. */
 @Composable
-fun SearchPage(core: SimpleTavernCore, chatId: String, cards: List<StageCard>, onGo: (card: Int, version: Int) -> Unit, onClose: () -> Unit) {
-    var query by remember { mutableStateOf("") }
-    var hits by remember { mutableStateOf<List<SearchHit>?>(null) }
-    var line by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(query) {
-        val q = query.trim()
-        if (q.isEmpty()) { hits = null; return@LaunchedEffect }
-        delay(300)
-        runCatching { withContext(Dispatchers.IO) { core.searchMessages(chatId, q, 100, 0) } }
-            .onSuccess { found ->
-                line = null
-                hits = found.map { m ->
-                    val at = SessionSearch.locate(cards, m.id)
-                    SearchHit(at?.first, at?.second ?: 0, at?.let { cards[it.first].number }, SessionSearch.snippet(m.content, q))
-                }.sortedByDescending { it.card ?: -1 }
-            }
-            .onFailure { line = DataWords.readable(it) }
+private fun AutoSummaryPage(
+    view: ScenarioState,
+    busy: Boolean,
+    error: String?,
+    onClose: () -> Unit,
+    onSave: (Int?, Boolean) -> Unit,
+) {
+    val previous = view.chat.overrides
+    val priorCount = previous.autoMemorySummaryEveryN?.takeIf { it > 0 }
+    val priorMode = when {
+        priorCount == null -> AutoMode.OFF
+        previous.autoMemorySummarySilent -> AutoMode.SILENT
+        else -> AutoMode.ASK
     }
-    LedgerPage("搜索这一局", hits?.let { "找到 ${it.size} 条" + if (it.size >= 100) "（只列前 100 条）" else "" }, onClose) {
-        LedgerField("要找的字", query, { query = it }, hint = "人名、地名、一句话…", singleLine = true)
-        line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
-        val list = hits
-        when {
-            list == null -> LedgerNote("每条消息的每个版本都会搜到。")
-            list.isEmpty() -> LedgerNote("没找到。")
-            else -> list.forEach { h ->
-                val where = h.number?.let { n -> "第 $n 张" + if ((cards.getOrNull(h.card!!)?.versions ?: 1) > 1) " · 第 ${h.version + 1} 个版本" else "" } ?: "不在牌上（工具或隐藏的消息）"
-                LedgerRow(h.snippet, where, onClick = h.card?.let { c -> { onGo(c, h.version) } })
+    var mode by remember { mutableStateOf(priorMode) }
+    var number by remember { mutableStateOf(priorCount?.toString().orEmpty()) }
+    var discard by remember { mutableStateOf(false) }
+    val enabled = mode != AutoMode.OFF
+    val count = if (enabled) number.trim().takeIf { it.all(Char::isDigit) }?.toIntOrNull()?.takeIf { it > 0 } else null
+    val invalid = enabled && count == null
+    val changed = mode != priorMode || count != priorCount
+    val canSave = changed && !invalid && !busy
+
+    LedgerPage("自动总结", "仅本会话 · ${view.chat.title}", onClose = {
+        if (!busy) {
+            if (invalid && changed) discard = true else onClose()
+        }
+    }, dirty = canSave, onSave = { if (canSave) onSave(count, mode == AutoMode.SILENT) }) {
+        if (discard) {
+            LedgerConfirm("放弃未保存的自动总结设置？", "放弃更改", onYes = onClose, onNo = { discard = false })
+            return@LedgerPage
+        }
+        error?.let { BasicText(it, style = Ledger.error) }
+        LedgerSection("触发方式")
+        LedgerRow("关闭自动总结", "只在手动操作时总结", picked = !enabled) { if (!busy) mode = AutoMode.OFF }
+        LedgerRow("先询问", "确认后才调用模型。跳过后，每多一个间隔再询问一次。", picked = mode == AutoMode.ASK) {
+            if (!busy) mode = AutoMode.ASK
+        }
+        LedgerRow("静默总结", "达到间隔时自动调用模型，可能产生费用。", picked = mode == AutoMode.SILENT) {
+            if (!busy) mode = AutoMode.SILENT
+        }
+        if (enabled) {
+            LedgerField("消息间隔（条）", number, { if (!busy) number = it },
+                hint = "请输入正整数", singleLine = true, numeric = true)
+            if (invalid && number.isNotEmpty()) {
+                BasicText("请输入 1 到 ${Int.MAX_VALUE} 之间的整数。", style = Ledger.error, modifier = Modifier.padding(top = 6.dp))
             }
+            LedgerNote("回复完成后检查上次总结以来的有效消息数。保存设置不会立即发送请求。")
+            if (view.sharing > 1) LedgerNote("设置只影响本会话，生成的记忆会同步给共享情景的 ${view.sharing} 个会话。")
         }
     }
 }
 
-/** One message found across sessions: which session, whose, and the words around the match. */
-class GlobalHit(val chatId: String, val candidateId: String, val session: String, val character: String, val snippet: String, val at: String)
-
-/**
- * Searching every session (feature F02), newest first. A tap opens that session at the card found ([onGo] with
- * the session and the message version's id).
- */
 @Composable
-fun GlobalSearchPage(core: SimpleTavernCore, onGo: (chatId: String, candidateId: String) -> Unit, onClose: () -> Unit) {
-    var query by remember { mutableStateOf("") }
-    var hits by remember { mutableStateOf<List<GlobalHit>?>(null) }
-    var line by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(query) {
-        val q = query.trim()
-        if (q.isEmpty()) { hits = null; return@LaunchedEffect }
-        delay(350)
-        runCatching {
+private fun MemoryCoverage(core: SimpleTavernCore, anchor: String?) {
+    if (anchor == null) {
+        LedgerNote("本会话尚未总结，将从首条消息开始。")
+        return
+    }
+    var excerpt by remember(anchor) { mutableStateOf<String?>(null) }
+    LaunchedEffect(anchor) {
+        excerpt = try {
             withContext(Dispatchers.IO) {
-                val found = core.searchAllMessages(q, 200)
-                val chats = core.listChats().associateBy { it.id }
-                val names = core.listCharacters().associate { it.id to it.name }
-                found.mapNotNull { h ->
-                    val chat = chats[h.chatId] ?: return@mapNotNull null
-                    GlobalHit(h.chatId, h.candidate.id, chat.title, names[chat.characterId].orEmpty(), SessionSearch.snippet(h.candidate.content, q), h.candidate.createdAt)
-                }
+                core.getMessageNodeForCandidate(anchor).candidates.firstOrNull { it.id == anchor }
+                    ?.content?.take(40)?.replace('\n', ' ')?.takeIf { it.isNotBlank() }
             }
-        }.onSuccess { hits = it; line = null }.onFailure { line = DataWords.readable(it) }
-    }
-    LedgerPage("搜索全部会话", hits?.let { list -> "找到 ${list.size} 条，在 ${list.map { it.chatId }.distinct().size} 局里" + if (list.size >= 200) "（只列最新的 200 条）" else "" }, onClose) {
-        LedgerField("要找的字", query, { query = it }, hint = "人名、地名、一句话…", singleLine = true)
-        line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
-        val list = hits
-        when {
-            list == null -> LedgerNote("所有会话里每条消息的每个版本都会搜到，新的在前。点一条就打开那一局，翻到那张牌。")
-            list.isEmpty() -> LedgerNote("没找到。")
-            else -> list.forEach { h ->
-                LedgerRow(h.snippet, listOf(h.character, h.session, h.at.take(10)).filter { it.isNotBlank() }.joinToString(" · ")) { onGo(h.chatId, h.candidateId) }
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
     }
+    LedgerNote(excerpt?.let { "上次总结到「$it」" } ?: "本会话已有总结进度。")
+}
+
+@Composable
+private fun MemoryText(text: String) {
+    if (text.isBlank()) LedgerNote("暂无记忆。")
+    else SelectionContainer { BasicText(text, style = Ledger.body, modifier = Modifier.padding(vertical = 6.dp)) }
 }

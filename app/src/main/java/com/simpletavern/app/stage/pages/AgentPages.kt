@@ -5,6 +5,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -12,11 +13,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.simpletavern.app.stage.ledger.FullEditor
 import com.simpletavern.app.stage.ledger.Ledger
 import com.simpletavern.app.stage.ledger.LedgerButton
 import com.simpletavern.app.stage.ledger.LedgerButtons
-import com.simpletavern.app.stage.ledger.LedgerConfirm
 import com.simpletavern.app.stage.ledger.LedgerField
 import com.simpletavern.app.stage.ledger.LedgerNote
 import com.simpletavern.app.stage.ledger.LedgerPage
@@ -27,14 +26,10 @@ import com.simpletavern.core.model.ApprovalRequest
 import com.simpletavern.core.model.CharacterSettings
 import com.simpletavern.core.model.ChatRole
 import com.simpletavern.core.model.PromptInjection
-import com.simpletavern.core.model.UserQuestionAnswer
-import com.simpletavern.core.model.UserQuestionRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.time.Instant
-import java.util.UUID
 
 /** Words for prompt injections and tools, shared by the library, the character page and requests. */
 object AgentWords {
@@ -59,107 +54,42 @@ object AgentWords {
     )
 
     fun tool(name: String) = when (name) {
-        "shell" -> "运行命令"
-        "read_file" -> "读文件"
-        "list_dir" -> "看目录"
-        "create_file" -> "新建文件"
-        "write_file" -> "写文件"
-        "edit_file" -> "改文件"
-        "delete_file" -> "删文件"
-        "rename_file" -> "改文件名"
-        "clipboard_tool" -> "用剪贴板"
-        "calendar_create" -> "建日程"
+        "shell", "bash", "run_terminal" -> "运行命令"
+        "read_file", "workspace_read_file" -> "读取文件"
+        "list_dir", "workspace_list_files" -> "查看目录"
+        "write_file", "workspace_write_file" -> "写入文件"
+        "create_file", "workspace_create_file" -> "创建文件"
+        "rename_file" -> "重命名文件"
+        "edit_file", "apply_patch" -> "编辑文件"
+        "delete_file", "workspace_delete_file" -> "删除文件"
+        "get_time_info", "core_get_time" -> "查询时间"
+        "eval_javascript" -> "运行 JavaScript"
+        "clipboard_tool" -> "使用剪贴板"
+        "calendar_create" -> "创建日程"
+        "calendar_query" -> "查询日程"
+        "web_search", "deepseek_web_search" -> "搜索网页"
+        "deepseek_web_fetch" -> "读取网页"
+        "ask_user" -> "询问用户"
+        "worldbook_list" -> "列出世界书"
+        "worldbook_get" -> "读取世界书"
+        "worldbook_entry_add" -> "新增世界书条目"
+        "worldbook_entry_update" -> "编辑世界书条目"
+        "worldbook_entry_delete" -> "删除世界书条目"
+        "chat_read_conversation" -> "读取聊天记录"
+        "chat_read_long_term_memory" -> "读取长期记忆"
+        "chat_append_long_term_memory" -> "追加长期记忆"
+        "chat_overwrite_long_term_memory" -> "覆盖长期记忆"
+        "chat_list_participants" -> "查询会话成员"
+        "chat_read_character_card" -> "读取角色卡"
+        "kg_query" -> "查询知识图谱"
         else -> name
     }
 }
 
-/**
- * The prompt-injection library (feature X15, RikkaHub's mode injection): snippets placed in every request at
- * a fixed position, for the characters that turn them on (on the character page).
- */
+/** Global injections are enabled per character. */
 @Composable
 fun PromptInjectionLibraryPage(core: SimpleTavernCore, onClose: () -> Unit) {
-    var list by remember { mutableStateOf<List<PromptInjection>?>(null) }
-    var editing by remember { mutableStateOf<PromptInjection?>(null) }
-    var reloads by remember { mutableIntStateOf(0) }
-    var line by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(reloads) {
-        runCatching { withContext(Dispatchers.IO) { core.listPromptInjections() } }
-            .onSuccess { list = it }.onFailure { line = DataWords.readable(it); list = emptyList() }
-    }
-    editing?.let { p ->
-        PromptInjectionEditor(core, p, isNew = list?.none { it.id == p.id } != false, onClose = { editing = null; reloads++ })
-        return
-    }
-    LedgerPage("提示词注入", list?.let { "${it.size} 段" }, onClose) {
-        line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
-        LedgerNote("每段注入会放进请求里固定的位置，比如系统提示词前后、对话最前面、倒数第几条消息之前。在角色卡上选这个角色用哪几段，这个角色的每一局都跟着用。")
-        val items = list
-        if (items == null) { LedgerNote("正在读…"); return@LedgerPage }
-        if (items.isEmpty()) LedgerNote("还没有注入。")
-        items.forEach { p ->
-            LedgerRow((if (p.enabled) "" else "（关）") + p.name.ifBlank { "未命名" },
-                "${AgentWords.where(p)} · 优先级 ${p.priority} · ${p.content.replace(Regex("\\s+"), " ").take(30)}") { editing = p }
-        }
-        LedgerButtons {
-            LedgerButton("新建一段") {
-                val now = Instant.now().toString()
-                editing = PromptInjection(UUID.randomUUID().toString().replace("-", ""), "", createdAt = now, updatedAt = now)
-            }
-        }
-    }
-}
-
-@Composable
-private fun PromptInjectionEditor(core: SimpleTavernCore, start: PromptInjection, isNew: Boolean, onClose: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var p by remember { mutableStateOf(start) }
-    var saved by remember { mutableStateOf(if (isNew) null else start) }
-    var depth by remember { mutableStateOf(start.injectDepth.toString()) }
-    var priority by remember { mutableStateOf(start.priority.toString()) }
-    var full by remember { mutableStateOf(false) }
-    var deleting by remember { mutableStateOf(false) }
-    var line by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    val draft = p.copy(injectDepth = depth.toIntOrNull() ?: p.injectDepth, priority = priority.toIntOrNull() ?: p.priority)
-    fun save() = scope.launch {
-        if (depth.toIntOrNull()?.takeIf { it in 1..1000 } == null) { line = "深度要填 1 到 1000 的数。" to true; return@launch }
-        if (priority.toIntOrNull() == null) { line = "优先级要填一个整数。" to true; return@launch }
-        val next = draft.copy(name = draft.name.trim(), updatedAt = Instant.now().toString())
-        runCatching { withContext(Dispatchers.IO) { core.savePromptInjection(next) } }
-            .onSuccess { p = next; saved = next; line = "存好了。" to false }.onFailure { line = DataWords.readable(it) to true }
-    }
-    if (full) {
-        FullEditor("注入内容", p.content, onDone = { p = p.copy(content = it); full = false }, onClose = { full = false }, saveLabel = "写好了")
-        return
-    }
-    LedgerPage(p.name.ifBlank { "新的注入" }, AgentWords.where(draft), onClose, dirty = draft != saved, onSave = { save() }) {
-        line?.let { (t, bad) -> BasicText(t, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
-        LedgerField("名字", p.name, { p = p.copy(name = it) }, singleLine = true, hint = "比如：文风、防抢话")
-        LedgerRow(if (p.enabled) "开着" else "关着", "点一下切换；关着的不会放进请求") { p = p.copy(enabled = !p.enabled) }
-        LedgerField("内容", p.content, { p = p.copy(content = it) }, hint = "放进请求的文字，可以用 {{char}}、{{user}}", onExpand = { full = true })
-
-        LedgerSection("放在哪")
-        PromptInjection.POSITIONS.forEach { pos -> LedgerRow(AgentWords.position(pos), picked = p.position == pos) { p = p.copy(position = pos) } }
-        if (p.position == "at_depth") LedgerField("倒数第几条之前", depth, { depth = it.filter(Char::isDigit) }, singleLine = true)
-        if (p.position !in setOf("before_system_prompt", "after_system_prompt")) {
-            LedgerNote("放在对话里的注入是一条单独的消息：")
-            listOf(ChatRole.user, ChatRole.assistant).forEach { r -> LedgerRow(AgentWords.role(r), picked = p.role == r) { p = p.copy(role = r) } }
-        }
-        LedgerField("优先级", priority, { priority = it.filter { c -> c.isDigit() || c == '-' } }, singleLine = true, hint = "同一位置里大的在前")
-
-        LedgerButtons { LedgerButton("保存", enabled = draft != saved) { save() } }
-        if (saved != null) {
-            LedgerSection("删除")
-            if (deleting) LedgerConfirm("删掉这段注入？选了它的角色就不再用它。", "删掉", onYes = {
-                deleting = false
-                scope.launch {
-                    runCatching { withContext(Dispatchers.IO) { core.deletePromptInjection(p.id) } }
-                        .onSuccess { onClose() }.onFailure { line = DataWords.readable(it) to true }
-                }
-            }, onNo = { deleting = false })
-            else LedgerButtons { LedgerButton("删掉这段…", danger = true) { deleting = true } }
-        }
-    }
+    TextLibrary(core, injections = true, onPick = null, onClose = onClose)
 }
 
 /**
@@ -203,12 +133,12 @@ fun WorkspacePage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) {
         line?.let { (t, bad) -> BasicText(t, style = if (bad) Ledger.error else Ledger.note, modifier = Modifier.padding(top = 6.dp)) }
         LedgerNote("工作区是一个文件夹，挂上以后，角色就能在这里读写文件、运行命令（Linux 环境，只有 arm64 的手机上能用）。新建和改文件默认要你同意。")
         if (list == null) { LedgerNote("正在读…"); return@LedgerPage }
-        LedgerSection("这一局")
+        LedgerSection("当前会话")
         if (current == null) LedgerNote("没挂工作区。") else {
             LedgerRow(current.second, "正挂着")
             user?.let { u ->
                 when {
-                    u.assistantChat -> LedgerNote("这一局是助手会话，工具按助手自己的设置走，角色卡上的开关管不到。")
+                    u.assistantChat -> LedgerNote("当前会话是助手会话，工具按助手自己的设置走，角色卡上的开关管不到。")
                     u.group -> LedgerNote("群聊里每个角色看自己角色卡上的「工作区」开关，开着的才能用。")
                     u.settings.workspaceTools -> LedgerNote("「${u.name}」的「工作区」工具开着，模型能用这个工作区。")
                     else -> {
@@ -220,7 +150,7 @@ fun WorkspacePage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) {
             LedgerButtons { LedgerButton("卸下") { act("卸下了。") { core.setChatWorkspace(chatId, null) } } }
         }
         LedgerSection("挂一个")
-        list.filter { it.first != mounted }.forEach { (id, name) -> LedgerRow(name, "点一下挂到这一局") { act("挂上了「$name」。") { core.setChatWorkspace(chatId, id) } } }
+        list.filter { it.first != mounted }.forEach { (id, name) -> LedgerRow(name, "点一下挂到当前会话") { act("挂上了「$name」。") { core.setChatWorkspace(chatId, id) } } }
         val n = naming
         if (n == null) LedgerButtons { LedgerButton("新建工作区…") { naming = "" } }
         else {
@@ -228,7 +158,7 @@ fun WorkspacePage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) {
             LedgerButtons {
                 LedgerButton("建好并挂上", enabled = n.isNotBlank()) {
                     naming = null
-                    act("建好了，挂在这一局。") { core.setChatWorkspace(chatId, core.createSandbox(n.trim())) }
+                    act("建好了，挂在当前会话。") { core.setChatWorkspace(chatId, core.createSandbox(n.trim())) }
                 }
                 LedgerButton("算了") { naming = null }
             }
@@ -243,17 +173,13 @@ fun WorkspacePage(core: SimpleTavernCore, chatId: String, onClose: () -> Unit) {
  */
 @Composable
 fun ToolRequestPage(core: SimpleTavernCore, request: ApprovalRequest, onLater: () -> Unit) {
+    if (request.toolName == "ask_user") {
+        key(request) { QuestionPage(core, request, onLater) }
+        return
+    }
     val scope = rememberCoroutineScope()
-    var question by remember(request.id) { mutableStateOf<UserQuestionRequest?>(null) }
-    var picked by remember(request.id) { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
-    var written by remember(request.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var line by remember(request.id) { mutableStateOf<String?>(null) }
     var busy by remember(request.id) { mutableStateOf(false) }
-    val asking = request.toolName == "ask_user"
-    LaunchedEffect(request.id) {
-        if (asking) runCatching { withContext(Dispatchers.IO) { core.getUserQuestion(request.id) } }
-            .onSuccess { question = it }.onFailure { line = DataWords.readable(it) }
-    }
     fun act(block: suspend () -> Unit) {
         if (busy) return
         busy = true
@@ -262,53 +188,21 @@ fun ToolRequestPage(core: SimpleTavernCore, request: ApprovalRequest, onLater: (
             busy = false
         }
     }
-    LedgerPage(if (asking) "角色在问你" else "角色要${AgentWords.tool(request.toolName)}", if (asking) "答了它才接着写" else "允许了才会做", onLater) {
+    LedgerPage("角色要${AgentWords.tool(request.toolName)}", "允许了才会做", onLater) {
         line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
-        if (asking) {
-            val q = question
-            if (q == null) { LedgerNote("正在读问题…"); return@LedgerPage }
-            q.questions.forEach { item ->
-                LedgerSection(item.question)
-                val mine = picked[item.id].orEmpty()
-                item.options.forEach { option ->
-                    LedgerRow(option, picked = option in mine) {
-                        picked = picked + (item.id to when {
-                            item.selectionType == "multi" -> if (option in mine) mine - option else mine + option
-                            option in mine -> emptyList()
-                            else -> listOf(option)
-                        })
-                        if (item.selectionType == "single") written = written - item.id
-                    }
-                }
-                if (item.selectionType == "multi" && item.options.isNotEmpty()) LedgerNote("可以选几个，也可以再写几句。")
-                LedgerField(if (item.options.isEmpty()) "你的回答" else "或者自己写", written[item.id].orEmpty(), { text ->
-                    written = written + (item.id to text)
-                    if (item.selectionType == "single" && text.isNotBlank()) picked = picked - item.id
-                })
-            }
-            val answers = q.questions.associate { it.id to UserQuestionAnswer(picked[it.id].orEmpty(), written[it.id]?.takeIf { t -> t.isNotBlank() }) }
-            val complete = answers.values.all { it.selectedOptions.isNotEmpty() || it.text != null }
-            LedgerButtons {
-                LedgerButton(if (busy) "正在交…" else "回答", enabled = complete && !busy) { act { core.submitUserAnswers(request.id, answers) } }
-                LedgerButton("不回答", danger = true, enabled = !busy) { act { core.reject(request.id) } }
-                LedgerButton("先收起") { onLater() }
-            }
-            if (!complete) LedgerNote("每个问题都要答。")
-        } else {
-            val args = runCatching { JSONObject(request.argumentsJson) }.getOrDefault(JSONObject())
-            val shown = listOf("command" to "命令", "path" to "文件", "from" to "原名", "to" to "新名", "text" to "文字", "action" to "动作")
-                .mapNotNull { (k, label) -> args.optString(k).takeIf { it.isNotEmpty() }?.let { label to it } }
-            shown.forEach { (label, value) -> LedgerRow(value, label) }
-            args.optString("content").takeIf { it.isNotEmpty() }?.let {
-                LedgerSection("要写进去的内容")
-                BasicText(it.take(20_000), style = Ledger.body, modifier = Modifier.padding(vertical = 6.dp))
-            }
-            if (shown.isEmpty() && !args.has("content")) BasicText(request.argumentsJson.take(4_000), style = Ledger.note)
-            LedgerButtons {
-                LedgerButton(if (busy) "正在…" else "允许", enabled = !busy) { act { core.approve(request.id) } }
-                LedgerButton("拒绝", danger = true, enabled = !busy) { act { core.reject(request.id) } }
-                LedgerButton("先收起") { onLater() }
-            }
+        val args = runCatching { JSONObject(request.argumentsJson) }.getOrDefault(JSONObject())
+        val shown = listOf("command" to "命令", "path" to "文件", "from" to "原名", "to" to "新名", "text" to "文字", "action" to "动作")
+            .mapNotNull { (k, label) -> args.optString(k).takeIf { it.isNotEmpty() }?.let { label to it } }
+        shown.forEach { (label, value) -> LedgerRow(value, label) }
+        args.optString("content").takeIf { it.isNotEmpty() }?.let {
+            LedgerSection("要写进去的内容")
+            BasicText(it.take(20_000), style = Ledger.body, modifier = Modifier.padding(vertical = 6.dp))
+        }
+        if (shown.isEmpty() && !args.has("content")) BasicText(request.argumentsJson.take(4_000), style = Ledger.note)
+        LedgerButtons {
+            LedgerButton(if (busy) "正在…" else "允许", enabled = !busy) { act { core.approve(request.id) } }
+            LedgerButton("拒绝", danger = true, enabled = !busy) { act { core.reject(request.id) } }
+            LedgerButton("先收起") { onLater() }
         }
     }
 }

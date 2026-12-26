@@ -7,7 +7,6 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -19,7 +18,6 @@ import com.simpletavern.app.stage.ledger.FullEditor
 import com.simpletavern.app.stage.ledger.Ledger
 import com.simpletavern.app.stage.ledger.LedgerButton
 import com.simpletavern.app.stage.ledger.LedgerButtons
-import com.simpletavern.app.stage.ledger.LedgerConfirm
 import com.simpletavern.app.stage.ledger.LedgerField
 import com.simpletavern.app.stage.ledger.LedgerNote
 import com.simpletavern.app.stage.ledger.LedgerPage
@@ -28,115 +26,70 @@ import com.simpletavern.app.stage.ledger.LedgerSection
 import com.simpletavern.core.api.CharacterCardImportDraft
 import com.simpletavern.core.api.SimpleTavernCore
 import com.simpletavern.core.model.ChatRole
-import com.simpletavern.core.model.MessageCandidate
-import com.simpletavern.core.model.QuickMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.Instant
-import java.util.UUID
 
 /** Adds a message to the end of session [chatId] without asking for a reply (feature S24). */
 @Composable
 fun AppendMessagePage(core: SimpleTavernCore, chatId: String, busy: Boolean, onDone: () -> Unit, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     var role by remember { mutableStateOf(ChatRole.user) }
+    var speakers by remember(chatId) { mutableStateOf<List<Pair<String, String>>?>(null) }
+    var chosen by remember(chatId) { mutableStateOf<String?>(null) }
+    var saving by remember(chatId) { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var full by remember { mutableStateOf(false) }
     var line by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(chatId) {
+        try {
+            val chat = core.getChat(chatId)
+            speakers = if (chat.isGroup) {
+                val characters = core.listCharacters().associateBy { it.id }
+                chat.memberIds.map { it to (characters[it]?.name ?: "角色已移除") }
+            } else emptyList()
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { line = DataWords.readable(e) }
+    }
     if (full) {
         FullEditor("这条消息", text, onDone = { text = it; full = false }, onClose = { full = false }, saveLabel = "写好了")
         return
     }
-    LedgerPage("追加一条消息", "放到牌堆最后，不要回复", onClose) {
+    LedgerPage("追加一条消息", "添加到会话末尾，不请求模型回复", onClose) {
         line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
         if (busy) LedgerNote("正在写回复，写完才能追加。")
         for ((r, words) in listOf(ChatRole.user to "你说的", ChatRole.assistant to "角色说的", ChatRole.system to "系统消息")) {
             LedgerRow(words, picked = role == r) { role = r }
         }
+        if (role == ChatRole.assistant && !speakers.isNullOrEmpty()) {
+            LedgerSection("选择发言成员")
+            speakers.orEmpty().forEach { (id, name) ->
+                LedgerRow(name, picked = chosen == id) { chosen = id }
+            }
+        }
         LedgerField("内容", text, { text = it }, onExpand = { full = true })
         LedgerButtons {
-            LedgerButton("放到最后", enabled = !busy && text.isNotBlank()) {
-                scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            val chat = core.getChat(chatId)
-                            core.appendMessage(chatId, MessageCandidate(UUID.randomUUID().toString(), role, text,
-                                characterId = chat.characterId.takeIf { role == ChatRole.assistant && !chat.isGroup }, createdAt = Instant.now().toString()))
-                        }
-                    }.onSuccess { onDone() }.onFailure { line = DataWords.readable(it) }
+            val valid = speakers != null && (role != ChatRole.assistant || speakers.orEmpty().isEmpty() || chosen != null)
+            LedgerButton("放到最后", enabled = valid && !busy && !saving && text.isNotBlank()) {
+                if (saving) return@LedgerButton
+                saving = true
+                scope.launch(Dispatchers.Main.immediate) {
+                    try {
+                        core.appendManualMessage(chatId, role, text, chosen)
+                        onDone()
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: Exception) { line = DataWords.readable(e) }
+                    finally { saving = false }
                 }
             }
         }
     }
 }
 
-/**
- * Text kept ready to drop into a message (feature S38), such as a new character's details, which goes into the
- * history where it is sent rather than into the prompt where it would break the cache. With [onPick] a tap puts
- * one into the message being written; without it, a tap edits.
- */
+/** In a conversation a tap inserts the snippet, while a long press always opens the editor. */
 @Composable
 fun QuickMessagesPage(core: SimpleTavernCore, onPick: ((String) -> Unit)?, onClose: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var list by remember { mutableStateOf<List<QuickMessage>?>(null) }
-    var editing by remember { mutableStateOf<QuickMessage?>(null) }
-    var managing by remember { mutableStateOf(onPick == null) }
-    var line by remember { mutableStateOf<String?>(null) }
-    var reloads by remember { mutableIntStateOf(0) }
-    LaunchedEffect(reloads) {
-        list = runCatching { withContext(Dispatchers.IO) { core.listQuickMessages() } }.onFailure { line = DataWords.readable(it) }.getOrDefault(emptyList())
-    }
-    editing?.let { q ->
-        QuickMessageEditor(core, q, onClose = { editing = null; reloads++ })
-        return
-    }
-    LedgerPage("快捷消息", if (onPick != null && !managing) "点一条放进正在写的消息" else "点一条修改", onClose) {
-        line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
-        LedgerNote("常用的一段话，比如新角色的资料。它作为普通消息发出去，不改提示词，不影响缓存。")
-        val items = list
-        if (items == null) LedgerNote("正在读…")
-        else if (items.isEmpty()) LedgerNote("还没有快捷消息。")
-        items?.forEach { q ->
-            LedgerRow(q.name, q.content.trim().replace(Regex("\\s+"), " ").take(50)) {
-                if (onPick != null && !managing) onPick(q.content) else editing = q
-            }
-        }
-        LedgerButtons {
-            LedgerButton("新建一条") {
-                val at = Instant.now().toString()
-                editing = QuickMessage(UUID.randomUUID().toString(), "", "", at, at)
-            }
-            if (onPick != null) LedgerButton(if (managing) "回去挑一条" else "改这些…") { managing = !managing }
-        }
-    }
-}
-
-@Composable
-private fun QuickMessageEditor(core: SimpleTavernCore, start: QuickMessage, onClose: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf(start.name) }
-    var content by remember { mutableStateOf(start.content) }
-    var full by remember { mutableStateOf(false) }
-    var asking by remember { mutableStateOf(false) }
-    var line by remember { mutableStateOf<String?>(null) }
-    val dirty = name != start.name || content != start.content
-    fun work(block: suspend () -> Unit) = scope.launch {
-        runCatching { withContext(Dispatchers.IO) { block() } }.onSuccess { onClose() }.onFailure { line = DataWords.readable(it) }
-    }
-    fun save() = work { core.saveQuickMessage(start.copy(name = name.trim(), content = content, updatedAt = Instant.now().toString())) }
-    if (full) {
-        FullEditor(name.ifBlank { "快捷消息" }, content, onDone = { content = it; full = false }, onClose = { full = false }, saveLabel = "写好了")
-        return
-    }
-    LedgerPage(name.ifBlank { "新的快捷消息" }, null, onClose, dirty = dirty, onSave = { save() }) {
-        line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
-        LedgerField("名字", name, { name = it }, hint = "比如：新角色小林", singleLine = true)
-        LedgerField("内容", content, { content = it }, onExpand = { full = true })
-        LedgerButtons { LedgerButton("保存", enabled = name.isNotBlank() && content.isNotBlank()) { save() } }
-        if (asking) LedgerConfirm("删掉「${start.name}」？", yes = "删掉", onYes = { work { core.deleteQuickMessage(start.id) } }, onNo = { asking = false })
-        else if (start.name.isNotEmpty()) LedgerButtons { LedgerButton("删掉", danger = true) { asking = true } }
-    }
+    TextLibrary(core, injections = false, onPick = onPick, onClose = onClose)
 }
 
 /** Picks some of session [chatId]'s messages and writes just those out (feature I10). */
@@ -156,7 +109,7 @@ fun MessageExportPage(core: SimpleTavernCore, chatId: String, onClose: () -> Uni
             withContext(Dispatchers.IO) {
                 val chat = core.getChat(chatId)
                 title = chat.title
-                character = runCatching { core.getCharacter(chat.characterId).name }.getOrDefault("角色")
+                character = if (chat.isGroup) "群聊" else runCatching { core.getCharacter(chat.characterId).name }.getOrDefault("角色")
                 sessionMessages(core, chatId)
             }
         }.onSuccess { messages = it }.onFailure { line = DataWords.readable(it) to true; messages = emptyList() }
@@ -205,24 +158,47 @@ fun MessageExportPage(core: SimpleTavernCore, chatId: String, onClose: () -> Uni
 
 /** Imports a SillyTavern character card, PNG or JSON (feature I05): picks the file, shows what is in it, adds it. */
 @Composable
-fun CharacterCardImportPage(core: SimpleTavernCore, onDone: (String) -> Unit, onClose: () -> Unit) {
+fun CharacterCardImportPage(core: SimpleTavernCore, onDone: (String) -> Unit, onClose: () -> Unit) =
+    CharacterCardImportPage(core, onDone, onClose, onAvatarDone = { onClose() })
+
+@Composable
+fun CharacterCardImportPage(core: SimpleTavernCore, onDone: (String) -> Unit, onClose: () -> Unit,
+                            onAvatarDone: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf<CharacterCardImportDraft?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    var reading by remember { mutableStateOf(false) }
     var line by remember { mutableStateOf<String?>(null) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        busy = true
+        reading = true
+        draft = null
         line = null
         scope.launch {
             runCatching { withContext(Dispatchers.IO) { core.previewCharacterCardImport(uri) } }
                 .onSuccess { draft = it }.onFailure { line = DataWords.readable(it) }
-            busy = false
+            reading = false
         }
     }
-    LedgerPage("导入角色卡", "SillyTavern 的 PNG 或 JSON", onClose) {
-        line?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
-        LedgerButtons { LedgerButton(if (busy) "正在读…" else "选一个文件…", enabled = !busy) { pick.launch(arrayOf("image/png", "application/json", "*/*")) } }
+    CharacterCardReview(core, draft, onDone, onClose, onAvatarDone, reading, line) {
+        pick.launch(arrayOf("image/png", "application/json", "*/*"))
+    }
+}
+
+@Composable
+internal fun CharacterCardReview(core: SimpleTavernCore, draft: CharacterCardImportDraft?, onDone: (String) -> Unit,
+                                 onClose: () -> Unit, onAvatarDone: (String) -> Unit, reading: Boolean = false,
+                                 readError: String? = null, pick: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var saving by remember(draft) { mutableStateOf(false) }
+    var avatarOnly by remember(draft) { mutableStateOf(false) }
+    var error by remember(draft) { mutableStateOf<String?>(null) }
+    if (draft != null && avatarOnly) {
+        CharacterAvatarImportPage(core, draft, onAvatarDone, onBack = { avatarOnly = false })
+        return
+    }
+    LedgerPage("导入角色卡", "SillyTavern 的 PNG 或 JSON", { if (!saving) onClose() }) {
+        (readError ?: error)?.let { BasicText(it, style = Ledger.error, modifier = Modifier.padding(top = 6.dp)) }
+        LedgerButtons { LedgerButton(if (reading) "正在读…" else "选一个文件…", enabled = !reading && !saving, onClick = pick) }
         val d = draft ?: return@LedgerPage
         val p = d.preview
         LedgerSection(p.character.name.ifBlank { "（没有名字）" })
@@ -232,13 +208,17 @@ fun CharacterCardImportPage(core: SimpleTavernCore, onDone: (String) -> Unit, on
         LedgerRow(if (p.hasEmbeddedAvatar) "带头像" else "没有头像")
         p.warnings.forEach { LedgerNote("注意：$it") }
         LedgerButtons {
-            LedgerButton("导入", enabled = !busy) {
-                busy = true
+            LedgerButton(if (saving) "正在导入…" else "导入", enabled = !saving) {
+                if (saving) return@LedgerButton
+                saving = true
                 scope.launch {
                     runCatching { withContext(Dispatchers.IO) { core.commitCharacterCardImport(d) } }
-                        .onSuccess { onDone(it.character.id) }.onFailure { line = DataWords.readable(it) }
-                    busy = false
+                        .onSuccess { onDone(it.character.id) }.onFailure { error = DataWords.readable(it) }
+                    saving = false
                 }
+            }
+            if (p.hasEmbeddedAvatar && p.sourceFormat == "png") {
+                LedgerButton("只用头像", enabled = !saving) { if (!saving) avatarOnly = true }
             }
         }
     }

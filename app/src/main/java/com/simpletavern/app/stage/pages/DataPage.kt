@@ -115,6 +115,7 @@ fun DataPage(core: SimpleTavernCore, onChanged: () -> Unit, onClose: () -> Unit)
         work("正在备份…") {
             val options = BackupOptions(includeCredentials = withKeys)
             core.exportBackup(uri, options, if (withKeys) password.toCharArray() else null)
+            password = ""
             "备份好了" + if (withKeys) "，API key 用你设的密码加密在里面。" else "（不含 API key）。"
         }
     }
@@ -143,9 +144,15 @@ fun DataPage(core: SimpleTavernCore, onChanged: () -> Unit, onClose: () -> Unit)
         LedgerButtons { LedgerButton("选文件导入…", enabled = !busy) { pickImport.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) } }
 
         LedgerSection("备份")
+        LedgerNote("草稿文字和选区仅保存在本机。备份包含已导入的附件，包括还没发送的文件。")
         LedgerNote("把手机上的全部数据（会话、角色、记忆、附件、设置）存成一个文件，换机或出问题时用「恢复」读回来。")
-        LedgerRow(if (withKeys) "【带上 API key】" else "不带 API key", "点一下切换；带上时要设一个至少 12 位的密码，恢复时要输入") { withKeys = !withKeys }
-        if (withKeys) LedgerField("备份密码", password, { password = it }, hint = "至少 12 位，记好它", singleLine = true)
+        LedgerRow(if (withKeys) "带上 API key" else "不带 API key", "包含 API key 时需设置至少 12 位的密码，恢复时需要输入。", picked = withKeys) {
+            if (!busy) {
+                withKeys = !withKeys
+                if (!withKeys) password = ""
+            }
+        }
+        if (withKeys) LedgerField("备份密码", password, { if (!busy) password = it }, hint = "至少 12 位，请妥善保管", singleLine = true, password = true)
         LedgerButtons {
             LedgerButton("备份到…", enabled = !busy && (!withKeys || password.length >= 12)) {
                 pickBackup.launch("SimpleTavern-备份-${LocalDate.now()}.zip")
@@ -159,9 +166,11 @@ fun DataPage(core: SimpleTavernCore, onChanged: () -> Unit, onClose: () -> Unit)
         val src = archive
         if (pf != null && src != null) {
             LedgerRow("备份于 ${pf.manifest.createdAt.take(16).replace('T', ' ')}", "解压后约 ${DataWords.size(pf.uncompressedBytes)}" + if (pf.manifest.credentialsIncluded) " · 带加密的 API key" else "")
-            if (pf.manifest.credentialsIncluded) LedgerField("备份密码", restorePassword, { restorePassword = it; inspection = null }, hint = "做备份时设的密码", singleLine = true)
+            if (pf.manifest.credentialsIncluded) LedgerField("恢复密码", restorePassword, {
+                if (!busy) { restorePassword = it; inspection = null }
+            }, hint = "请输入备份时设置的密码", singleLine = true, password = true)
             LedgerRow(if (mode == NativeRestoreMode.ADD_MISSING) "【只补上手机上没有的】" else "只补上手机上没有的", "已有的不动，最稳妥") { mode = NativeRestoreMode.ADD_MISSING; inspection = null }
-            LedgerRow(if (mode == NativeRestoreMode.REPLACE_INCLUDED) "【用备份覆盖】" else "用备份覆盖", "备份里有的，以备份为准") { mode = NativeRestoreMode.REPLACE_INCLUDED; inspection = null }
+            LedgerRow(if (mode == NativeRestoreMode.REPLACE_INCLUDED) "【用备份覆盖】" else "用备份覆盖", "以备份为准，保留本机草稿") { mode = NativeRestoreMode.REPLACE_INCLUDED; inspection = null }
             val ins = inspection
             if (ins == null) LedgerButtons {
                 LedgerButton("看看会改动什么", enabled = !busy && (!pf.manifest.credentialsIncluded || restorePassword.isNotEmpty())) {
@@ -179,7 +188,7 @@ fun DataPage(core: SimpleTavernCore, onChanged: () -> Unit, onClose: () -> Unit)
                         work("正在恢复…") {
                             val done = core.restoreNativeBackup(src, restorePassword.ifEmpty { null }?.toCharArray(), mode)
                             archive = null; preflight = null; inspection = null; restorePassword = ""
-                            onChanged()
+                            if (done.committed) onChanged()
                             if (done.committed) "恢复好了。" else done.error ?: "没有恢复成功。"
                         }
                     }

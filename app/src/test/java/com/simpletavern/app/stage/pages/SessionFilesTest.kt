@@ -1,11 +1,13 @@
 package com.simpletavern.app.stage.pages
 
 import android.app.Application
+import com.simpletavern.app.CoreDatabaseTest
 import android.os.Looper
 import com.simpletavern.core.api.SimpleTavernCore
-import com.simpletavern.core.data.db.AppDatabase
 import com.simpletavern.core.model.CharacterCard
 import com.simpletavern.core.model.ChatRole
+import com.simpletavern.core.model.MessageCandidate
+import com.simpletavern.core.model.UserPersona
 import com.simpletavern.testing.fakes.FakeAndroidKeyStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,15 +28,12 @@ import org.robolectric.annotation.Config
 /** Writing a session out and reading it back as a new one (features I08, I09). */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], application = Application::class)
-class SessionFilesTest {
+class SessionFilesTest : CoreDatabaseTest() {
     private val app get() = RuntimeEnvironment.getApplication()
 
     @Before fun open() {
         FakeAndroidKeyStore.install()
         app.applicationInfo.nativeLibraryDir = app.filesDir.resolve("native").path
-        listOf(SimpleTavernCore::class.java, AppDatabase::class.java).forEach {
-            it.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
-        }
     }
 
     private val talk = listOf(
@@ -54,6 +53,44 @@ class SessionFilesTest {
         same(talk, SessionImport.parse("局.txt", SessionExport.txt("局", talk)), reasoning = false)
         same(talk, SessionImport.parse("局.json", SessionExport.json("局", "老陈", talk)))
         same(talk, SessionImport.parse("局.jsonl", SessionExport.jsonl(talk)))
+    }
+
+    @Test fun groupExportsRespectSelectedVersionAndNeverBorrowDefaultNames() = runBlocking(Dispatchers.IO) {
+        val core = SimpleTavernCore.get(app)
+        core.onProcessStart()
+        val at = "2026-11-03T00:00:00Z"
+        core.saveCharacter(CharacterCard("a", "主角色", createdAt = at, updatedAt = at))
+        core.saveCharacter(CharacterCard("b", "温屿", createdAt = at, updatedAt = at))
+        core.savePersona(UserPersona("default", "全局身份", createdAt = at, updatedAt = at))
+        PersonaActions.setDefault(core, "default")
+        val group = core.createChat("a", "夜班", isGroup = true, memberIds = listOf("a", "b"),
+            useOpeningMessage = false, useDefaultPersona = false)
+        assertNull(group.userPersonaId)
+        val node = core.appendMessage(group.id, MessageCandidate("old", ChatRole.assistant, "旧版本",
+            characterId = "a", createdAt = at))
+        core.addCandidate(node.id, MessageCandidate("current", ChatRole.assistant, "新版本", characterId = "b", createdAt = at))
+        core.appendMessage(group.id, MessageCandidate("past", ChatRole.assistant, "历史发言", characterId = "b",
+            senderName = "当时的名字", createdAt = at))
+        core.appendMessage(group.id, MessageCandidate("removed", ChatRole.assistant, "已删除成员的发言",
+            characterId = "missing", createdAt = at))
+        core.appendMessage(group.id, MessageCandidate("unknown", ChatRole.assistant, "无署名", createdAt = at))
+        val unsigned = MessageCandidate("user", ChatRole.user, "提问", senderName = " ", createdAt = at)
+        core.appendMessage(group.id, unsigned)
+        val messages = sessionMessages(core, group.id)
+        assertEquals(listOf("温屿", "当时的名字", "未知成员", "未知成员", "用户"), messages.map { it.name })
+        for (format in SessionFormat.entries.filterNot { it == SessionFormat.REQUEST }) {
+            val text = requireNotNull(exportText(core, group.id, format, true))
+            assertFalse(text.contains("旧版本"))
+            assertFalse(text.contains("主角色"))
+            assertFalse(text.contains("全局身份"))
+            assertTrue(text.contains("温屿"))
+            assertTrue(text.contains("当时的名字"))
+            if (format == SessionFormat.JSON) assertEquals("群聊", JSONObject(text).getString("character"))
+        }
+        val solo = core.createChat("a", useDefaultPersona = false, useOpeningMessage = false)
+        core.appendMessage(solo.id, unsigned.copy(id = "solo"))
+        core.appendMessage(solo.id, MessageCandidate("r", ChatRole.assistant, "答复", createdAt = at))
+        assertEquals(listOf("全局身份", "主角色"), sessionMessages(core, solo.id).map { it.name })
     }
 
     @Test fun requestsOfEachProtocolAreRead() {
