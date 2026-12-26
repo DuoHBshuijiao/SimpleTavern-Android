@@ -13,7 +13,11 @@ sealed interface ProcessBlock {
     /** What the model wrote between tool calls: ordinary text, printed as the reply is. */
     class Said(val text: String) : ProcessBlock
     /** [result] is null until the tool has answered. */
-    class ToolUse(val name: String, val arguments: String, val result: String?) : ProcessBlock
+    class ToolUse(
+        val name: String, val arguments: String, val result: String?,
+        val round: String = "", val callId: String = "", val record: String? = null,
+        val ambiguous: Boolean = false,
+    ) : ProcessBlock
 }
 
 /**
@@ -27,6 +31,7 @@ object CardProcess {
     const val TOOL = "tool"
     private const val MAX_SHOWN = 8000
 
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     private val pretty = Json { prettyPrint = true; prettyPrintIndent = "  " }
 
     class Call(val id: String, val name: String, val arguments: String)
@@ -76,9 +81,12 @@ object CardProcess {
 
     /** JSON set out on lines; anything else as it is. Very long ones are cut: this is for a look, not for copying. */
     private fun readable(raw: String): String {
-        val set = runCatching { pretty.encodeToString(JsonElement.serializer(), Json.parseToJsonElement(raw)) }.getOrDefault(raw)
+        val set = formatted(raw)
         return if (set.length > MAX_SHOWN) set.take(MAX_SHOWN) + "\n…（太长，只显示前 $MAX_SHOWN 字）" else set
     }
+
+    internal fun formatted(raw: String): String =
+        runCatching { pretty.encodeToString(JsonElement.serializer(), Json.parseToJsonElement(raw)) }.getOrDefault(raw)
 
     private fun fence(kind: String, id: Int, open: Boolean, title: String, body: String): String {
         val literal = if (open && body.isNotEmpty()) "$title\n$body" else title

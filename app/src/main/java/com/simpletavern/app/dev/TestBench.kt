@@ -85,7 +85,7 @@ fun TestBench(core: SimpleTavernCore, onClose: () -> Unit) {
         }
         if (snapshots.isEmpty()) LedgerNote("还没有存档。")
         for (s in snapshots) {
-            LedgerRow(label(s), "${s.note} · ${s.chats} 局 · ${Formatter.formatShortFileSize(context, s.bytes)}", picked = open == s.id) {
+            LedgerRow(label(s), "${s.note} · ${s.chats} 个会话 · ${Formatter.formatShortFileSize(context, s.bytes)}", picked = open == s.id) {
                 open = if (open == s.id) null else s.id
             }
             if (open == s.id) LedgerButtons {

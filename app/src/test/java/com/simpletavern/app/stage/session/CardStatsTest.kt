@@ -51,4 +51,38 @@ class CardStatsTest {
             CardStats.line(CardStats.usageOf(reply(UsageTokens(cacheReadInputTokens = 5))), "", "", CardStats.Show(cached = true)))
         assertNull(CardStats.line(CardStats.usageOf(reply(UsageTokens(cacheReadInputTokens = 0))), "", "", CardStats.Show(cached = true)))
     }
+
+    @Test fun cacheWriteAndFastResultsAreIndependentAndLargeValuesExpandExactly() {
+        val u = CardStats.usageOf(reply(usage.copy(inputTokens = 11000, outputTokens = 1400, totalTokens = 12400,
+            cacheWriteInputTokens = 321, fastRequested = true, serviceTier = "default")))!!
+        val on = CardStats.Show(false, false, total = true, cached = true, written = true)
+        assertEquals("整体 12.4K（缓存读 2000 · 缓存写 321） · Fast 未生效", CardStats.line(u, "", "", on))
+        assertEquals("缓存写 321", CardStats.line(u, "", "", on.copy(total = false, cached = false, fast = false)))
+        assertTrue(CardStats.detail(u).contains("整体 12400 token"))
+        assertTrue(CardStats.detail(u).contains("实际档位 default"))
+    }
+
+    @Test fun separateCacheWritesAndReadsAreIncludedOnlyWhenExcludedFromInput() {
+        val counts = UsageTokens(inputTokens = 10, outputTokens = 20, cacheReadInputTokens = 35,
+            cacheWriteShortTokens = 4, cacheWriteLongTokens = 6, inputTokensIncludeCache = false)
+        val claude = CardStats.usageOf(reply(counts))!!
+        assertEquals(75L, claude.totalTokens)
+        assertEquals(10L, claude.writtenTokens)
+        assertEquals(30L, CardStats.usageOf(reply(counts.copy(inputTokensIncludeCache = true)))!!.totalTokens)
+        assertNull(CardStats.usageOf(reply(counts.copy(cacheWriteLongTokens = null)))!!.totalTokens)
+        assertNull(CardStats.usageOf(reply(counts.copy(inputTokens = Long.MAX_VALUE)))!!.totalTokens)
+    }
+
+    @Test fun missingOrInconsistentTierCannotProveSuccessOrFallback() {
+        fun result(tier: String?, warnings: List<String> = emptyList()) =
+            CardStats.usageOf(reply(UsageTokens(fastRequested = true, serviceTier = tier, pricingWarnings = warnings)))!!
+        assertEquals("Fast 已生效", result("PRIORITY").fastStatus)
+        assertEquals("Fast 已生效", result("fast").fastStatus)
+        assertEquals("Fast 未生效", result("standard").fastStatus)
+        assertEquals("Fast 未确认", result(null).fastStatus)
+        assertEquals("Fast 未确认", result("untrusted-tier").fastStatus)
+        assertFalse(CardStats.detail(result("untrusted-tier")).contains("untrusted-tier"))
+        assertEquals("Fast 档位不一致", result("fast", listOf("inconsistent_service_tier")).fastStatus)
+        assertNull(CardStats.usageOf(reply(usage))?.fastStatus)
+    }
 }
