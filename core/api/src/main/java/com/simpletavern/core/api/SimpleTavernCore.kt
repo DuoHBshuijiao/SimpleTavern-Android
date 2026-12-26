@@ -5,6 +5,7 @@ import kotlinx.serialization.json.*
 import android.content.Context
 import android.net.Uri
 import com.simpletavern.core.conversation.ConversationService
+import com.simpletavern.core.conversation.GroupSetup
 import com.simpletavern.core.data.*
 import com.simpletavern.core.data.Jsonx
 import com.simpletavern.core.data.db.AppDatabase
@@ -28,14 +29,25 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.NonCancellable
+
+data class ScenarioState(
+    val chat: ChatSession, val scenario: Scenario?, val scenarios: List<Scenario>,
+    val sharing: Int, val memory: LongTermMemory?, val job: MemorySummaryJob?,
+)
 
 /**
  * Public business facade for future Compose UI (Codex).
@@ -92,11 +104,12 @@ class SimpleTavernCore private constructor(
     private val mcpPromptApplications: McpPromptApplicationService,
     private val skillExporter: AssistantSkillExporter,
     private val voiceDesignTasks: SpeechVoiceDesignTaskService,
+    internal val sourceTools: suspend (ChatSession, String?, Boolean) -> com.simpletavern.core.tools.AssistantToolSession?,
 ) {
     private lateinit var initialization: Deferred<Unit>
     private val contentLibrary = ContentLibraryService(content, chats)
     private val appSettings = AppSettingsService(content)
-    private val worldBookLibrary = WorldBookLibraryService(content)
+    private val worldBookLibrary = WorldBookLibraryService(content, chats)
     private val connectionTester = ConnectionTestService(providers::resolveTestConnection, ledger = usageLedger)
     private val assistantConversations = AssistantConversationService(content, chats)
     private val providerModels = ProviderModelClient()
@@ -224,7 +237,12 @@ class SimpleTavernCore private constructor(
 
     suspend fun listCharacters() = content.listCharacters()
     suspend fun getCharacter(id: String) = content.getCharacter(id) ?: throw StError.NotFound(id)
-    suspend fun saveCharacter(c: CharacterCard) = writeData { content.saveCharacter(c) }
+    suspend fun saveCharacter(c: CharacterCard) = writeData {
+        content.transaction {
+            MvuValidation.character(content.getCharacter(c.id), c)
+            content.saveCharacter(c)
+        }
+    }
     suspend fun deleteCharacter(id: String, expectedUpdatedAt: String, deleteRelatedChats: Boolean = true): List<String> =
         writeData { content.deleteCharacter(id, expectedUpdatedAt, deleteRelatedChats) }
     suspend fun listPersonas() = content.listPersonas()
@@ -242,6 +260,21 @@ class SimpleTavernCore private constructor(
             CharacterCardImportDraft(preview, bytes.takeIf { decoded.sourceFormat == "png" })
         }
     }
+    /** Image-only preview never reopens the picker URI or publishes an attachment. */
+    suspend fun previewCharacterAvatar(draft: CharacterCardImportDraft): CharacterAvatarPreview =
+        CharacterAvatarPreview.prepare(draft)
+
+    /** Only change the selected character's local avatar. Keep any shared or historical old image. */
+    suspend fun commitCharacterAvatar(image: CharacterAvatarPreview, expected: CharacterCard): AttachmentRef = writeData {
+        val bytes = image.encode()
+        chatAttachments.importCharacterCardAvatar(bytes, "avatar.png") { ref ->
+            // This callback runs in the same Room transaction as attachment publication.
+            val current = db.characters().get(expected.id) ?: throw StError.NotFound("角色已不存在。")
+            if (Mappers.toDomain(current) != expected) throw StError.Conflict("角色已更改，请重新选择。")
+            db.characters().upsert(current.copy(avatarRelativePath = ref.relativePath, updatedAt = Instant.now().toString()))
+        }
+    }
+
     /** Each explicit commit adds an independent local card, never overwriting Desktop/Rikka records. */
     suspend fun commitCharacterCardImport(draft: CharacterCardImportDraft,
         character: CharacterCard = draft.preview.character, worldBook: WorldBook? = draft.preview.worldBook,
@@ -311,6 +344,14 @@ class SimpleTavernCore private constructor(
     suspend fun listWorldBooks() = content.listWorldBooks()
     suspend fun getWorldBook(id: String) = content.getWorldBook(id) ?: throw StError.NotFound(id)
     suspend fun saveWorldBook(b: WorldBook) = writeData { content.saveWorldBook(b) }
+
+    suspend fun commitWorldBook(original: WorldBook?, draft: WorldBook) =
+        writeData { worldBookLibrary.commit(original, draft) }
+    suspend fun previewWorldBookDeletion(original: WorldBook) = worldBookLibrary.deletionPreview(original)
+    suspend fun deleteWorldBook(preview: WorldBookDeletion) = writeData { worldBookLibrary.delete(preview) }
+    suspend fun worldBookScanDepth(namespace: String? = null): Int = worldBookLibrary.scanDepth(namespace)
+    suspend fun saveWorldBookScanDepth(expected: Int, value: Int) =
+        writeData { worldBookLibrary.saveDepth(expected, value) }
     /** Creates a new local book; does not automatically activate or attach it. */
     suspend fun importWorldBook(source: Uri, filename: String = "世界书.json"): WorldBookImportResult {
         onProcessStart()
@@ -362,11 +403,55 @@ class SimpleTavernCore private constructor(
         writeData { contentLibrary.detach(chatId, worldBookId, expectedUpdatedAt) }
     suspend fun reorderWorldBookAttachments(chatId: String, orderedIds: List<String>, expectedUpdatedAt: String) =
         writeData { contentLibrary.reorder(chatId, orderedIds, expectedUpdatedAt) }
+    suspend fun listBookBindings(): List<BookListing> = content.bookIndex()
+    suspend fun readSessionBooks(chatId: String): SessionBookSnapshot =
+        SessionBookService(content, chats).read(chatId)
+    suspend fun saveSessionBooks(snapshot: SessionBookSnapshot, draft: SessionBookDraft): SessionBookSnapshot =
+        writeData { SessionBookService(content, chats).save(snapshot, draft) }
+    suspend fun saveCharacterForm(card: CharacterCard, expected: CharacterCard?,
+                                  settings: CharacterSettings, previous: CharacterSettings): Pair<CharacterCard, CharacterSettings> =
+        writeData { SessionBookService(content, chats).saveCard(card, expected, settings, previous) }
     suspend fun getSettingsJson() = content.getSettingsJson()
     suspend fun getSettings(): AppSettings { onProcessStart(); return appSettings.get() }
     suspend fun saveSettings(settings: AppSettings): AppSettings = writeData { appSettings.save(settings) }
     fun observeSettings(): Flow<AppSettings> = flow { onProcessStart(); emitAll(appSettings.observe()) }
     suspend fun saveSettingsJson(json: String) = writeData { content.saveSettingsJson(json, Instant.now().toString()) }
+
+    private suspend fun nativeStreamSettings(): JsonObject = when (val settings = content.getSettingsJson()?.let(NativeJsonInput::parse)) {
+        null, JsonNull -> JsonObject(emptyMap())
+        is JsonObject -> settings
+        else -> throw StError.Validation("全局设置格式无效")
+    }
+
+    suspend fun globalStreaming(): Boolean = withContext(Dispatchers.IO) {
+        onProcessStart()
+        GenerationParameters.streaming(globalStreamLayer(nativeStreamSettings()))
+    }
+
+    /** Canonicalize the native global switch only. Connection, preset, imported source and chat
+     * overrides have their own scopes. Do not replace unrelated settings from a stale UI snapshot. */
+    suspend fun saveGlobalStreaming(enabled: Boolean, expected: Boolean): Boolean = writeData {
+        content.transaction {
+            val latest = nativeStreamSettings()
+            if (GenerationParameters.streaming(globalStreamLayer(latest)) != expected)
+                throw StError.Conflict("流式设置已变化，请核对后重试")
+            fun withoutAliases(layer: JsonObject): JsonObject {
+                val kept = layer.filterKeys { it !in streamAliases }.toMutableMap()
+                val nested = layer["generationConfig"] as? JsonObject
+                if (nested != null && nested.keys.any { it in streamAliases }) {
+                    val remaining = nested.filterKeys { it !in streamAliases }
+                    if (remaining.isEmpty()) kept.remove("generationConfig")
+                    else kept["generationConfig"] = JsonObject(remaining)
+                }
+                return JsonObject(kept)
+            }
+            val updated = withoutAliases(latest).toMutableMap()
+            (latest["generationDefaults"] as? JsonObject)?.let { updated["generationDefaults"] = withoutAliases(it) }
+            updated["streamEnabled"] = JsonPrimitive(enabled)
+            content.saveSettingsJson(JsonObject(updated).toString(), Instant.now().toString())
+            enabled
+        }
+    }
     suspend fun getPricingRules(): PricingSnapshot { onProcessStart(); return usageLedger.pricingRules() }
     suspend fun replacePricingRules(rules: List<PricingRule>, expected: PricingVersion) = writeData {
         usageLedger.replacePricingRules(rules, expected)
@@ -387,6 +472,17 @@ class SimpleTavernCore private constructor(
     suspend fun getSearchPricingRules(): SearchPricingSnapshot { onProcessStart(); return dataGate.write { searchUsage.pricing() } }
     suspend fun replaceSearchPricingRules(rules: List<SearchPricingRule>, expected: PricingVersion) = writeData { searchUsage.replacePricing(rules, expected) }
     suspend fun installSearchPricingCatalog(rules: List<SearchPricingRule>, expected: PricingVersion) = writeData { searchUsage.replacePricing(rules, expected, catalog = true) }
+    private val searchSettings by lazy { WebSearchSettings(db, searchResolver, credentials, WebSearchService(searchUsage)) }
+    suspend fun loadSearchSettings(assistantId: String? = null) = writeData { searchSettings.load(assistantId) }
+    suspend fun saveSearchSettings(expected: SearchSettingsSnapshot, edit: SearchSettingsEdit, assistantId: String? = null) =
+        writeData { searchSettings.save(assistantId, expected, edit) }
+    suspend fun querySearchAccount(expected: SearchSettingsSnapshot, assistantId: String? = null): WebSearchAccountStatus {
+        val session = writeData { searchSettings.account(assistantId, expected) }
+        val status = session.fetch()
+        writeData { searchSettings.verifyAccount(assistantId, expected) }
+        return status
+    }
+
     suspend fun getWebSearchConfiguration(assistantId: String? = null): WebSearchConfigurationSnapshot {
         onProcessStart(); return dataGate.write { searchResolver.get(assistantId) }
     }
@@ -399,6 +495,22 @@ class SimpleTavernCore private constructor(
         val prepared = dataGate.write { searchResolver.prepareStatus(assistantId, fetchAccounts) }
         return prepared.resolve()
     }
+    /** Local configuration only. This never starts generation, OAuth refresh, a search or an account lookup. */
+    suspend fun previewWebSearch(chatId: String, characterId: String? = null,
+                                 options: WebSearchOptions = WebSearchOptions(enabled = true)): WebSearchPreview = writeData {
+        searchResolver.preview(getChat(chatId), characterId, options, providers)
+    }
+
+    /** Call before non-reversible edits such as trimming a branch. Generation also checks each actual speaker. */
+    suspend fun validateWebSearch(chatId: String, options: WebSearchOptions) {
+        writeData {
+            val chat = getChat(chatId)
+            val speakers = options.confirmedRoutes?.takeIf { options.enabled }?.keys?.map { it.ifEmpty { null } }
+                ?: if (chat.isGroup) chat.memberIds else listOf(null)
+            searchResolver.validateRoutes(chat, null, speakers, options, providers)
+        }
+    }
+
     /** Caller-owned explicit search; generation searches instead run under their existing task host. */
     suspend fun webSearch(query: String, assistantId: String? = null): WebSearchResult {
         onProcessStart()
@@ -521,17 +633,92 @@ class SimpleTavernCore private constructor(
     }
     suspend fun saveAssistant(cfg: AssistantConfig) = writeData { content.saveAssistant(cfg) }
     suspend fun listPresets() = content.listPresets()
-    suspend fun savePreset(p: ModelPreset) = writeData {
-        val config = NativeJsonInput.parse(p.configJson) as? JsonObject ?: throw StError.Validation("model preset must be an object")
-        val provider = (config["providerId"] as? JsonPrimitive)?.contentOrNull
-        val previous = content.getPreset(p.id)
-        val previousProvider = previous?.configJson?.let { (NativeJsonInput.parse(it) as? JsonObject)?.get("providerId") }
-        if (previous != null && previousProvider != config["providerId"]) providerOAuth.logout(p.id)
-        val selected = if (previous == null && "webSearchSource" !in config &&
-            provider in setOf("deepseek", "anthropic", "openai", "openai-chatgpt", "xai-oauth"))
-            p.copy(configJson = JsonObject(config + ("webSearchSource" to JsonPrimitive("native"))).toString()) else p
-        content.savePreset(selected)
+    private val localConnection = DefaultConnectionService(content, credentials, usageLedger)
+
+    suspend fun defaultConnection(): DefaultConnection {
+        onProcessStart()
+        return localConnection.read()
     }
+    suspend fun saveDefaultConnection(expected: DefaultConnection, edit: DefaultConnectionEdit): DefaultConnection =
+        writeData { localConnection.save(expected, edit) }
+    suspend fun removeDefaultConnection(expected: DefaultConnection): DefaultConnection =
+        writeData { localConnection.save(expected, null) }
+    suspend fun testDefaultConnection(expected: DefaultConnection, edit: DefaultConnectionEdit): ConnectionTestResult =
+        writeData { localConnection.test(expected, edit) }
+
+    suspend fun savePreset(p: ModelPreset, expectedUpdatedAt: String? = null) =
+        persistPreset(p, expectedUpdatedAt, null)
+
+    /** Rotate into a new slot. A concurrently changed or imported preset keeps its own credential. */
+    suspend fun savePresetWithCredential(p: ModelPreset, expectedUpdatedAt: String?, secret: String) =
+        persistPreset(p, expectedUpdatedAt, secret.trim())
+
+    private suspend fun persistPreset(p: ModelPreset, expectedUpdatedAt: String?, key: String?) = writeData {
+        val raw = NativeJsonInput.parse(p.configJson) as? JsonObject ?: throw StError.Validation("模型预设格式无效")
+        val provider = (raw["providerId"] as? JsonPrimitive)?.contentOrNull
+        if (!key.isNullOrBlank()) {
+            com.simpletavern.core.llm.ProviderHttpOptions.validateSecret(key)
+            if (p.name.contains(key) || p.id.contains(key) || raw.toString().contains(key))
+                throw StError.Validation("请勿将密钥放入名称、地址或请求头")
+        }
+        withContext(NonCancellable + Dispatchers.IO) {
+            var staged: String? = null
+            val providerChanged = try {
+                content.transaction {
+                    val previous = content.getPreset(p.id)
+                    if ((expectedUpdatedAt != null || key != null) && previous?.updatedAt != expectedUpdatedAt)
+                        throw StError.Conflict("预设已变化，请重新打开后再保存")
+                    val old = previous?.configJson?.let { NativeJsonInput.parse(it) as? JsonObject }
+                    val config = if (key == null) raw else {
+                        val slot = if (previous == null && p.id != "default" && p.id.length in 1..1024 &&
+                            !p.id.startsWith(CredentialStore.OAUTH_PREFIX) && !p.id.startsWith(CredentialStore.AWS_PREFIX) &&
+                            !credentials.hasSecret(p.id)) p.id else "local-preset:" + UUID.randomUUID()
+                        if (key.isNotBlank()) {
+                            staged = slot
+                            credentials.putSecret(slot, key)
+                        }
+                        JsonObject(raw + ("credentialId" to JsonPrimitive(slot)))
+                    }
+                    val selected = if (previous == null && "webSearchSource" !in config &&
+                        provider in setOf("deepseek", "anthropic", "openai", "openai-chatgpt", "xai-oauth"))
+                        JsonObject(config + ("webSearchSource" to JsonPrimitive("native"))) else config
+                    content.savePreset(if (selected === raw) p else p.copy(configJson = selected.toString()))
+                    // Older imports can identify Codex or Copilot solely by their official endpoint.
+                    // Changing away from one of those must detach its login even if both IDs are absent.
+                    previous != null && (old?.get("providerId") != config["providerId"] || old != null && (
+                        ProviderConnectionSettings.isCopilot(old) != ProviderConnectionSettings.isCopilot(config) ||
+                        ProviderConnectionSettings.isCodex(old) != ProviderConnectionSettings.isCodex(config)
+                    ))
+                }
+            } catch (error: Throwable) {
+                staged?.let { credentials.remove(it) }
+                throw error
+            }
+            // OAuth refresh can read Room while holding its own lock. Log out only after commit.
+            if (providerChanged) providerOAuth.logout(p.id)
+        }
+    }
+
+    /** Only update the chosen model and effort. Leave newer context, member and memory edits intact. */
+    suspend fun selectSessionModel(chatId: String, presetId: String?, model: String?, effort: String?) = writeData {
+        chats.transaction {
+            val chat = getChat(chatId)
+            if (presetId != null && content.getPreset(presetId) == null) throw StError.NotFound("预设已移除")
+            if (presetId == null && chat.sourceNamespace != null) throw StError.Validation("导入会话需要明确选择预设")
+            fun read(raw: String?) = if (raw.isNullOrBlank()) JsonObject(emptyMap()) else
+                NativeJsonInput.parse(raw) as? JsonObject ?: throw StError.Validation("会话参数无效，已保留原设置")
+            val before = chat.overrides.paramsJson
+            val changed = chat.overrides.presetId != presetId ||
+                (read(before)["model"] as? JsonPrimitive)?.contentOrNull != model?.takeIf(String::isNotBlank)
+            val params = read(if (changed) withoutSessionFast(before) else before).toMutableMap()
+            if (model.isNullOrBlank()) params.remove("model") else params["model"] = JsonPrimitive(model)
+            params.remove("reasoningEffort")
+            if (effort == null) params.remove("reasoning_effort") else params["reasoning_effort"] = JsonPrimitive(effort)
+            chats.saveSession(chat.copy(overrides = chat.overrides.copy(presetId = presetId,
+                paramsJson = if (params.isEmpty()) null else JsonObject(params).toString())))
+        }
+    }
+
     suspend fun getPreset(id: String) = content.getPreset(id) ?: throw StError.NotFound(id)
     /** Explicitly sends one small model request and records its usage; cancellable, no automatic retry. */
     suspend fun testConnection(presetId: String): ConnectionTestResult = writeData { connectionTester.test(presetId) }
@@ -579,7 +766,102 @@ class SimpleTavernCore private constructor(
 
     suspend fun listChats() = chats.listSessions()
     suspend fun getChat(id: String) = chats.getSession(id) ?: throw StError.NotFound(id)
-    suspend fun saveChat(session: ChatSession) = writeData { chats.saveSession(session) }
+
+    /** No expected chat creates a group. A single chat is copied. A group is edited in place. */
+    suspend fun saveGroup(setup: GroupSetup, expected: ChatSession? = null): ChatSession =
+        writeData { conversation.saveGroup(setup, expected) }
+
+    suspend fun effectivePureAiMode(session: ChatSession): Boolean = contextBuilder.pureAiFor(session)
+
+    /** Change only the boundary. The earlier-message preference survives a temporary reset. */
+    suspend fun setContextBoundary(chatId: String, node: String?): ChatSession = writeData {
+        chats.transaction {
+            val current = getChat(chatId)
+            if (tasks.activeGeneration(chatId).isNotEmpty()) throw StError.Conflict("请在本轮回复结束后再改上下文起点")
+            if (node != null && chats.contextAnchorOrder(chatId, node) == null)
+                throw StError.Conflict("目标消息已经变化，请重新选择")
+            current.copy(overrides = current.overrides.copy(contextStartMessageId = node),
+                updatedAt = Instant.now().toString()).also { chats.saveSession(it) }
+        }
+    }
+
+    suspend fun sessionParameterPreview(chat: ChatSession): SessionParameterPreview =
+        withContext(Dispatchers.IO) { previewSessionParameters(chat, content, providers) }
+
+    suspend fun fastModeState(chatId: String): SessionFastMode = sessionFastMode(getChat(chatId), providers)
+    suspend fun setSessionFastMode(expected: SessionFastMode, choice: FastChoice): SessionFastMode =
+        writeData { saveSessionFastMode(expected, choice, providers, chats) }
+
+    /** Commit just the context editor's fields. Only a new cutoff needs a live, selected memory marker.
+     * Existing manual cutoffs follow their node even after a change of candidate. */
+    suspend fun saveSessionContext(
+        expected: ChatSession, prompt: String?, enabled: Boolean, mode: String, contextSize: Int?,
+        contextStartMessageId: String?, keepBefore: Int?,
+        generation: SessionGenerationSettings? = null,
+    ): ChatSession = writeData {
+        chats.transaction {
+            val chat = getChat(expected.id)
+            val current = chat.overrides
+            val before = expected.overrides
+            fun params(raw: String?) = if (raw.isNullOrBlank()) JsonObject(emptyMap()) else
+                Jsonx.decodeOrNull<JsonObject>(raw) ?: throw StError.Validation("会话模型参数格式无效，请先检查参数。")
+            fun size(p: JsonObject) = p["context_size"] ?: p["contextSize"]
+            val latest = params(current.paramsJson)
+            if (current.prompt != before.prompt || current.sessionSystemPromptEnabled != before.sessionSystemPromptEnabled ||
+                current.sessionSystemPromptMode != before.sessionSystemPromptMode ||
+                current.contextStartMessageId != before.contextStartMessageId ||
+                current.contextStartKeepBeforeMessages != before.contextStartKeepBeforeMessages ||
+                size(latest) != size(params(before.paramsJson)))
+                throw StError.Conflict("系统提示或上下文设置已变化，请重新载入后核对。")
+            if (mode !in setOf("append", "override_global", "override") || (contextSize ?: 0) < 0 || (keepBefore ?: 0) < 0)
+                throw StError.Validation("请检查提示模式、上下文总长和向前保留条数。")
+            if (contextStartMessageId != null && contextStartMessageId != before.contextStartMessageId) {
+                val marker = memoryStore.getMemory(chat.id)?.anchorMessageId ?: current.lastAutoMemorySummaryAfterMessageId
+                if (marker != contextStartMessageId || current.scenarioId != before.scenarioId)
+                    throw StError.Conflict("情景或记忆位置已变化，请重新载入后核对。")
+                try {
+                    chats.selectedMessageOrder(chat.id, marker)
+                } catch (_: StError.Conflict) {
+                    throw StError.Conflict("记忆对应的消息已删除或切换了版本，请重新核对记忆。")
+                }
+            }
+            val (updated, messageLimit) = if (generation == null) latest to current.contextMessageLimit
+            else mergeSessionParameters(params(before.paramsJson), latest, before.contextMessageLimit,
+                current.contextMessageLimit, generation)
+            val oldSize = size(latest)
+            val result = if (oldSize == contextSize?.let { JsonPrimitive(it) } || oldSize == JsonNull && contextSize == 0)
+                updated else {
+                val merged = updated.toMutableMap()
+                merged.remove("contextSize")
+                if (contextSize == null) merged.remove("context_size") else merged["context_size"] = JsonPrimitive(contextSize)
+                JsonObject(merged)
+            }
+            val paramsJson = if (result == latest) current.paramsJson else result.takeIf { it.isNotEmpty() }?.toString()
+            chat.copy(overrides = current.copy(
+                prompt = prompt, sessionSystemPromptEnabled = enabled, sessionSystemPromptMode = mode,
+                paramsJson = paramsJson, contextMessageLimit = messageLimit,
+                contextStartMessageId = contextStartMessageId, contextStartKeepBeforeMessages = keepBefore,
+            )).also { chats.saveSession(it) }
+        }
+    }
+
+    suspend fun saveChat(session: ChatSession) = writeData {
+        chats.transaction {
+            val existing = chats.getSession(session.id)
+            if (existing?.overrides?.scenarioId != session.overrides.scenarioId ||
+                (session.overrides.scenarioId != null && existing?.characterId != session.characterId))
+                throw StError.Conflict("会话情景已变化，请重新打开后再保存。")
+            chats.saveSession(session)
+        }
+    }
+    suspend fun renameChat(id: String, expectedTitle: String, title: String): ChatSession = writeData {
+        chats.transaction {
+            val current = getChat(id)
+            if (current.title != expectedTitle) throw StError.Conflict("会话名称已变化，请重新打开设置")
+            if (title.isBlank()) throw StError.Conflict("请填写会话名称")
+            current.copy(title = title.trim(), updatedAt = Instant.now().toString()).also { chats.saveSession(it) }
+        }
+    }
     suspend fun deleteChat(id: String) = writeData { chats.deleteSession(id) }
     /**
      * A new session takes on the character's last played session: its scenario (feature Me07), and its model and
@@ -590,15 +872,18 @@ class SimpleTavernCore private constructor(
         firstMessageCharacterId: String? = null, useOpeningMessage: Boolean = !isGroup || firstMessageCharacterId != null,
         pureAiMode: Boolean? = null, groupMvuPreset: String = "off", groupMvuPresetCharacterId: String? = null): ChatSession =
         writeData {
-            val last = chats.listSessions().filter { it.characterId == characterId && it.isGroup == isGroup }.maxByOrNull { it.updatedAt }
-            val created = conversation.createChat(characterId, title, isGroup, memberIds, sandboxId, openingMessageIndex, userPersonaId,
-                useDefaultPersona, firstMessageCharacterId, useOpeningMessage, pureAiMode, groupMvuPreset, groupMvuPresetCharacterId)
+            // Sharing a lead character is not consent to share another group's story or model.
+            val last = if (isGroup) null else chats.listSessions().filter { it.characterId == characterId && !it.isGroup }.maxByOrNull { it.updatedAt }
             val scenario = last?.overrides?.scenarioId?.takeIf { memoryStore.getScenario(it)?.characterId == characterId }
             val preset = last?.overrides?.presetId?.takeIf { content.getPreset(it) != null }
+            val params = if (preset == null) null else try { withoutSessionFast(last.overrides.paramsJson) }
+                catch (_: StError.Validation) { null } // Keep an unreadable legacy override on its original session.
+            val created = conversation.createChat(characterId, title, isGroup, memberIds, sandboxId, openingMessageIndex, userPersonaId,
+                useDefaultPersona, firstMessageCharacterId, useOpeningMessage, pureAiMode, groupMvuPreset, groupMvuPresetCharacterId)
             if (scenario == null && preset == null) created else chats.transaction {
                 val current = chats.getSession(created.id) ?: throw StError.NotFound(created.id)
                 current.copy(overrides = if (preset == null) current.overrides.copy(scenarioId = scenario) else current.overrides.copy(
-                    scenarioId = scenario, presetId = preset, paramsJson = last.overrides.paramsJson)).also { chats.saveSession(it) }
+                    scenarioId = scenario, presetId = preset, paramsJson = params)).also { chats.saveSession(it) }
             }
         }
 
@@ -624,17 +909,65 @@ class SimpleTavernCore private constructor(
     }
     suspend fun deleteScenario(id: String) = writeData { memoryStore.deleteScenario(id) }
     /** Mounts [scenarioId] on a session, or none; the session then reads and adds to that scenario's memory. */
-    suspend fun mountScenario(chatId: String, scenarioId: String?): ChatSession = writeData {
+    suspend fun mountScenario(chatId: String, scenarioId: String?): ChatSession =
+        writeData { memoryStore.mountScenario(chatId, scenarioId) }
+
+    suspend fun createAndMountScenario(chatId: String, name: String): ChatSession = writeData {
         chats.transaction {
-            val session = getChat(chatId)
-            if (scenarioId != null && getScenario(scenarioId).characterId != session.characterId)
-                throw StError.Validation("a scenario belongs to one character")
-            session.copy(overrides = session.overrides.copy(scenarioId = scenarioId), updatedAt = Instant.now().toString())
-                .also { chats.saveSession(it) }
+            val chat = getChat(chatId)
+            val at = Instant.now().toString()
+            val story = Scenario(UUID.randomUUID().toString(), chat.characterId,
+                name.trim().ifEmpty { chat.title.ifBlank { "新情景" } }, "", 0, at, at)
+            memoryStore.putScenario(story)
+            memoryStore.mountScenario(chatId, story.id)
         }
     }
 
+    /** A disabled policy never remembers consent to silent network requests. */
+    suspend fun setAutoMemorySummary(chatId: String, everyN: Int?, silent: Boolean): ChatSession = writeData {
+        if (everyN != null && everyN <= 0) throw StError.Validation("总结间隔必须为正整数。")
+        chats.transaction {
+            val chat = getChat(chatId)
+            val current = chat.overrides
+            val automatic = everyN != null && silent
+            if (current.autoMemorySummaryEveryN == everyN && current.autoMemorySummarySilent == automatic)
+                return@transaction chat
+            if (db.tasks().activeSummariesForChat(chatId).isNotEmpty())
+                throw StError.Conflict("请先处理或停止当前会话的记忆总结。")
+            chat.copy(overrides = current.copy(autoMemorySummaryEveryN = everyN,
+                autoMemorySummarySilent = automatic, autoMemorySummaryNextAskTier = 1),
+                updatedAt = Instant.now().toString()).also { chats.saveSession(it) }
+        }
+    }
+
+    suspend fun readScenarioState(chatId: String): ScenarioState = chats.transaction {
+        val chat = getChat(chatId)
+        val stories = listScenarios(chat.characterId)
+        val story = stories.firstOrNull { it.id == chat.overrides.scenarioId }
+        val sharing = if (story == null) 0 else chats.listSessions().count { it.overrides.scenarioId == story.id }
+        val job = db.tasks().activeSummariesForChat(chatId).firstOrNull()?.let { memoryStore.getSummaryJob(it.id) }
+        ScenarioState(chat, story, stories, sharing, memoryStore.getMemory(chatId), job)
+    }
+
+    suspend fun editScenarioMemory(chatId: String, content: String, expectedVersion: Long, expectedScenarioId: String?) =
+        writeData {
+            chats.transaction {
+                if (getChat(chatId).overrides.scenarioId != expectedScenarioId)
+                    throw StError.Conflict("会话已切换情景，请核对记忆后再保存。")
+                memory.edit(chatId, content, expectedVersion)
+            }
+        }
+
     // ---- prompt injections (X15) and character settings (X11, X14) ----
+    suspend fun saveQuickMessage(q: QuickMessage, expected: QuickMessage?) =
+        writeData { content.saveQuickMessage(q, expected) }
+    suspend fun deleteQuickMessage(id: String, expected: QuickMessage) =
+        writeData { content.deleteQuickMessage(id, expected) }
+    suspend fun savePromptInjection(p: PromptInjection, expected: PromptInjection?) =
+        writeData { content.savePromptInjection(p, expected) }
+    suspend fun deletePromptInjection(id: String, expected: PromptInjection) =
+        writeData { content.deletePromptInjection(id, expected) }
+
     suspend fun listQuickMessages(): List<QuickMessage> = content.listQuickMessages()
     suspend fun saveQuickMessage(q: QuickMessage) = writeData { content.saveQuickMessage(q) }
     suspend fun deleteQuickMessage(id: String) = writeData { content.deleteQuickMessage(id) }
@@ -668,6 +1001,8 @@ class SimpleTavernCore private constructor(
     // ---- messages ----
     /** Oldest first: [offset] counts from the first message (observeMessages runs newest first). */
     suspend fun pageMessages(chatId: String, limit: Int, offset: Int) = chats.pageMessages(chatId, limit, offset)
+    suspend fun foldedMessageOrdersBefore(chatId: String, before: Long, hasCalls: (String?) -> Boolean) =
+        chats.foldedMessageOrdersBefore(chatId, before, hasCalls)
     suspend fun getMessageNode(nodeId: String): MessageNode = chats.getMessageNode(nodeId) ?: throw StError.NotFound("node $nodeId")
     suspend fun getMessageNodeForCandidate(candidateId: String): MessageNode = chats.transaction {
         val nodeId = chats.nodeIdForCandidate(candidateId) ?: throw StError.NotFound("candidate $candidateId")
@@ -675,6 +1010,37 @@ class SimpleTavernCore private constructor(
     }
     suspend fun messageCount(chatId: String) = chats.messageCount(chatId)
     /** Append a manual message without starting a model or tool task. */
+    suspend fun setPureAiMode(expected: ChatSession, enabled: Boolean): ChatSession = writeData {
+        chats.transaction {
+            val current = getChat(expected.id)
+            if (current.isGroup || current.overrides.assistant != null ||
+                current.overrides.pureAiMode != expected.overrides.pureAiMode)
+                throw StError.Conflict("会话模式已变化，请重新打开设置")
+            if (tasks.activeGeneration(current.id).isNotEmpty()) throw StError.Conflict("请在回复结束后切换模式")
+            current.copy(overrides = current.overrides.copy(pureAiMode = enabled)).also { chats.saveSession(it) }
+        }
+    }
+
+    /** Manual input never requests a reply. Resolve and freeze the speaker inside the write. */
+    suspend fun appendManualMessage(chatId: String, role: ChatRole, text: String, memberId: String?): MessageNode = writeData {
+        chats.transaction {
+            val chat = getChat(chatId)
+            if (tasks.activeGeneration(chatId).isNotEmpty()) throw StError.Conflict("正在生成回复，请稍后再追加")
+            if (text.isBlank() || role !in setOf(ChatRole.user, ChatRole.assistant, ChatRole.system))
+                throw StError.Validation("请选择发言方并填写内容")
+            val speaker = if (role != ChatRole.assistant) null else {
+                val id = if (!chat.isGroup) chat.characterId else memberId?.takeIf { it in chat.memberIds }
+                    ?: throw StError.Conflict("请选择仍在群聊中的成员")
+                getCharacter(id)
+            }
+            val persona = if (role == ChatRole.user) contextBuilder.userPersonaFor(chat) else null
+            chats.appendNode(chatId, MessageCandidate(UUID.randomUUID().toString(), role, text,
+                characterId = speaker?.id, senderPersonaId = persona?.id,
+                senderName = speaker?.name ?: persona?.name ?: "用户".takeIf { role == ChatRole.user },
+                senderAvatar = speaker?.avatarRelativePath ?: persona?.avatarRelativePath, createdAt = Instant.now().toString()))
+        }
+    }
+
     suspend fun appendMessage(chatId: String, candidate: MessageCandidate, parentNodeId: String? = null): MessageNode = writeData {
         val session = chats.getSession(chatId) ?: throw StError.NotFound("chat $chatId")
         val message = if (candidate.role == ChatRole.user && candidate.senderPersonaId == null &&
@@ -692,6 +1058,74 @@ class SimpleTavernCore private constructor(
     suspend fun editSelected(nodeId: String, edited: MessageCandidate): MessageNode = writeData {
         val selected = chats.getMessageNode(nodeId)?.selected ?: throw StError.NotFound("selected candidate")
         chats.editSelected(nodeId, managedMessageMedia(edited, selected))
+    }
+
+    data class MessageSpeaker(val id: String?, val name: String, val avatar: String?)
+    data class MessageDetails(
+        val selected: MessageCandidate, val index: Int, val count: Int, val roleLock: String?,
+        val character: MessageSpeaker?, val user: MessageSpeaker,
+    )
+
+    /** Read just this version and its immediate context. Tool requests and their answers form one turn. */
+    suspend fun messageDetails(chatId: String, nodeId: String, candidateId: String): MessageDetails = chats.transaction {
+        val node = getMessageNode(nodeId)
+        val selected = node.selected?.takeIf { node.chatId == chatId && it.id == candidateId }
+            ?: throw StError.Conflict("当前版本已变化，请重新打开消息")
+        if (selected.role == ChatRole.tool || selected.role == ChatRole.reasoning)
+            throw StError.Validation("这条记录属于工具或思考过程，无法单独编辑")
+        val chat = getChat(chatId)
+        val previous = chats.selectedWindow(chatId, node.orderIndex - 1, 1).firstOrNull()?.candidate
+        fun MessageCandidate.hasCalls() = toolCallsJson?.trim()?.let { it != "" && it != "[]" && it != "null" } == true
+        val roleLock = when {
+            selected.hasCalls() || !selected.toolCallId.isNullOrBlank() || !selected.toolRecordJson.isNullOrBlank() ||
+                previous?.role == ChatRole.tool || previous?.hasCalls() == true -> "工具轮次需保留原发言方，可以修改思考内容。"
+            chat.isGroup -> "群聊保留原发言成员，可以修改思考内容。"
+            else -> null
+        }
+        val persona = contextBuilder.userPersonaFor(chat)
+        val characterId = if (selected.role == ChatRole.assistant) selected.characterId ?: chat.characterId else chat.characterId
+        val character = content.getCharacter(characterId)
+        MessageDetails(
+            selected, node.selectedIndex, node.candidates.size, roleLock,
+            character?.let { MessageSpeaker(it.id, it.name, it.avatarRelativePath) },
+            MessageSpeaker(persona?.id, persona?.name?.takeIf { it.isNotBlank() } ?: "用户", persona?.avatarRelativePath),
+        )
+    }
+
+    /** Patch only the selected version. Recheck the snapshot, generation and authorship in one transaction. */
+    suspend fun editMessageDetails(
+        chatId: String, nodeId: String, expected: MessageDetails, role: ChatRole, reasoning: String,
+    ): MessageNode = writeData {
+        chats.transaction {
+            if (tasks.activeGeneration(chatId).isNotEmpty()) throw StError.Conflict("请在本轮回复结束后再保存")
+            val details = messageDetails(chatId, nodeId, expected.selected.id)
+            val selected = details.selected
+            if (selected != expected.selected) throw StError.Conflict("消息已变化，请重新打开后再编辑")
+            val author = if (role == selected.role) selected else {
+                details.roleLock?.let { throw StError.Conflict(it) }
+                val changed = "发言方资料已变化，请重新打开消息"
+                when (role) {
+                    ChatRole.user -> {
+                        val user = details.user
+                        if (user != expected.user) throw StError.Conflict(changed)
+                        selected.copy(role = role, characterId = null, senderPersonaId = user.id,
+                            senderName = user.name, senderAvatar = user.avatar)
+                    }
+                    ChatRole.assistant -> {
+                        val character = details.character ?: throw StError.Conflict("当前角色已不可用")
+                        if (character != expected.character) throw StError.Conflict(changed)
+                        selected.copy(role = role, characterId = character.id, senderPersonaId = null,
+                            senderName = character.name, senderAvatar = character.avatar)
+                    }
+                    ChatRole.system -> selected.copy(role = role, characterId = null, senderPersonaId = null,
+                        senderName = null, senderAvatar = null)
+                    else -> throw StError.Validation("请选择系统、角色或用户")
+                }
+            }
+            val thought = if (reasoning == selected.reasoningContent.orEmpty()) selected.reasoningContent
+                else reasoning.takeUnless { it.isEmpty() }
+            chats.editSelected(nodeId, author.copy(reasoningContent = thought))
+        }
     }
     suspend fun truncateMessagesAfter(nodeId: String): Long = writeData { chats.truncateMessagesAfter(nodeId) }
     suspend fun editSelectedAndTruncate(nodeId: String, content: String): MessageNode = writeData { chats.editSelectedAndTruncate(nodeId, content) }
@@ -724,6 +1158,19 @@ class SimpleTavernCore private constructor(
         onProcessStart()
         return dataGate.write { conversation.fork(sourceChatId, forkAtMessageId, newTitle) }
     }
+    suspend fun previewHistoryCompression(chatId: String, keepRecent: Int): HistoryCompressionPlan =
+        writeData { memory.previewCompression(chatId, keepRecent) }
+
+    suspend fun startHistoryCompression(plan: HistoryCompressionPlan): MemorySummaryJob =
+        writeData { memory.startCompression(plan) }
+
+    suspend fun latestHistoryCompression(chatId: String): HistoryCompressionDraft? =
+        writeData { memory.latestCompression(chatId) }
+
+    suspend fun applyHistoryCompression(draft: HistoryCompressionDraft, text: String, createBranch: Boolean = true,
+                                        title: String? = null): ChatSession =
+        writeData { conversation.applyCompression(draft, text, createBranch, title) }
+
     suspend fun branchChat(sourceChatId: String, newTitle: String? = null): ChatSession {
         onProcessStart()
         return dataGate.write { conversation.branch(sourceChatId, newTitle) }
@@ -742,6 +1189,20 @@ class SimpleTavernCore private constructor(
 
     /** Read a managed attachment through the existing bounded reader; no path or remote handle. */
     suspend fun getChatAttachmentContent(attachmentId: String): ContextMedia = writeData { chatAttachments.read(attachmentId) }
+
+    /** Resolve one managed image by id for sampled decoding without materialising a Base64 copy. */
+    suspend fun chatAttachmentPreviewFile(id: String): File = writeData {
+        val ref = chatAttachments.references(listOf(id)).single()
+        if (AttachmentMimeTypes.normalize(ref.mimeType) !in AttachmentMimeTypes.images)
+            throw StError.Unsupported("此附件不支持图片预览。")
+        withContext(Dispatchers.IO) {
+            val file = chatAttachments.copySource(id)
+            val info = file.fileAttributesNoFollow()
+            if (!info.isRegularFile || info.size() !in 1..MessageAttachmentReader.MAX_UPLOAD_FILE_BYTES)
+                throw StError.Validation("图片文件为空、不可用或过大。")
+            file
+        }
+    }
 
     /** Copy a user-selected file into managed storage; never mount or retain its source handle. */
     suspend fun importChatAttachment(chatId: String, source: File, filename: String = source.name,
@@ -770,18 +1231,47 @@ class SimpleTavernCore private constructor(
             attachments = chatAttachments.references(attachmentIds)) }
     }
 
+    /** A pending send belongs to the worker until it appends the user message or terminates. */
+    suspend fun openChatDraft(chatId: String): DraftSession {
+        val store = ChatDraftStore(db)
+        while (true) {
+            writeData { store.open(chatId) }?.let { return it }
+            kotlinx.coroutines.delay(80)
+        }
+    }
+
+    fun observeDraftChatIds(): Flow<List<String>> = flow {
+        onProcessStart()
+        emitAll(db.imports().activeDraftIds(ChatDraftStore.NAMESPACE))
+    }
+
+    // Keep the library's Room query alive across brief pane changes and join it on core shutdown.
+    // Direct callers of observeDraftChatIds().first() still read the latest transaction.
+    val draftIndicators: StateFlow<Set<String>> by lazy {
+        observeDraftChatIds().map { it.toSet() }.catch { emit(emptySet()) }
+            .stateIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 2_000, replayExpirationMillis = 0), emptySet())
+    }
+
+    suspend fun chatDraftDelivered(session: DraftSession, token: String): Boolean? =
+        writeData { ChatDraftStore(db).delivered(session, token) }
+
+    suspend fun saveChatDraft(session: DraftSession, revision: Long, value: ChatDraft) =
+        writeData { ChatDraftStore(db).save(session, revision, value) }
+
     suspend fun startGeneration(chatId: String, userText: String?, interjectCharacterId: String? = null,
-                                webSearch: WebSearchOptions = WebSearchOptions(), attachmentIds: List<String> = emptyList()): TaskSnapshot {
+                                webSearch: WebSearchOptions = WebSearchOptions(), attachmentIds: List<String> = emptyList(),
+                                draftToken: String? = null): TaskSnapshot {
         onProcessStart()
         return dataGate.write { conversation.startGeneration(chatId, userText, interjectCharacterId = interjectCharacterId, webSearch = webSearch,
-            attachments = chatAttachments.references(attachmentIds)) }
+            attachments = chatAttachments.references(attachmentIds), draftToken = draftToken) }
     }
 
     suspend fun startGroupGeneration(chatId: String, userText: String?, options: GroupGenerationOptions = GroupGenerationOptions(),
-                                     webSearch: WebSearchOptions = WebSearchOptions(), attachmentIds: List<String> = emptyList()): TaskSnapshot {
+                                     webSearch: WebSearchOptions = WebSearchOptions(), attachmentIds: List<String> = emptyList(),
+                                draftToken: String? = null): TaskSnapshot {
         onProcessStart()
         return dataGate.write { conversation.startGeneration(chatId, userText, groupOptions = options, webSearch = webSearch,
-            attachments = chatAttachments.references(attachmentIds)) }
+            attachments = chatAttachments.references(attachmentIds), draftToken = draftToken) }
     }
 
     suspend fun startRegeneration(chatId: String, nodeId: String, webSearch: WebSearchOptions = WebSearchOptions()): TaskSnapshot =
@@ -803,6 +1293,13 @@ class SimpleTavernCore private constructor(
         onProcessStart()
         return conversation.groupProgress(taskId)
     }
+
+    suspend fun pauseGroupGeneration(taskId: String): GroupGenerationProgress =
+        writeData { conversation.setGroupPaused(taskId, true) }
+
+    /** Continue the original schedule without appending another user message or sampling again. */
+    suspend fun resumeGroupGeneration(taskId: String): GroupGenerationProgress =
+        writeData { conversation.setGroupPaused(taskId, false) }
 
     suspend fun previewProvider(chatId: String, characterId: String? = null): ProviderSelection {
         val session = getChat(chatId)
@@ -896,6 +1393,35 @@ class SimpleTavernCore private constructor(
     }
     suspend fun setGoogleVertexServiceAccount(presetId: String, serviceAccountJson: String): ProviderOAuthStatus {
         onProcessStart(); return providerOAuth.setVertexServiceAccount(presetId, serviceAccountJson)
+    }
+
+    suspend fun inspectGeminiCaches(chatId: String, characterId: String? = null): GeminiCacheInspection {
+        onProcessStart()
+        return geminiCacheTasks.sessionView(chatId, characterId)
+    }
+
+    /** Same context and local schemas as a generation. No MCP discovery, uploads or credential refresh. */
+    internal suspend fun cachePrefixInputs(session: ChatSession, member: String?, provider: ProviderConfig): Pair<List<ContextMessage>, JsonArray> {
+        val assistant = assistants.prepare(session, provider, offline = true)
+        val tools = if (assistant == null) sourceTools(session, member, true) else assistant.tools
+        try {
+            val definitions = tools?.definitions ?: JsonArray(emptyList())
+            val messages = assistant?.messages ?: contextBuilder.build(session, member,
+                outputTokens = com.simpletavern.core.memory.ContextTokens.output(provider),
+                toolsJson = definitions.takeIf { it.isNotEmpty() }?.toString()).messages
+            return messages to definitions
+        } finally {
+            withContext(NonCancellable) { tools?.close() }
+        }
+    }
+
+    /** Local preview only. It does not request a token or issue a provider call. */
+    suspend fun previewGeminiCacheCreate(chatId: String, characterId: String? = null,
+        historyTail: Boolean = false, ttlSeconds: Long = 3600): GeminiCachePrefixPreview =
+        geminiCacheTasks.preview(this, chatId, characterId, historyTail, ttlSeconds)
+
+    suspend fun startGeminiCacheCreate(preview: GeminiCachePrefixPreview): TaskSnapshot {
+        onProcessStart(); return geminiCacheTasks.create(this, preview)
     }
 
     /** Explicit manual operation. Source-configured generation uses its own recorded child operation; startup/import never execute it. */
@@ -1025,8 +1551,32 @@ class SimpleTavernCore private constructor(
         val session = getChat(chatId)
         if (session.overrides.assistant != null) assistants.context(session) else contextBuilder.build(session, characterIdOverride)
     }
+    private val mvuPanel = MvuPanelService(db, chats, content, memoryStore, memory, providers)
+    fun observeMvuStrip(chatId: String): Flow<MvuStripSnapshot?> = mvuPanel.observeStrip(chatId)
+    fun observeMvuPanel(chatId: String): Flow<MvuPanelSnapshot?> = mvuPanel.observe(chatId)
+    fun observeMvuLogs(chatId: String, limit: Int = 100): Flow<List<MvuWorkLog>> = mvuPanel.logs(chatId, limit)
+    suspend fun loadMvuPanel(chatId: String): MvuPanelSnapshot = mvuPanel.load(chatId)
+    suspend fun saveMvuOverrides(expected: MvuPanelSnapshot, mode: String?, directive: String?): MvuPanelSnapshot =
+        writeData { mvuPanel.saveOverrides(expected, mode, directive) }
+    suspend fun saveMvuTables(expected: MvuPanelSnapshot, tables: List<StatusTableDef>): MvuPanelSnapshot =
+        writeData { mvuPanel.saveTables(expected, tables) }
+    suspend fun saveMvuProvider(expected: MvuPanelSnapshot, model: String?): MvuPanelSnapshot =
+        writeData { mvuPanel.saveProvider(expected, model) }
+    suspend fun startMvuOnly(expected: MvuPanelSnapshot): TaskSnapshot = writeData { mvuPanel.start(expected) }
+    suspend fun scanContentRegex(expected: MvuPanelSnapshot, rules: ContentRegexSnapshot): ContentRegexScan =
+        writeData { mvuPanel.scan(expected, rules) }
     suspend fun getMvu(chatId: String) = memory.getMvu(chatId)
     suspend fun saveMvu(state: MvuState, expectedVersion: Int?) = writeData { memory.saveMvu(state, expectedVersion) }
+    fun observeGraph(chatId: String): Flow<GraphSnapshot?> = mvuPanel.observeGraph(chatId)
+    fun observeGraphSummary(chatId: String): Flow<GraphSummary?> = mvuPanel.observeGraphSummary(chatId)
+    suspend fun loadGraph(chatId: String): GraphSnapshot = mvuPanel.loadGraph(chatId)
+    suspend fun saveGraphSettings(expected: GraphSnapshot, settings: GraphSettings): GraphSnapshot =
+        writeData { mvuPanel.saveGraphSettings(expected, settings) }
+    suspend fun saveGraph(expected: GraphSnapshot, graph: KnowledgeGraph): GraphSnapshot =
+        writeData { mvuPanel.saveGraph(expected, graph) }
+    suspend fun startGraphUpdate(expected: GraphSnapshot): TaskSnapshot = writeData { mvuPanel.startGraph(expected) }
+    suspend fun previewGraph(expected: GraphSnapshot, settings: GraphSettings): GraphPreview =
+        withContext(Dispatchers.Default) { mvuPanel.previewGraph(expected, settings, contextBuilder) }
     suspend fun getKg(chatId: String) = memory.getKg(chatId)
     suspend fun saveKg(kg: KnowledgeGraph, expectedVersion: Int?) = writeData { memory.saveKg(kg, expectedVersion) }
     suspend fun upsertKgEntity(chatId: String, entity: KgEntity, expectedVersion: Int?) = writeData { memory.upsertKgEntity(chatId, entity, expectedVersion) }
@@ -1073,6 +1623,18 @@ class SimpleTavernCore private constructor(
     }
 
     // ---- body rules & extraction queue (raw messages remain unchanged) ----
+    suspend fun loadContentRegex(scope: ContentRegexScope, id: String? = null): ContentRegexSnapshot =
+        memory.loadContentRegex(scope, id)
+    suspend fun saveContentRegex(expected: ContentRegexSnapshot, edit: ContentRegexEdit): ContentRegexSnapshot =
+        writeData { memory.saveContentRegex(expected, edit) }
+    suspend fun contentRegexProjector(chatId: String): ContentRegexProjector = memory.contentRegexProjector(chatId)
+    suspend fun validateContentRegexRule(rule: ContentRegexRule) = memory.validateContentRegexRule(rule)
+    suspend fun previewContentRegexEdit(expected: ContentRegexSnapshot, edit: ContentRegexEdit, text: String,
+        role: ChatRole = ChatRole.assistant, reasoning: Boolean = false, opening: Boolean = false): ContentRegexOutput =
+        memory.previewContentRegexEdit(expected, edit, text, role, reasoning, opening)
+    suspend fun previewContentRegexRule(rule: ContentRegexRule, text: String, role: ChatRole = ChatRole.assistant,
+        reasoning: Boolean = false, opening: Boolean = false): ContentRegexOutput =
+        memory.previewContentRegexRule(rule, text, role, reasoning, opening)
     suspend fun effectiveContentRegexRules(chatId: String) = memory.effectiveContentRegexRules(chatId)
     suspend fun sessionContentRegexRules(chatId: String) = memory.sessionContentRegexRules(chatId)
     suspend fun characterContentRegexRules(characterId: String) = memory.characterContentRegexRules(characterId)
@@ -1311,6 +1873,8 @@ class SimpleTavernCore private constructor(
     suspend fun getFileCopyProgress(taskId: String): FileCopyProgress { onProcessStart(); return copyTasks.progress(taskId) }
     fun observeFileCopyProgress() = copyTasks.observe()
     suspend fun sandboxListDir(sandboxId: String, path: String) = sandbox.listDir(sandboxId, path)
+    suspend fun listWorkspaceFiles(sandboxId: String, path: String): List<WorkspaceFileEntry> =
+        sandbox.workspaceEntries(sandboxId, path)
     suspend fun sandboxRead(sandboxId: String, path: String) = sandbox.readFile(sandboxId, path)
     suspend fun sandboxWrite(sandboxId: String, taskId: String, path: String, content: String) {
         onProcessStart()
@@ -1376,6 +1940,18 @@ class SimpleTavernCore private constructor(
     suspend fun getTask(id: String) = tasks.get(id) ?: throw StError.NotFound(id)
     suspend fun recentTasks(limit: Int = 100) = tasks.recent(limit)
     fun observeActiveTasks() = tasks.observeNonTerminal()
+
+    /** The schedule and its flags come from the same task row. Do not poll or rebuild it on navigation. */
+    fun observeGroupRounds(): Flow<Map<String, GroupGenerationProgress>> =
+        db.tasks().observeRunningOrPending().map { rows ->
+            buildMap {
+                for (row in rows) {
+                    if (row.kind != TaskKind.GROUP_GENERATION.name || row.chatId == null) continue
+                    val schedule = Jsonx.decodeOrNull<GroupGenerationProgress>(row.payloadJson) ?: continue
+                    if (schedule.taskId == row.id && schedule.chatId == row.chatId) put(schedule.chatId, schedule)
+                }
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
     fun observeForegroundHost() = taskHost.observeState()
     fun taskNotificationsEnabled() = taskHost.notificationsEnabled()
     suspend fun fileChangesForTask(taskId: String) = fileChanges.forTask(taskId)
@@ -1432,13 +2008,13 @@ class SimpleTavernCore private constructor(
             val providerResolver = ProviderResolver(contentRepo, credentialStore, providerOAuth)
             val geminiCachePrices = GeminiCachePriceStore(db)
             val geminiCacheTasks = GeminiCacheTaskService(chatRepo, providerResolver, taskStore, dataGate, scope, geminiCachePrices,
-                MessageAttachmentReader(attachmentStore, paths))
+                MessageAttachmentReader(attachmentStore, paths), credentials = credentialStore)
             val llm = LlmClient(prepareGeminiCache = geminiCacheTasks::prepareUse)
             val sandboxMgr = SandboxManager(paths, sandboxStore, fileChangeStore, taskStore, dataGate,
                 com.simpletavern.runtime.sandbox.SandboxRuntime(context))
             val tools = ToolRuntime(sandboxMgr, approvalStore, tasks = taskStore)
             val sandboxTasks = SandboxTaskService(taskStore, sandboxMgr, tools, chatRepo, fileChangeStore, scope)
-            val searchResolver = WebSearchResolver(db, credentialStore, WebSearchService(searchUsage))
+            val searchResolver = WebSearchResolver(db, credentialStore, WebSearchService(searchUsage), geminiCacheTasks::searchMode)
             val chatAttachments = ChatAttachmentService(attachmentStore, chatRepo, paths, context.applicationContext.contentResolver)
             val speech = SpeechResolver(db, credentialStore, SpeechService(speechUsage), SpeechPreprocessor(llm, usageStore, dataGate),
                 providerResolver::resolvePreprocessing) { id ->
@@ -1480,15 +2056,8 @@ class SimpleTavernCore private constructor(
             val assistants = AssistantService(contentRepo, chatRepo, memory, contextBuilder, providerResolver, dataGate, workspace, mcp, skills, context.applicationContext, deviceTools, assistantSpeech)
             val conversationReferences = AssistantConversationService(contentRepo, chatRepo)
             val characterTools = CharacterTools(contentRepo, chatRepo, dataGate, context.applicationContext, deviceTools, assistantSpeech)
-            val conversation = ConversationService(
-                chatRepo, contentRepo, memory, contextBuilder, llm, tools, taskStore, usageStore, scope,
-                resolveSearch = { chat, protocol, options -> dataGate.write { searchResolver.forGeneration(chat, protocol, options) } },
-                prepareAttachments = attachmentReader::prepare,
-                saveToolResult = chatAttachments::saveToolResult,
-                saveGeneratedMedia = chatAttachments::saveGeneratedMedia,
-                applyExplicitModes = { session, member, provider -> dataGate.write { providerResolver.applyExplicitModes(session, member, provider) } },
-                prepareAssistant = assistants::prepare,
-                prepareSourceTools = { session, member ->
+            val sourceTools: suspend (ChatSession, String?, Boolean) -> com.simpletavern.core.tools.AssistantToolSession? =
+                { session, member, offline ->
                     val actorId = member ?: session.characterId
                     val character = contentRepo.getCharacter(actorId)
                     // The tools a character turned on itself, on top of any an import brought along.
@@ -1501,7 +2070,7 @@ class SimpleTavernCore private constructor(
                         val referencesEnabled = conversationReferences.enabled(config)
                         val localTools = AssistantLocalTools(contentRepo, dataGate, config, context.applicationContext, deviceTools, assistantSpeech, session.id)
                         val skillTools = skills.tools(config, session.sandboxId)
-                        val remoteTools = mcp.prepare(config)
+                        val remoteTools = mcp.prepare(config, offline)
                         val categories = memoryTools?.categories.orEmpty() + localTools.categories + skillTools.categories + remoteTools.categories +
                             (if (referencesEnabled) conversationReferences.categories else emptyMap())
                         if (categories.isEmpty()) { remoteTools.close(); null } else com.simpletavern.core.tools.AssistantToolSession(
@@ -1525,7 +2094,21 @@ class SimpleTavernCore private constructor(
                         }
                     }
                     if (imported != null && own != null) imported + own else imported ?: own
+                }
+            val conversation = ConversationService(
+                chatRepo, contentRepo, memory, contextBuilder, llm, tools, taskStore, usageStore, scope,
+                resolveSearch = { chat, member, provider, options ->
+                    dataGate.write { searchResolver.forGeneration(chat, provider, options, member) }
                 },
+                validateSearch = { chat, provider, members, options ->
+                    searchResolver.validateRoutes(chat, provider, members, options, providerResolver)
+                },
+                prepareAttachments = attachmentReader::prepare,
+                saveToolResult = chatAttachments::saveToolResult,
+                saveGeneratedMedia = chatAttachments::saveGeneratedMedia,
+                applyExplicitModes = { session, member, provider -> dataGate.write { providerResolver.applyExplicitModes(session, member, provider) } },
+                prepareAssistant = { session, provider, throughOrder -> assistants.prepare(session, provider, throughOrder) },
+                prepareSourceTools = { session, member -> sourceTools(session, member, false) },
             ) { session, member -> providerResolver.resolve(session, member) }
             val importer = ImportService(paths, chatRepo, contentRepo, memoryStore, importStore, attachmentStore, dataGate)
             val sourceInputs = SourceArchiveInputs(paths, taskStore, dataGate, context.applicationContext.contentResolver, scope)
@@ -1535,7 +2118,7 @@ class SimpleTavernCore private constructor(
                 conversation, importer, sandboxMgr, tools, taskStore, approvalStore, fileChangeStore, scope,
                 taskHost, sandboxTasks, credentialStore, providerResolver, dataGate, nativeBackup, backupTasks, restoreTasks, importTasks, copyTasks, exportTasks, usageStore, searchResolver, searchUsage, speechUsage, speech, speechTasks, speechCache, geminiCacheTasks, geminiCachePrices, chatAttachments, assistants, providerOAuth, workspace, mcp, skills, deviceTools, speechPlayback, mcpPromptApplications,
                 AssistantSkillExporter(contentRepo, chatAttachments, dataGate, context.applicationContext.cacheDir, context.applicationContext.contentResolver),
-                voiceDesignTasks,
+                voiceDesignTasks, sourceTools,
             )
             core.initialization = scope.async(start = CoroutineStart.LAZY) {
                 withContext(Dispatchers.IO) { ModelCatalog.load(context.applicationContext.cacheDir) }

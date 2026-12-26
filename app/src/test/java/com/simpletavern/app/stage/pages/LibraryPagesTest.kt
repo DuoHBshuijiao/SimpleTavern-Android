@@ -1,13 +1,13 @@
 package com.simpletavern.app.stage.pages
 
 import android.app.Application
+import com.simpletavern.app.CoreDatabaseTest
 import android.os.Looper
-import com.simpletavern.app.stage.scene.CardPrint.Suit
+import com.simpletavern.app.stage.session.Suit
 import com.simpletavern.app.stage.session.CatalogPick
 import com.simpletavern.app.stage.session.ModelSettings
 import com.simpletavern.app.stage.session.StageCard
 import com.simpletavern.core.api.SimpleTavernCore
-import com.simpletavern.core.data.db.AppDatabase
 import com.simpletavern.core.model.CharacterCard
 import com.simpletavern.core.model.ChatOverrides
 import com.simpletavern.core.model.ModelPreset
@@ -33,16 +33,13 @@ import org.robolectric.annotation.Config
 /** What the M1b pages work out and write: world books per session, search hits, presets, memory. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], application = Application::class)
-class LibraryPagesTest {
+class LibraryPagesTest : CoreDatabaseTest() {
     private val app get() = RuntimeEnvironment.getApplication()
     private val at = "2026-11-03T00:00:00Z"
 
     @Before fun open() {
         FakeAndroidKeyStore.install()
         app.applicationInfo.nativeLibraryDir = app.filesDir.resolve("native").path
-        listOf(SimpleTavernCore::class.java, AppDatabase::class.java).forEach {
-            it.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
-        }
     }
 
     private fun <T> onCore(block: suspend (SimpleTavernCore) -> T): T {

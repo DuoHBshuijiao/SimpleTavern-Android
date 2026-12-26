@@ -51,7 +51,7 @@ object HttpLog {
 
     fun clear() = synchronized(entries) { entries.clear() }
 
-    private val sensitive = setOf("authorization", "x-api-key", "api-key", "x-goog-api-key", "proxy-authorization", "cookie")
+    private val sensitive = setOf("authorization", "x-api-key", "api-key", "x-goog-api-key", "proxy-authorization", "cookie", "chatgpt-account-id")
 
     internal fun start(p: ProviderConfig, taskId: String?, method: String, url: String, headers: Map<String, String>, body: String, model: String?): Long {
         val id = ids.incrementAndGet()

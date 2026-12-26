@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.simpletavern.core.api.ForegroundTaskHost
 import com.simpletavern.core.api.SimpleTavernCore
+import com.simpletavern.core.model.GroupGenerationProgress
 import com.simpletavern.core.model.TaskKind
 import com.simpletavern.core.model.TaskSnapshot
 import com.simpletavern.core.model.TaskStatus
@@ -56,6 +57,8 @@ class CoreForegroundService : Service() {
     private val notified = mutableMapOf<String, NotificationKey>()
     private data class NotificationKey(val kind: TaskKind, val status: TaskStatus, val phase: String? = null,
         val paused: Boolean? = null, val canPause: Boolean? = null, val segmentIndex: Int? = null, val media: Boolean = false)
+    private data class ActiveWork(val tasks: List<TaskSnapshot>, val pending: Set<String>,
+        val playback: SpeechPlaybackProgress?, val groups: Map<String, GroupGenerationProgress>)
 
     override fun onCreate() {
         super.onCreate()
@@ -120,13 +123,14 @@ class CoreForegroundService : Service() {
         observer = serviceScope.launch {
             try {
                 core.onProcessStart()
-                combine(core.observeActiveTasks(), core.taskHost.pendingRegistrations(), core.observeSpeechPlayback()) { tasks, pending, playback -> Triple(tasks, pending, playback) }
-                    .collect { (tasks, pending, playback) ->
+                combine(core.observeActiveTasks(), core.taskHost.pendingRegistrations(), core.observeSpeechPlayback(),
+                    core.observeGroupRounds()) { tasks, pending, playback, groups -> ActiveWork(tasks, pending, playback, groups) }
+                    .collect { (tasks, pending, playback, groups) ->
                         if (closing) return@collect
                         active = tasks
                         core.taskHost.registrationsObserved(tasks.map { it.id }.toSet())
-                        updateNotifications(tasks, playback)
-                        updateWakeLock(tasks, pending)
+                        updateNotifications(tasks, playback, groups)
+                        updateWakeLock(tasks, pending, groups)
                         idle?.cancel()
                         idle = null
                         if (tasks.isEmpty() && pending.isEmpty()) {
@@ -146,7 +150,13 @@ class CoreForegroundService : Service() {
         }
     }
 
-    private fun updateNotifications(tasks: List<TaskSnapshot>, playback: SpeechPlaybackProgress?) {
+    // Room can emit the two observations in either order. A previous round must never suppress a new worker.
+    private fun TaskSnapshot.groupState(groups: Map<String, GroupGenerationProgress>): GroupGenerationProgress? =
+        if (kind == TaskKind.GROUP_GENERATION && (status == TaskStatus.RUNNING || status == TaskStatus.QUEUED))
+            chatId?.let { groups[it] }?.takeIf { it.taskId == id } else null
+
+    private fun updateNotifications(tasks: List<TaskSnapshot>, playback: SpeechPlaybackProgress?,
+                                    groups: Map<String, GroupGenerationProgress>) {
         try { if (mediaEnabled) media.update(tasks.firstOrNull { it.kind == TaskKind.SPEECH_PLAYBACK }, playback) }
         catch (error: Exception) {
             mediaEnabled = false
@@ -168,7 +178,13 @@ class CoreForegroundService : Service() {
                     runCatching { media.close() }
                     null
                 } else null
-            val key = NotificationKey(task.kind, task.status, live?.phase, live?.playback?.paused,
+            val group = task.groupState(groups)
+            val groupStatus = when {
+                group?.paused == true -> "已暂停，可回到群聊继续"
+                group?.pauseRequested == true -> "当前成员发言结束后暂停"
+                else -> null
+            }
+            val key = NotificationKey(task.kind, task.status, groupStatus ?: live?.phase, live?.playback?.paused,
                 live?.playback?.canPause, live?.segmentIndex, mediaNotification != null)
             if (notified[task.id] == key) continue
             if (mediaNotification != null) {
@@ -181,9 +197,10 @@ class CoreForegroundService : Service() {
                 .putExtra(EXTRA_TASK_ID, task.id)
             // Extras do not distinguish PendingIntent identities; task-specific data does.
             val stop = PendingIntent.getService(this, 0, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            val builder = base().setContentTitle(taskTitle(task.kind)).setContentText(statusText(task.status))
+            val detail = groupStatus ?: statusText(task.status)
+            val builder = base().setContentTitle(taskTitle(task.kind)).setContentText(detail)
                 .setSubText("任务 ${task.id.take(8)}").setGroup(GROUP_KEY)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(statusText(task.status)))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
             if (task.status != TaskStatus.STOPPING) builder.addAction(0, "停止此任务", stop)
             manager.notify(task.id, TASK_NOTIFICATION_ID, builder.build())
             notified[task.id] = key
@@ -228,8 +245,10 @@ class CoreForegroundService : Service() {
         else -> "运行中"
     }
 
-    private fun updateWakeLock(tasks: List<TaskSnapshot>, pending: Set<String>) {
-        val executing = tasks.any { it.status in setOf(TaskStatus.RUNNING, TaskStatus.STOPPING) } || pending.any { it.startsWith("handoff:") }
+    private fun updateWakeLock(tasks: List<TaskSnapshot>, pending: Set<String>, groups: Map<String, GroupGenerationProgress>) {
+        val executing = tasks.any { it.status == TaskStatus.STOPPING ||
+            it.status == TaskStatus.RUNNING && it.groupState(groups)?.paused != true
+        } || pending.any { it.startsWith("handoff:") }
         if (!executing) { releaseWakeLock(); return }
         if (wakeRenewal != null) return
         wakeRenewal = serviceScope.launch {

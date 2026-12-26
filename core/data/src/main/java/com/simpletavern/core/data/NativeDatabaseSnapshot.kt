@@ -46,10 +46,18 @@ class NativeDatabaseSnapshot(private val db: AppDatabase) {
             file.outputStream().bufferedWriter(Charsets.UTF_8).use { output ->
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    val query = if (table == "tasks") "SELECT rowid FROM `$table` WHERE rowid>? AND id<>? ORDER BY rowid LIMIT 200"
-                        else if (table == "source_blobs" && !options.includeDatabase)
-                            "SELECT rowid FROM `$table` WHERE rowid>? AND namespace<>'tool-user-answers' ORDER BY rowid LIMIT 200"
-                        else "SELECT rowid FROM `$table` WHERE rowid>? ORDER BY rowid LIMIT 200"
+                    // Scope scenario text to the memory option, independently of other source data.
+                    val filter = when (table) {
+                        "tasks" -> if (options.includeMemory) " AND id<>?" else " AND id<>? AND kind<>'MEMORY_SUMMARY'"
+                        "source_blobs" -> buildString {
+                            append(" AND namespace<>'${ChatDraftStore.NAMESPACE}'")
+                            if (!options.includeDatabase) append(" AND namespace<>'tool-user-answers'")
+                            if (!options.includeMemory) append(" AND namespace NOT GLOB 'scenario:*'")
+                            else if (!options.includeDatabase && !options.includeConfig) append(" AND namespace GLOB 'scenario:*'")
+                        }
+                        else -> ""
+                    }
+                    val query = "SELECT rowid FROM `$table` WHERE rowid>?$filter ORDER BY rowid LIMIT 200"
                     val args = if (table == "tasks") arrayOf<Any>(last, taskId) else arrayOf<Any>(last)
                     val ids = sql.query(SimpleSQLiteQuery(query, args)).use { cursor ->
                         buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) }
@@ -118,7 +126,8 @@ class NativeDatabaseSnapshot(private val db: AppDatabase) {
             table in MEMORY_TABLES -> options.includeMemory
             table == "attachments" -> options.includeDatabase || options.includeAttachments
             table == "sandboxes" -> options.includeDatabase || options.includeSandboxUserFiles
-            table in setOf("id_maps", "source_blobs") -> options.includeDatabase || options.includeConfig
+            table == "id_maps" -> options.includeDatabase || options.includeConfig
+            table == "source_blobs" -> options.includeDatabase || options.includeConfig || options.includeMemory
             else -> options.includeDatabase
         } }
     }

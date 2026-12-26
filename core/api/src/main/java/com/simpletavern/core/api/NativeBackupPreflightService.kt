@@ -37,7 +37,10 @@ class NativeBackupPreflightService(private val db: AppDatabase) {
             if (raw["version"]?.jsonPrimitive?.intOrNull != 1 || raw["schemaVersion"]?.jsonPrimitive?.intOrNull != 2 ||
                 manifest.version != 1 || manifest.schemaVersion != 2) throw StError.Unsupported("unsupported or missing native backup/schema version")
             if (manifest.options.includeRebuildableRuntimes) throw StError.Unsupported("portable bundled runtimes are not implemented")
-            val expected = NativeDatabaseSnapshot.selectedTables(manifest.options)
+            // Older v1 archives without DB/config omitted source_blobs entirely.
+            val legacyMemoryOnly = !manifest.options.includeDatabase && !manifest.options.includeConfig &&
+                manifest.options.includeMemory && manifest.tables.none { it.name == "source_blobs" }
+            val expected = NativeDatabaseSnapshot.selectedTables(manifest.options).filterNot { legacyMemoryOnly && it == "source_blobs" }
             if (manifest.tables.map { it.name }.toSet() != expected.toSet() || manifest.tables.size != expected.size ||
                 manifest.omittedTables.toSet() != (NativeDatabaseSnapshot.ALL_TABLES - expected.toSet()).toSet() ||
                 manifest.omittedTables.distinct().size != manifest.omittedTables.size)

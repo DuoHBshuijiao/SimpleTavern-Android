@@ -24,13 +24,20 @@ enum class SessionFormat(val label: String, val ext: String, val mime: String) {
 
 /** Writing a session out (features I08, I09). */
 object SessionExport {
+    internal const val UNKNOWN_MEMBER = "未知成员"
+
     /** The messages of [nodes] as shown: each one's showing version, the empty ones and tool exchanges left out. */
-    fun messages(nodes: List<MessageNode>, character: String, player: String): List<FileMessage> = nodes.mapNotNull { n ->
+    fun messages(nodes: List<MessageNode>, character: String, player: String,
+                 groupNames: Map<String, String>? = null): List<FileMessage> = nodes.mapNotNull { n ->
         val m = n.selected ?: return@mapNotNull null
         if (m.role == ChatRole.tool || m.content.isBlank() && m.reasoningContent.isNullOrBlank()) return@mapNotNull null
         val name = when (m.role) {
             ChatRole.user -> m.senderName?.takeIf { it.isNotBlank() } ?: player
-            ChatRole.assistant -> character
+            ChatRole.assistant -> if (groupNames == null) character else {
+                m.senderName?.takeIf { it.isNotBlank() }
+                    ?: m.characterId?.let(groupNames::get)?.takeIf { it.isNotBlank() }
+                    ?: UNKNOWN_MEMBER
+            }
             else -> "系统"
         }
         FileMessage(m.role, name, m.content, m.reasoningContent?.takeIf { it.isNotBlank() }, m.createdAt)

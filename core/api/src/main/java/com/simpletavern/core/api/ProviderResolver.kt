@@ -13,6 +13,18 @@ import kotlinx.coroutines.withContext
 import java.net.URI
 import java.util.Locale
 
+internal val streamAliases = setOf("stream", "streamEnabled", "streamOutput")
+
+/** Desktop reads only streamEnabled on its Settings object. Fall back to the Android aliases
+ * for older settings that do not have it. Do not decode unrelated connection or prompt fields. */
+internal fun globalStreamLayer(settings: JsonObject): JsonObject {
+    settings["streamEnabled"]?.takeUnless { it == JsonNull }?.let { return JsonObject(mapOf("stream" to it)) }
+    fun flags(obj: JsonObject?) = GenerationParameters.normalize(JsonObject(obj.orEmpty().filterKeys { it in streamAliases }))
+    val defaults = settings["generationDefaults"] as? JsonObject
+    return JsonObject(flags(settings) + flags(settings["generationConfig"] as? JsonObject) +
+        flags(defaults) + flags(defaults?.get("generationConfig") as? JsonObject))
+}
+
 /** Public preview intentionally contains no key or raw provider parameters. */
 data class ProviderSelection(
     val presetId: String?, val credentialId: String, val protocol: LlmProtocol,
@@ -20,6 +32,7 @@ data class ProviderSelection(
     val catalogProviderId: String? = null, val authStyle: String? = null, val apiVersion: String? = null,
     val fastRequested: Boolean? = null,
     val streaming: Boolean = true,
+    val promptCache: PromptCachePreview? = null,
 )
 
 internal class ProviderResolver(private val content: ContentRepository, private val credentials: CredentialStore,
@@ -35,15 +48,21 @@ internal class ProviderResolver(private val content: ContentRepository, private 
 
     suspend fun preview(chat: ChatSession, characterId: String? = null): ProviderSelection = select(chat, characterId).preview
 
+    internal suspend fun previewCache(chat: ChatSession, characterId: String?): Triple<ProviderSelection, ProviderHeaderSettings, Int> {
+        val r = select(chat, characterId, cacheOperation = true)
+        val extras = GenerationParameters.extras(r.params)
+        val output = listOf("max_tokens", "max_output_tokens", "max_completion_tokens", "maxOutputTokens")
+            .mapNotNull { extras[it]?.toIntOrNull() }.maxOrNull()?.coerceAtLeast(0) ?: 0
+        return Triple(r.preview, r.headers, output)
+    }
+
     /** A probe uses this exact preset and credentials, without cache/Fast/tools or saved conversation state. */
     suspend fun resolveTestConnection(presetId: String): ProviderConfig {
         val preset = content.getPreset(presetId) ?: throw StError.NotFound("model preset")
         val at = java.time.Instant.now().toString()
         val temporary = ChatSession("connection-test", "", overrides = ChatOverrides(presetId = presetId),
             createdAt = at, updatedAt = at, sourceNamespace = preset.sourceNamespace)
-        val field = GenerationParameters.extras(JsonObject(GenerationParameters.normalize(parse(preset.configJson))
-            .filterKeys { it == "max_token_field" }))
-        return resolve(temporary, cacheOperation = true, useSelectedCache = false).copy(extra = field)
+        return resolve(temporary, cacheOperation = true, useSelectedCache = false, probe = true)
     }
 
     /** Explicit directory read; no chat, generation defaults, cache selection or model is required. */
@@ -73,6 +92,8 @@ internal class ProviderResolver(private val content: ContentRepository, private 
         validateAuthentication(config, connection.protocol, key, options, headers.hasAuthenticationReference)
         val provider = ProviderConfig(id, connection.protocol, login?.baseUrl ?: connection.baseUrl,
             if (aws == null) key else "", model, httpOptions = options, unversionedRoot = login != null,
+            chatgptSubscription = login?.chatgptSubscription == true,
+            subscriptionScope = subscriptionScope(login, connection.catalogProviderId),
             presetId = presetId, bedrockBackend = connection.catalogProviderId == "amazon-bedrock", awsCredentials = aws,
             generationPath = generationPath(config))
         if (listOf(presetId, config.toString()).any(provider::containsCredential))
@@ -95,7 +116,7 @@ internal class ProviderResolver(private val content: ContentRepository, private 
 
     suspend fun resolveCacheConnection(chat: ChatSession, characterId: String? = null): ProviderConfig = resolve(chat, characterId, true)
     suspend fun resolve(chat: ChatSession, characterId: String? = null, cacheOperation: Boolean = false,
-        useSelectedCache: Boolean = true): ProviderConfig {
+        useSelectedCache: Boolean = true, probe: Boolean = false): ProviderConfig {
         val r = select(chat, characterId, cacheOperation)
         val login = if (managedAuthentication(r.preview.catalogProviderId, r.preview.authStyle)) oauth.connection(
             r.preview.presetId ?: throw StError.Validation("OAuth requires an explicit model preset"),
@@ -107,13 +128,17 @@ internal class ProviderResolver(private val content: ContentRepository, private 
         val options = r.fast.apply(oauthOptions(originalOptions, login))
         val aws = awsCredentials(r.preview.credentialId, r.preview.authStyle, key)
         validateAuthentication(r.config, r.preview.protocol, key, options, r.headers.hasAuthenticationReference)
-        val extra = if (cacheOperation) emptyMap() else GenerationParameters.extras(r.params).toMutableMap().apply {
+        val extra = if (probe) GenerationParameters.extras(JsonObject(r.params.filterKeys { it == "max_token_field" }))
+        else if (cacheOperation) emptyMap() else GenerationParameters.extras(r.params).toMutableMap().apply {
             characterId?.let { chat.memberSettings[it]?.reasoningEffort }?.let { put("reasoning_effort", it) }
         }
         if (!cacheOperation) GenerationParameters.wire(r.preview.protocol, r.temperature, r.topP, extra)
         val costCurrency = if (cacheOperation) null else r.config.text("reportedCostCurrency")
         if (costCurrency != null && !costCurrency.matches(Regex("[A-Z]{3}"))) throw StError.Validation("reportedCostCurrency must be an uppercase three-letter currency")
-        val selection = if (!cacheOperation && useSelectedCache) selectedCache(chat.id, characterId) else null
+        // Explicit opt-out or implicit-only mode takes precedence over an earlier manual selection.
+        // Keep the selection intact so changing this preference never deletes a remote resource.
+        val allowSelection = r.preview.promptCache.let { it == null || it.mode == "explicit" }
+        val selection = if (!cacheOperation && useSelectedCache && allowSelection) selectedCache(chat.id, characterId) else null
         if (selection != null && r.preview.protocol != LlmProtocol.GEMINI_GENERATE_CONTENT)
             throw StError.Conflict("clear the selected Gemini cache before using another protocol")
         val provider = ProviderConfig(r.preview.credentialId, r.preview.protocol, login?.baseUrl ?: r.preview.baseUrl, if (aws == null) key else "",
@@ -123,7 +148,9 @@ internal class ProviderResolver(private val content: ContentRepository, private 
             bedrockBackend = r.preview.catalogProviderId == "amazon-bedrock",
             awsCredentials = aws,
             generationPath = generationPath(r.config),
+            subscriptionScope = subscriptionScope(login, r.preview.catalogProviderId),
             replayReasoning = (r.config["replayReasoningContent"] as? JsonPrimitive)?.booleanOrNull == true,
+            chatCacheBreakpoints = r.preview.promptCache?.takeIf { it.explicitMarkers }?.breakpoints.orEmpty().toSet(),
             cachePlan = if (r.cache != null || selection != null) GeminiCachePlan(GeminiCacheOwner(chat.id, characterId, chat.sourceNamespace,
                 r.preview.credentialId, r.preview.model, r.preview.baseUrl, ProviderHttpOptions.normalizeAuth(options.authStyle, r.preview.protocol),
                 r.preview.presetId), r.cache?.ttlSeconds ?: 3600, r.cache?.historyTail ?: false, selection) else null)
@@ -176,27 +203,29 @@ internal class ProviderResolver(private val content: ContentRepository, private 
         val presetId = member?.presetId ?: chat.overrides.presetId
         val preset = presetId?.let { content.getPreset(it) ?: throw StError.NotFound("model preset $it") }
         val config: JsonObject
-        val defaults: JsonObject
+        val settings: JsonObject
         if (preset != null) {
             config = parse(preset.configJson)
-            val scopedSettings = parse(preset.sourceNamespace?.let { content.getSourceSettingsJson(it) }
+            settings = parse(preset.sourceNamespace?.let { content.getSourceSettingsJson(it) }
                 ?: if (preset.sourceNamespace == null) content.getSettingsJson() ?: "{}" else "{}")
-            defaults = JsonObject(scopedSettings.filterKeys { it in setOf("stream", "streamEnabled", "streamOutput") } +
-                (config["generationDefaults"] as? JsonObject ?: scopedSettings["generationDefaults"] as? JsonObject ?: JsonObject(emptyMap())))
         } else {
             // Imported chats never borrow the other application's/global connection implicitly.
             if (chat.sourceNamespace != null) throw StError.Validation("select a model preset for this imported chat")
-            val settings = parse(content.getSettingsJson() ?: "{}")
+            settings = parse(content.getSettingsJson() ?: "{}")
             config = settings["llm"] as? JsonObject ?: settings
-            defaults = JsonObject(settings.filterKeys { it in setOf("stream", "streamEnabled", "streamOutput") } +
-                (settings["generationDefaults"] as? JsonObject ?: JsonObject(emptyMap())))
         }
+        // Resolve aliases *before* merging, so a preset's streamOutput can override the global
+        // streamEnabled. Global defaults and legacy flat connections are already in globalStreamLayer.
+        val presetDefaults = if (preset != null) config["generationDefaults"] as? JsonObject else null
+        val defaults = presetDefaults?.let(GenerationParameters::normalize)
+            ?: (GenerationParameters.normalize(settings["generationDefaults"] as? JsonObject ?: JsonObject(emptyMap())) - "stream")
+        val controls = GenerationParameters.normalize(config).let { if (config === settings) it - "stream" else it }
         val sourceStream = if (chat.sourceNamespace?.substringBefore(':') == "rikka_hub") {
             val actor = content.getCharacter(characterId ?: chat.characterId)?.takeIf { it.sourceNamespace == chat.sourceNamespace }
             actor?.let { content.sourceAssistant(it) }?.let { parse(it.settingsJson) }
-                ?.filterKeys { it in setOf("stream", "streamOutput", "streamEnabled") }.orEmpty()
+                ?.filterKeys { it in streamAliases }.orEmpty()
         } else emptyMap()
-        val params = JsonObject(GenerationParameters.normalize(defaults) + GenerationParameters.normalize(config) +
+        val params = JsonObject(globalStreamLayer(settings) + defaults + controls +
             GenerationParameters.normalize(JsonObject(sourceStream)) +
             GenerationParameters.normalize(parse(chat.overrides.paramsJson ?: "{}")))
         val model = member?.model?.takeIf { it.isNotBlank() }
@@ -213,8 +242,7 @@ internal class ProviderResolver(private val content: ContentRepository, private 
             connection.baseUrl, model, connection.catalogProviderId) }
         val cache = if (cacheOperation) ProviderPromptCacheSettings.Selection(params) else withContext(Dispatchers.IO) { ProviderPromptCacheSettings.select(fast.params, connection.protocol,
             connection.baseUrl, model, connection.catalogProviderId, chat, characterId) }
-        val headers = ProviderHeaderSettings.parse(listOf(config, config["selectedModel"] as? JsonObject ?: JsonObject(emptyMap()),
-            parse(chat.overrides.paramsJson ?: "{}")))
+        val headers = providerHeaders(config, parse(chat.overrides.paramsJson ?: "{}"))
         val isOAuth = managedAuthentication(connection.catalogProviderId, connection.authStyle)
         if (headers.credentialIds.any { it.startsWith(CredentialStore.OAUTH_PREFIX) })
             throw StError.Validation("OAuth records cannot be used as custom header credentials")
@@ -229,7 +257,9 @@ internal class ProviderResolver(private val content: ContentRepository, private 
         if (sigv4 && !credentialId.startsWith(CredentialStore.AWS_PREFIX))
             throw StError.Validation("SigV4 requires the reference returned by setBedrockAwsCredentials")
         val secrets = credentials.getSecrets(headers.credentialIds + if (isOAuth) emptySet() else setOf(credentialId), allowAws = sigv4)
-        val loggedIn = if (isOAuth) oauth.status(presetId!!).loggedIn else if (sigv4)
+        val loggedIn = if (isOAuth) oauth.status(presetId!!).let {
+            it.loggedIn && it.subscriptionAuthorized != false
+        } else if (sigv4)
             !secrets[credentialId].isNullOrBlank() else secrets.values.any { it.isNotBlank() }
         val materials = secrets.values.filter(String::isNotBlank) + if (sigv4 && loggedIn)
             awsCredentials(credentialId, connection.authStyle, secrets.getValue(credentialId))!!.credentialMaterials else emptyList()
@@ -239,7 +269,7 @@ internal class ProviderResolver(private val content: ContentRepository, private 
             throw StError.Validation("connection preview metadata contains selected credential material")
         return Resolved(ProviderSelection(presetId, credentialId, connection.protocol, connection.baseUrl, model,
             loggedIn, connection.catalogProviderId, connection.authStyle, connection.apiVersion, fast.fastRequested,
-                GenerationParameters.streaming(cache.params)),
+                GenerationParameters.streaming(cache.params), cache.preview),
             config, cache.params, if (cacheOperation) null else member?.temperature ?: params.number("temperature"),
             if (cacheOperation) null else member?.topP ?: params.number("topP") ?: params.number("top_p"), headers, fast, cache.gemini)
     }
@@ -266,8 +296,15 @@ internal class ProviderResolver(private val content: ContentRepository, private 
     }
 
     companion object {
+    private val subscriptions = setOf("github-copilot", "openai-codex", "openai-chatgpt", "xai-oauth")
     private fun managedAuthentication(providerId: String?, authStyle: String?) =
-        providerId in setOf("github-copilot", "openai-codex", "openai-chatgpt", "xai-oauth") || authStyle == "google_service_account"
+        providerId in subscriptions || authStyle == "google_service_account"
+    // Older records lack a login scope. Keep encrypted context for the current tool loop
+    // only, then fall back to ordinary text on the next independent resolution.
+    private fun subscriptionScope(login: ProviderOAuthService.Connection?, providerId: String?): String? {
+        if (login == null || providerId !in subscriptions) return null
+        return login.loginScope?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString()
+    }
     private fun managedCredentialId(providerId: String?, presetId: String): String = when (providerId) {
         "github-copilot" -> CopilotAuthService.credentialId(presetId)
         "openai-codex" -> CodexAuthService.credentialId(presetId)
@@ -305,14 +342,22 @@ internal class ProviderResolver(private val content: ContentRepository, private 
             bedrockBackend = connection.catalogProviderId == "amazon-bedrock",
             awsCredentials = aws,
             generationPath = generationPath(config),
+            subscriptionScope = subscriptionScope(login, connection.catalogProviderId),
             streaming = GenerationParameters.streaming(config))
         if (listOfNotNull(credentialId, model, base, currency, connection.catalogProviderId, connection.authStyle,
                 connection.apiVersion, config.toString()).any(provider::containsCredential))
             throw StError.Validation("preprocessing connection metadata contains credential material")
         return provider
     }
-    fun preprocessingHeaders(config: JsonObject) = ProviderHeaderSettings.parse(listOf(config,
-        config["selectedModel"] as? JsonObject ?: JsonObject(emptyMap())))
+    fun preprocessingHeaders(config: JsonObject) = providerHeaders(config, null)
+    private fun providerHeaders(config: JsonObject, overrides: JsonObject?): ProviderHeaderSettings {
+        val parsed = ProviderHeaderSettings.parse(listOfNotNull(config, config["selectedModel"] as? JsonObject, overrides))
+        // As on desktop, a subscription adapter owns the complete set of provider headers.
+        // A previous project's routing and custom credentials must not follow the new login.
+        if (!isSubscription(config)) return parsed
+        if (parsed.hasAuthenticationReference) throw StError.Validation("provider login owns authentication headers")
+        return ProviderHeaderSettings.parse(emptyList())
+    }
 
     private fun generationPath(config: JsonObject): String? = config["generationPath"]?.takeIf { it != JsonNull }?.let {
         (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content
@@ -323,11 +368,17 @@ internal class ProviderResolver(private val content: ContentRepository, private 
         if (login == null) return options
         if (options.headers.keys.any { ProviderHttpOptions.sensitive(it) })
             throw StError.Validation("provider login owns authentication headers")
-        return ProviderHttpOptions("bearer", options.headers + login.headers.mapKeys { it.key.lowercase() },
-            options.credentialMaterials + login.privateMaterials, options.apiVersion)
+        val loginHeaders = login.headers.mapKeys { it.key.lowercase() }
+        return ProviderHttpOptions("bearer", options.headers + loginHeaders,
+            options.credentialMaterials + login.privateMaterials + listOfNotNull(loginHeaders["chatgpt-account-id"]), options.apiVersion)
     }
 
+    private fun isSubscription(config: JsonObject) = config.text("providerId") in subscriptions ||
+        ProviderConnectionSettings.isCopilot(config) || ProviderConnectionSettings.isCodex(config)
+
     private fun validateConnection(config: JsonObject) {
+        if (generationPath(config) != null && isSubscription(config))
+            throw StError.Validation("provider login requires the official generation path")
         if (config.text("presetKind")?.lowercase() in setOf("tts", "minimax")) throw StError.Validation("TTS preset cannot generate chat text")
         if ((config["selectedModel"] as? JsonObject)?.get("providerOverwrite")?.let { it != JsonNull } == true)
             throw StError.Unsupported("source model provider overwrite requires reimport or its connection adapter")

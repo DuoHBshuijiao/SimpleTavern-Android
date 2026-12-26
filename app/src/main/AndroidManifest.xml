@@ -22,16 +22,26 @@
         android:name=".StApplication"
         android:allowBackup="false"
         android:label="SimpleTavern"
+        android:icon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="false">
-        <!-- The front end (scene-spec.md): the table. -->
+        <!-- In-process bridge from confirmed avatar crops to the attachment importer. -->
+        <provider
+            android:name=".stage.pages.AvatarFileProvider"
+            android:authorities="${applicationId}.avatar"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/avatar_paths" />
+        </provider>
+        <!-- Native conversation workspace. -->
         <activity
-            android:name=".stage.StageActivity"
+            android:name=".ui.MainActivity"
             android:exported="true"
             android:theme="@android:style/Theme.Material.NoActionBar"
-            android:screenOrientation="portrait"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode"
             android:windowSoftInputMode="adjustResize"
             android:enableOnBackInvokedCallback="true">
             <intent-filter>

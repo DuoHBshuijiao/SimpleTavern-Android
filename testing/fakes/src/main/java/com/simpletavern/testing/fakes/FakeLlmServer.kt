@@ -11,6 +11,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -28,6 +29,8 @@ import kotlin.concurrent.thread
 class FakeLlmServer(
     private val port: Int = DEFAULT_PORT,
     @Volatile var charsPerSecond: Double = 200.0,
+    // Check a public custom header on the wire. Never collect authorization or cookies.
+    private val onTitleHeader: ((String?) -> Unit)? = null,
 ) {
     enum class Mode(val model: String, val label: String) {
         THINK("fake-think", "思考后回复"),
@@ -49,6 +52,13 @@ class FakeLlmServer(
     class Request(val path: String, val model: String, val stream: Boolean, val messages: JSONArray, val body: JSONObject)
 
     val requests: MutableList<Request> = CopyOnWriteArrayList()
+    private val scriptedStreams = ConcurrentLinkedQueue<List<String>>()
+
+    /** Supply exact SSE data frames for the next generation, including native providers and fragmented calls. */
+    fun enqueueStream(vararg frames: String) {
+        scriptedStreams.add(frames.toList())
+    }
+
     private val served = AtomicInteger()
     @Volatile private var socket: ServerSocket? = null
 
@@ -82,6 +92,7 @@ class FakeLlmServer(
         val out = client.getOutputStream()
         val head = readHead(input) ?: return
         val (method, path) = head.first.split(' ').let { it.getOrElse(0) { "" } to it.getOrElse(1) { "/" } }
+        onTitleHeader?.invoke(head.second["x-title"])
         val length = head.second["content-length"]?.toIntOrNull() ?: 0
         val body = String(readFully(input, length), Charsets.UTF_8)
         try {
@@ -98,7 +109,7 @@ class FakeLlmServer(
 
     private fun chat(client: Socket, input: InputStream, out: OutputStream, path: String, req: JSONObject) {
         val model = req.optString("model", Mode.THINK.model)
-        val stream = req.optBoolean("stream", false)
+        val stream = req.optBoolean("stream", false) || path.substringBefore('?').endsWith(":streamGenerateContent")
         requests += Request(path, model, stream, req.optJSONArray("messages") ?: JSONArray(), req)
         val mode = Mode.of(model)
         when (mode) {
@@ -118,6 +129,11 @@ class FakeLlmServer(
         }
         out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").toByteArray())
         out.flush()
+        scriptedStreams.poll()?.let { frames ->
+            for (frame in frames) out.write(("data: $frame\n\n").toByteArray(Charsets.UTF_8))
+            out.flush()
+            return
+        }
         if (mode == Mode.HANG) {
             // Headers but no token: the client waits until it is stopped (it then closes, read sees the end) or ten minutes pass.
             client.soTimeout = 250

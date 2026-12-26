@@ -16,7 +16,7 @@ internal class ConnectionTestService(
     private val ledger: UsageStore? = null,
     private val timeoutMillis: Long = 30_000,
 ) {
-    suspend fun test(presetId: String): ConnectionTestResult {
+    suspend fun test(presetId: String, usageScope: String = "preset:$presetId"): ConnectionTestResult {
         val start = System.nanoTime()
         fun elapsed() = ((System.nanoTime() - start) / 1_000_000).coerceAtLeast(0)
         var provider: ProviderConfig? = null
@@ -49,7 +49,7 @@ internal class ConnectionTestService(
                 val store = ledger
                 if (store == null) collect({}) else store.executeTokenRequest(request.requestId, null, active.providerId, active.model,
                     UsageRecordContext(active.protocol.name, startedAt = Instant.now().toString(), requestedModel = active.model,
-                        purpose = "connection_test", scope = "preset:$presetId"), active.apiKey,
+                        purpose = "connection_test", scope = usageScope), active.apiKey,
                     outcome = { TokenRequestOutcome(tokens, completed, totalDurationMs = elapsed()) },
                     credentialMaterials = active.credentialMaterials, run = ::collect)
                 true

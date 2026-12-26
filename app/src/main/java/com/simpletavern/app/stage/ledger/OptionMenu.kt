@@ -1,6 +1,10 @@
 package com.simpletavern.app.stage.ledger
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -58,22 +62,22 @@ fun OptionMenu(title: String, subtitle: String? = null, items: List<MenuItem>, o
         Modifier
             .fillMaxSize()
             .graphicsLayer { alpha = rise.value }
-            .background(Color(0x99100C0A))
+            .background(Color.Black.copy(alpha = .5f))
             .clickable(remember { MutableInteractionSource() }, indication = null) { onDismiss() },
         contentAlignment = Alignment.BottomCenter,
     ) {
         Column(
             Modifier
                 .navigationBarsPadding()
-                .padding(start = 28.dp, end = 28.dp, bottom = 96.dp)
+                .statusBarsPadding().padding(12.dp)
                 .widthIn(max = 420.dp)
                 .fillMaxWidth()
                 .graphicsLayer { translationY = (1f - rise.value) * 40.dp.toPx() }
-                .background(Ledger.paper, RoundedCornerShape(4.dp))
-                .border(1.dp, Ledger.ink.copy(alpha = 0.25f), RoundedCornerShape(4.dp))
+                .background(Ledger.paper, RoundedCornerShape(20.dp))
+                .border(1.dp, Ledger.rule, RoundedCornerShape(20.dp))
                 // The slip keeps its own taps from closing the menu.
                 .clickable(remember { MutableInteractionSource() }, indication = null) { }
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 18.dp),
         ) {
             BasicText(title, style = Ledger.section, maxLines = 1)
             subtitle?.let { BasicText(it, style = Ledger.note, maxLines = 2, modifier = Modifier.padding(top = 2.dp)) }
@@ -94,7 +98,7 @@ fun OptionMenu(title: String, subtitle: String? = null, items: List<MenuItem>, o
                                 else -> { onDismiss(); item.action() }
                             }
                         } else Modifier)
-                        .padding(vertical = 11.dp),
+                        .heightIn(min = 48.dp).padding(vertical = 12.dp),
                 ) {
                     BasicText(if (pending) item.confirm!! else item.label, style = Ledger.body.copy(color = ink))
                     val detail = if (pending) "再点一下确认" else item.detail

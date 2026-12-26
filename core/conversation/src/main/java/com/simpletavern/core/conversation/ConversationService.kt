@@ -26,7 +26,9 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -48,7 +50,7 @@ class ConversationService(
     private val tasks: TaskStore,
     private val usage: UsageStore,
     private val scope: CoroutineScope,
-    private val resolveSearch: suspend (ChatSession, ProviderConfig, WebSearchOptions) -> GenerationSearchPlan = { _, _, options ->
+    private val resolveSearch: suspend (ChatSession, String?, ProviderConfig, WebSearchOptions) -> GenerationSearchPlan = { _, _, _, options ->
         if (options.enabled) throw StError.Unsupported("web search resolver is not installed")
         GenerationSearchPlan()
     },
@@ -74,10 +76,14 @@ class ConversationService(
             throw StError.Unsupported("explicit Fast mode resolver is not installed")
         provider
     },
+    private val validateSearch: suspend (ChatSession, ProviderConfig?, List<String?>, WebSearchOptions) -> Unit = { _, _, _, _ -> },
     private val resolveProvider: suspend (ChatSession, String?) -> ProviderConfig,
 ) {
     private val chatLocks = ConcurrentHashMap<String, Mutex>()
     private val runningJobs = ConcurrentHashMap<String, Job>()
+    // The worker remains the sole owner of the sampled schedule. Never infer a resume from a new UI observer.
+    private data class GroupGate(val waiting: Boolean = false, val resumeAt: Int? = null)
+    private val groupGates = ConcurrentHashMap<String, MutableStateFlow<GroupGate>>()
     private val stopSignals = WorkerStopSignals()
     fun signalHostInterruption(reason: TaskTerminalReason) = stopSignals.interrupt(reason, runningJobs)
     private val events = ConcurrentHashMap<String, MutableSharedFlow<StreamEvent>>()
@@ -117,8 +123,9 @@ class ConversationService(
             throw StError.Validation("first message character must be a group member")
         if (!isGroup && firstMessageCharacterId != null && firstMessageCharacterId != characterId)
             throw StError.Validation("first message character must match the conversation character")
-        val groupCharacters = if (isGroup) sessionMemberIds.mapNotNull {
-            if (it == characterId) character else content.getCharacter(it)
+        if (isGroup && sessionMemberIds.size < 2) throw StError.Validation("请至少选择两位不同的成员。")
+        val groupCharacters = if (isGroup) sessionMemberIds.map {
+            if (it == characterId) character else content.getCharacter(it) ?: throw StError.NotFound("所选角色已不存在。")
         } else emptyList()
         val mvuCharacter = if (isGroup) when (groupMvuPreset) {
             "off" -> null
@@ -127,6 +134,8 @@ class ConversationService(
                     throw StError.Validation("MVU preset character must be a group member")
                 val selected = groupCharacters.firstOrNull { it.id == groupMvuPresetCharacterId }
                     ?: throw StError.NotFound("character $groupMvuPresetCharacterId")
+                if (selected.sourceNamespace != character.sourceNamespace)
+                    throw StError.Validation("请选择与群主来源相同的状态模板。")
                 if (groupMvuPreset == "inherit_member" && !content.hasMvuProfileData(selected))
                     throw StError.Validation("selected group member has no MVU profile data")
                 selected
@@ -134,6 +143,7 @@ class ConversationService(
             else -> throw StError.Validation("unknown group MVU preset")
         } else null
         val creationOverrides = if (isGroup) defaults.overrides.copy(
+            scenarioId = null, longTermMemory = null,
             contentRegexRulesJson = Jsonx.encode(content.mergeGroupContentRegexRules(groupCharacters)),
             groupMvuEnabled = mvuCharacter != null,
             groupMvuAnchorCharacterId = mvuCharacter?.id,
@@ -188,6 +198,8 @@ class ConversationService(
             if (selectedIndex >= 0) {
                 chats.appendOpeningNode(session.id, variants.map { (_, text) ->
                     MessageCandidate(id = id(), role = ChatRole.assistant, content = text,
+                        senderName = characterName.takeIf { isGroup },
+                        senderAvatar = openingCharacter?.avatarRelativePath?.takeIf { isGroup },
                         characterId = openingCharacterId, createdAt = now)
                 }, selectedIndex)
             }
@@ -203,6 +215,15 @@ class ConversationService(
             ChatForker(chats, tasks, memory).fork(sourceChatId, forkAtMessageId, newTitle)
         }
 
+    suspend fun applyCompression(draft: HistoryCompressionDraft, text: String, createBranch: Boolean, title: String?): ChatSession =
+        chatLocks.getOrPut(draft.plan.chatId) { Mutex() }.withLock {
+            val copy: (suspend (ChatSession, MessageCandidate) -> ChatSession)? = if (!createBranch) null else { source, checkpoint ->
+                ChatForker(chats, tasks, memory).copyAll(source, title?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "${source.title} · 压缩分支", compression = ChatForker.Compression(draft.plan, checkpoint))
+            }
+            memory.applyCompression(draft, text, copy)
+        }
+
     suspend fun branch(sourceChatId: String, newTitle: String?): ChatSession =
         chatLocks.getOrPut(sourceChatId) { Mutex() }.withLock {
             chats.transaction {
@@ -214,37 +235,96 @@ class ConversationService(
     suspend fun promoteToGroup(sourceChatId: String, memberIds: List<String>, newTitle: String? = null,
         memberSettings: Map<String, GroupMemberSettings> = emptyMap(), pureAiMode: Boolean? = null,
         userPersonaId: String? = null, useDefaultPersona: Boolean = true,
-        groupSystemInjectDepth: Int = 5, groupSystemAlwaysAtBottom: Boolean = true): ChatSession =
-        chatLocks.getOrPut(sourceChatId) { Mutex() }.withLock {
-            chats.transaction {
-                val source = chats.getSession(sourceChatId) ?: throw StError.NotFound("chat $sourceChatId")
-                if (source.isGroup || source.overrides.assistant != null)
-                    throw StError.Validation("promotion requires a single role conversation")
-                val members = (listOf(source.characterId) + memberIds).distinct()
-                if (members.size < 2) throw StError.Validation("group requires at least two members")
-                if (groupSystemInjectDepth < 0) throw StError.Validation("group system depth must be nonnegative")
-                if (memberSettings.keys.any { it !in members })
-                    throw StError.Validation("member settings must belong to the group")
-                val characters = members.map { content.getCharacter(it) ?: throw StError.NotFound("character $it") }
-                val defaults = content.chatCreationDefaults(characters.first())
-                val personaId = userPersonaId ?: defaults.userPersonaId.takeIf { useDefaultPersona }
-                val title = newTitle?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: source.title.takeIf { it.isNotBlank() } ?: "新群聊"
-                ChatForker(chats, tasks, memory).copyAll(source, title) { copied ->
-                    val group = copied.copy(isGroup = true, memberIds = members, memberSettings = memberSettings,
-                        groupSystemInjectDepth = groupSystemInjectDepth, groupSystemAlwaysAtBottom = groupSystemAlwaysAtBottom,
-                        userPersonaId = personaId, overrides = copied.overrides.copy(
-                            pureAiMode = pureAiMode ?: defaults.overrides.pureAiMode,
-                            contentRegexRulesJson = Jsonx.encode(content.mergeGroupContentRegexRules(characters)),
-                            groupMvuEnabled = true, groupMvuAnchorCharacterId = source.characterId,
-                            groupMvuTemplateCharacterId = source.characterId))
-                    val pureAi = contextBuilder.pureAiFor(group)
-                    val persona = if (pureAi) null else personaId?.let { content.getPersona(it) }
-                    if (!pureAi && userPersonaId != null && persona == null) throw StError.NotFound("persona $userPersonaId")
-                    group.copy(userPersonaId = persona?.id)
-                }
+        groupSystemInjectDepth: Int = 5, groupSystemAlwaysAtBottom: Boolean = true): ChatSession {
+        val source = chats.getSession(sourceChatId) ?: throw StError.NotFound("chat $sourceChatId")
+        if (source.isGroup || source.overrides.assistant != null)
+            throw StError.Validation("promotion requires a single role conversation")
+        val character = content.getCharacter(source.characterId) ?: throw StError.NotFound("character")
+        val defaults = content.chatCreationDefaults(character)
+        val persona = userPersonaId ?: defaults.userPersonaId.takeIf { useDefaultPersona && it != null && content.getPersona(it) != null }
+        return saveGroup(GroupSetup(
+            title = newTitle?.trim()?.takeIf { it.isNotEmpty() } ?: source.title.ifBlank { "新群聊" },
+            memberIds = (listOf(source.characterId) + memberIds).distinct(), memberSettings = memberSettings,
+            systemDepth = groupSystemInjectDepth, systemAtBottom = groupSystemAlwaysAtBottom,
+            personaId = persona, pureAi = pureAiMode ?: contextBuilder.pureAiFor(source.copy(overrides = defaults.overrides)),
+            presetId = source.overrides.presetId, mvu = true, anchorId = source.characterId,
+            templateId = source.characterId, copyWorkspace = true,
+        ), source)
+    }
+
+    /** Serialize against generation registration and check the editor snapshot in the write transaction. */
+    suspend fun saveGroup(draft: GroupSetup, expected: ChatSession?): ChatSession {
+        val setup = draft.copy(memberIds = draft.memberIds.toList(), memberSettings = draft.memberSettings.toMap())
+        setup.validate(expected)
+        suspend fun commit(): ChatSession = chats.transaction {
+            if (expected != null) {
+                if (chats.getSession(expected.id) != expected)
+                    throw StError.Conflict("原会话已变化，尚未保存。请重新载入后核对。")
+                if (tasks.activeGeneration(expected.id).isNotEmpty() || tasks.activeMaintenance(expected.id).isNotEmpty() ||
+                    tasks.activeSummaries(expected.id).isNotEmpty())
+                    throw StError.Conflict("请先结束回复或处理待完成的记忆、状态任务。")
             }
+            val cards = setup.memberIds.associateWith { id ->
+                content.getCharacter(id) ?: throw StError.Conflict("所选成员已不存在，请重新载入。")
+            }
+            val persona = setup.personaId?.takeUnless { setup.pureAi }
+            if (persona != null && content.getPersona(persona) == null)
+                throw StError.Conflict("所选用户身份已不存在，请重新载入。")
+            val presets = setup.memberSettings.values.mapNotNull { it.presetId } + listOfNotNull(setup.presetId)
+            for (preset in presets.distinct()) {
+                if (content.getPreset(preset) == null) throw StError.Conflict("所选预设已不存在，请更换预设。")
+            }
+            val opening = setup.opening
+            if (opening != null && (opening.text.isBlank() ||
+                content.characterOpeningMessages(cards.getValue(opening.characterId)).getOrNull(opening.index) != opening.text))
+                throw StError.Conflict("开场白已变化，请重新选择。")
+            val owner = expected?.characterId ?: setup.memberIds.first()
+            val template = cards.getValue(setup.templateId ?: setup.anchorId ?: owner)
+            if (setup.mvu) {
+                val namespace = cards.getValue(owner).sourceNamespace
+                if (expected != null && expected.sourceNamespace != namespace ||
+                    template.sourceNamespace != namespace ||
+                    setup.anchorId != null && cards.getValue(setup.anchorId).sourceNamespace != namespace)
+                    throw StError.Validation("请选择与群主来源相同的状态锚点和模板。")
+            }
+            val copying = expected?.isGroup == false
+            fun configured(chat: ChatSession): ChatSession {
+                val overrides = chat.overrides
+                val previousTemplate = overrides.groupMvuTemplateCharacterId ?: overrides.groupMvuAnchorCharacterId ?: owner
+                val changeTemplate = setup.mvu && previousTemplate != template.id
+                val params = if (setup.presetId == overrides.presetId) overrides.paramsJson else overrides.paramsJson?.let {
+                    val fields = Jsonx.decodeOrNull<JsonObject>(it) ?: throw StError.Conflict("无法读取原会话参数。")
+                    Jsonx.encode(JsonObject(fields - "model"))
+                }
+                return chat.copy(
+                    title = setup.title.trim(), memberIds = setup.memberIds, memberSettings = setup.memberSettings,
+                    isGroup = true, groupDelayMs = setup.delayMs, userPersonaId = persona,
+                    groupSystemInjectDepth = setup.systemDepth, groupSystemAlwaysAtBottom = setup.systemAtBottom,
+                    sandboxId = chat.sandboxId.takeUnless { copying && !setup.copyWorkspace },
+                    overrides = overrides.copy(
+                        pureAiMode = setup.pureAi, presetId = setup.presetId, paramsJson = params,
+                        groupMvuEnabled = setup.mvu, groupMvuAnchorCharacterId = setup.anchorId,
+                        groupMvuTemplateCharacterId = setup.templateId,
+                        mvuMode = if (changeTemplate) template.mvuMode else overrides.mvuMode,
+                        mvuDirective = if (changeTemplate) template.mvuDirective else overrides.mvuDirective,
+                        contentRegexRulesJson = if (copying) Jsonx.encode(content.mergeGroupContentRegexRules(cards.values.toList()))
+                            else overrides.contentRegexRulesJson,
+                    ), updatedAt = now(),
+                )
+            }
+            if (expected != null && !expected.isGroup)
+                return@transaction ChatForker(chats, tasks, memory).copyAll(expected, setup.title) { configured(it) }
+            val group = expected ?: createChat(
+                characterId = owner, title = setup.title, isGroup = true, memberIds = setup.memberIds,
+                userPersonaId = persona, useDefaultPersona = false, pureAiMode = setup.pureAi,
+                openingMessageIndex = opening?.index ?: 0, firstMessageCharacterId = opening?.characterId,
+                groupMvuPreset = if (setup.mvu) "fork_session" else "off",
+                groupMvuPresetCharacterId = template.id.takeIf { setup.mvu },
+            )
+            configured(group).also { chats.saveSession(it) }
         }
+        return if (expected == null) commit() else chatLocks.getOrPut(expected.id) { Mutex() }.withLock { commit() }
+    }
 
     suspend fun forkLineage(chatId: String): ForkLineage {
         val chat = chats.getSession(chatId) ?: throw StError.NotFound(chatId)
@@ -266,6 +346,7 @@ class ConversationService(
         webSearch: WebSearchOptions = WebSearchOptions(),
         attachments: List<AttachmentRef> = emptyList(),
         regenerateNodeId: String? = null,
+        draftToken: String? = null,
     ): TaskSnapshot {
         if (attachments.size > 20 || attachments.isNotEmpty() && !persistUser)
             throw StError.Validation("at most 20 attachments require a persisted user message")
@@ -298,12 +379,14 @@ class ConversationService(
             }
             val now = now()
             val userMessage = if (persistUser && (!userText.isNullOrBlank() || incomingAttachments.isNotEmpty())) {
-                val persona = contextBuilder.userPersonaFor(session)
-                MessageCandidate(id = id(), role = ChatRole.user, content = userText.orEmpty(),
+                val pure = contextBuilder.pureAiFor(session)
+                val persona = contextBuilder.userPersonaFor(session, pure)
+                MessageCandidate(id = id(), role = if (pure) ChatRole.system else ChatRole.user, content = userText.orEmpty(),
                     images = incomingAttachments.filter { it.mimeType.startsWith("image/") },
                     attachments = incomingAttachments.filterNot { it.mimeType.startsWith("image/") },
-                    senderPersonaId = persona?.id, senderName = persona?.name?.takeIf { it.isNotBlank() } ?: "用户",
-                    senderAvatar = persona?.avatarRelativePath, createdAt = now)
+                    senderPersonaId = persona?.id, senderName = if (pure) null else persona?.name?.takeIf { it.isNotBlank() } ?: "用户",
+                    senderAvatar = persona?.avatarRelativePath, createdAt = now,
+                    extraJson = if (pure) PURE_AI_INPUT else null)
             } else null
             val task = TaskSnapshot(
                 id = id(),
@@ -318,6 +401,8 @@ class ConversationService(
             val progress = if (session.isGroup) planGroup(task.id, session, groupOptions ?: GroupGenerationOptions(), speaker) else null
             val speakers = progress?.turns?.withIndex()?.filter { it.value.status == GroupTurnStatus.QUEUED }
                 ?.map { it.index to it.value.characterId } ?: listOf(null to speaker)
+            // Reject stale confirmations before either the task or the draft is handed off to the worker.
+            validateSearch(session, provider, speakers.map { it.second }.distinct(), webSearch)
             currentCoroutineContext().ensureActive()
             // Registration and worker ownership must survive cancellation of the requesting screen.
             withContext(NonCancellable) {
@@ -327,11 +412,16 @@ class ConversationService(
                 val flow = eventFlow(chatId)
                 flow.resetReplayCache()
                 val ready = CompletableDeferred<Unit>()
+                if (progress != null) groupGates[task.id] = MutableStateFlow(GroupGate())
                 val job = scope.launch(start = CoroutineStart.ATOMIC) {
-                    runGeneration(task.id, chatId, userMessage, provider, speakers, progress?.delayMs ?: 0, flow, ready, webSearch, regeneration)
+                    runGeneration(task.id, chatId, userMessage, provider, speakers, progress?.delayMs ?: 0, flow, ready, webSearch, regeneration, draftToken)
                 }
                 runningJobs[task.id] = job
-                job.invokeOnCompletion { runningJobs.remove(task.id, job); stopSignals.forget(task.id) }
+                job.invokeOnCompletion {
+                    groupGates.remove(task.id)
+                    runningJobs.remove(task.id, job)
+                    stopSignals.forget(task.id)
+                }
                 stopSignals.bind(task.id, job)
                 ready.complete(Unit)
             }
@@ -339,11 +429,79 @@ class ConversationService(
         }
     }
 
-    suspend fun groupProgress(taskId: String): GroupGenerationProgress {
-        val task = tasks.get(taskId) ?: throw StError.NotFound(taskId)
+    suspend fun groupProgress(taskId: String): GroupGenerationProgress = chats.transaction {
+        readGroupProgress(tasks.get(taskId) ?: throw StError.NotFound(taskId))
+    }
+
+    private suspend fun readGroupProgress(task: TaskSnapshot): GroupGenerationProgress {
         if (task.kind != TaskKind.GROUP_GENERATION) throw StError.Validation("not a group generation task")
-        return Jsonx.decodeOrNull<GroupGenerationProgress>(tasks.payloadJson(taskId))
+        val progress = Jsonx.decodeOrNull<GroupGenerationProgress>(tasks.payloadJson(task.id))
             ?: throw StError.NotFound("this legacy or single-chat interjection task has no group schedule")
+        if (progress.taskId != task.id || progress.chatId != task.chatId) throw StError.Conflict("群聊进度与任务不匹配")
+        return if (task.status.isTerminal) progress.finished(task.status) else progress
+    }
+
+    /** Commands and turn admission use the same mutex as stop and the preceding turn's commit.
+     * No lock or database transaction spans an inter-member delay or a paused wait. */
+    suspend fun setGroupPaused(taskId: String, pause: Boolean): GroupGenerationProgress {
+        val initial = tasks.get(taskId) ?: throw StError.NotFound(taskId)
+        val chatId = initial.chatId
+        if (initial.kind != TaskKind.GROUP_GENERATION || chatId == null) throw StError.Validation("此任务没有群聊轮次")
+        return chatLocks.getOrPut(chatId) { Mutex() }.withLock {
+            currentCoroutineContext().ensureActive()
+            val gate = groupGates[taskId] ?: throw StError.Conflict("此轮群聊已结束或无法暂停")
+            // Once the progress write commits, cancellation of the screen must not lose its wakeup.
+            withContext(NonCancellable) {
+                val (before, after) = chats.transaction {
+                    val task = tasks.get(taskId)?.let(stopSignals::effective) ?: throw StError.NotFound(taskId)
+                    if (task.chatId != chatId || task.status.isTerminal || task.status == TaskStatus.STOPPING ||
+                        runningJobs[taskId]?.isActive != true) throw StError.Conflict("此轮群聊已结束或正在停止")
+                    val progress = readGroupProgress(task)
+                    if (pause == (progress.pauseRequested || progress.paused)) return@transaction progress to progress
+                    if (pause && progress.turns.none { it.status == GroupTurnStatus.QUEUED })
+                        throw StError.Conflict("此轮已没有等待发言的成员")
+                    val next = progress.copy(pauseRequested = pause && progress.currentTurnIndex != null,
+                        paused = pause && progress.currentTurnIndex == null, updatedAt = now())
+                    tasks.upsert(task.copy(updatedAt = next.updatedAt), Jsonx.encode(next))
+                    progress to next
+                }
+                if (before != after) {
+                    val resumeAt = if (before.paused) before.turns.indexOfFirst { it.status == GroupTurnStatus.QUEUED } else null
+                    gate.value = GroupGate(waiting = pause, resumeAt = resumeAt)
+                }
+                after
+            }
+        }
+    }
+
+    private suspend fun beginGroupTurn(taskId: String, chatId: String, index: Int, delayMs: Int) {
+        val gate = groupGates[taskId] ?: throw StError.Conflict("群聊任务已结束")
+        // A deliberate resume starts the next member immediately, including when it raced the delay.
+        if (delayMs > 0) withTimeoutOrNull(delayMs.toLong()) {
+            gate.first { it.waiting || it.resumeAt == index }
+        }
+        while (true) {
+            gate.first { !it.waiting }
+            val started = chatLocks.getOrPut(chatId) { Mutex() }.withLock {
+                currentCoroutineContext().ensureActive()
+                if (gate.value.waiting) return@withLock false
+                chats.transaction {
+                    val task = tasks.get(taskId)?.let(stopSignals::effective) ?: throw StError.NotFound(taskId)
+                    if (task.status == TaskStatus.STOPPING || task.status.isTerminal) throw CancellationException("group stopped")
+                    val progress = readGroupProgress(task)
+                    if (progress.chatId != chatId || progress.paused || progress.pauseRequested || progress.currentTurnIndex != null ||
+                        progress.turns.indexOfFirst { it.status == GroupTurnStatus.QUEUED } != index)
+                        throw StError.Conflict("群聊发言顺序已变化")
+                    val next = progress.copy(currentTurnIndex = index, updatedAt = now(),
+                        turns = progress.turns.mapIndexed { i, turn ->
+                            if (i == index) turn.copy(status = GroupTurnStatus.RUNNING) else turn
+                        })
+                    tasks.upsert(task.copy(updatedAt = next.updatedAt), Jsonx.encode(next))
+                }
+                true
+            }
+            if (started) return
+        }
     }
 
     private suspend fun planGroup(taskId: String, session: ChatSession, options: GroupGenerationOptions,
@@ -374,16 +532,21 @@ class ConversationService(
     private suspend fun updateProgress(taskId: String, transform: (GroupGenerationProgress) -> GroupGenerationProgress) = chats.transaction {
         val task = tasks.get(taskId) ?: throw StError.NotFound(taskId)
         val progress = Jsonx.decodeOrNull<GroupGenerationProgress>(tasks.payloadJson(taskId)) ?: return@transaction
-        tasks.upsert(task, Jsonx.encode(transform(progress).copy(updatedAt = now())))
+        val changed = transform(progress)
+        if (changed == progress) return@transaction
+        val next = changed.copy(updatedAt = now())
+        tasks.upsert(if (task.status.isTerminal) task else task.copy(updatedAt = next.updatedAt), Jsonx.encode(next))
     }
 
-    private suspend fun finishProgress(taskId: String, status: TaskStatus) = updateProgress(taskId) { progress ->
+    private suspend fun finishProgress(taskId: String, status: TaskStatus) = updateProgress(taskId) { it.finished(status) }
+
+    private fun GroupGenerationProgress.finished(status: TaskStatus): GroupGenerationProgress {
         val terminal = when (status) {
             TaskStatus.STOPPED -> GroupTurnStatus.STOPPED
             TaskStatus.INTERRUPTED -> GroupTurnStatus.INTERRUPTED
             else -> GroupTurnStatus.FAILED
         }
-        progress.copy(currentTurnIndex = null, turns = progress.turns.map { turn ->
+        return copy(currentTurnIndex = null, pauseRequested = false, paused = false, turns = turns.map { turn ->
             if (turn.status in setOf(GroupTurnStatus.QUEUED, GroupTurnStatus.RUNNING)) turn.copy(status = terminal) else turn
         })
     }
@@ -451,12 +614,19 @@ class ConversationService(
     ) {
         val lock = Mutex()
         private val text = StringBuilder()
-        private val reasoning = StringBuilder()
+        // An explicit empty reasoning_content must round-trip on a tool turn. Null means the field was absent.
+        private var reasoning: StringBuilder? = null
         private val started = System.nanoTime()
         private var firstTokenMs: Long? = null
+        private var reasoningStartMs: Long? = null
+        private var reasoningMs = 0L
+        private fun finishReasoning(at: Long) {
+            reasoningStartMs?.let { reasoningMs += at - it }
+            reasoningStartMs = null
+        }
         private var saved = initial
         var usage: UsageTokens? = null
-        var callsJson: String? = null
+        private var callsJson: String? = null
         var providerTurn: ProviderTurn? = null
         var cost: CostSnapshot? = null
         var requestCompleted = false
@@ -468,11 +638,28 @@ class ConversationService(
         }
 
         suspend fun delta(ev: StreamEvent.Delta) = lock.withLock {
-            if (firstTokenMs == null) firstTokenMs = elapsedMs()
-            if (ev.reasoning) reasoning.append(ev.text) else text.append(ev.text)
+            val at = elapsedMs()
+            if (firstTokenMs == null) firstTokenMs = at
+            if (ev.reasoning) {
+                if (ev.text.isNotEmpty() && reasoningStartMs == null) reasoningStartMs = at
+                val buffer = reasoning ?: StringBuilder().also { reasoning = it }
+                buffer.append(ev.text)
+            } else {
+                if (ev.text.isNotEmpty()) finishReasoning(at)
+                text.append(ev.text)
+            }
         }
 
-        suspend fun complete(ev: StreamEvent.Done) = lock.withLock {
+        suspend fun complete(ev: StreamEvent.Done, calls: List<StreamEvent.ToolCall>) = lock.withLock {
+            finishReasoning(elapsedMs())
+            // Keep native signed calls paired with the local batch even if cancellation or the round limit
+            // prevents dispatch. History can then omit the incomplete exchange on the next request.
+            callsJson = if (calls.isEmpty()) null else buildJsonArray {
+                calls.forEach { call -> add(buildJsonObject {
+                    put("id", call.callId); put("type", "function")
+                    put("function", buildJsonObject { put("name", call.name); put("arguments", call.argumentsJson) })
+                }) }
+            }.toString()
             requestCompleted = true
             search = ev.search
             if (ev.media.isNotEmpty()) {
@@ -485,7 +672,9 @@ class ConversationService(
 
         suspend fun flush(status: String): MessageCandidate = lock.withLock {
             val next = saved.copy(
-                content = text.toString(), reasoningContent = reasoning.toString().ifBlank { null },
+                content = text.toString(), reasoningContent = reasoning?.toString(),
+                reasoningDurationSec = if (reasoning.isNullOrBlank()) null else
+                    (reasoningMs + (reasoningStartMs?.let { elapsedMs() - it } ?: 0L)) / 1000.0,
                 toolCallsJson = callsJson,
                 usageJson = usage?.let { Jsonx.encode(it) },
                 generationMetadataJson = Jsonx.encode(metadata.copy(status = status, usage = usage,
@@ -509,6 +698,7 @@ class ConversationService(
         speakers: List<Pair<Int?, String?>>, delayMs: Int, flow: MutableSharedFlow<StreamEvent>, ready: Deferred<Unit>,
         webSearch: WebSearchOptions,
         regeneration: Regeneration?,
+        draftToken: String?,
     ) {
         var answer: StreamingAnswer? = null
         var failure: Throwable? = null
@@ -528,13 +718,13 @@ class ConversationService(
             }
             if (snapshot.status == TaskStatus.STOPPING || snapshot.status.isTerminal) throw CancellationException("generation stopped")
             currentCoroutineContext().ensureActive()
-            userMessage?.let { chats.appendNode(chatId, it) }
+            userMessage?.let { chats.appendNode(chatId, it, draftToken = draftToken) }
             for ((speakerIndex, speaker) in speakers.withIndex()) {
                 val (turnIndex, interjectCharacterId) = speaker
                 answer = null
                 activeProvider = null
                 completed = false
-                if (speakerIndex > 0) delay(delayMs.toLong())
+                if (turnIndex != null) beginGroupTurn(taskId, chatId, turnIndex, if (speakerIndex > 0) delayMs else 0)
                 currentCoroutineContext().ensureActive()
                 val storedSession = chats.getSession(chatId) ?: throw StError.NotFound(chatId)
                 val throughOrder = regeneration?.target?.orderIndex?.minus(1) ?: Long.MAX_VALUE
@@ -547,16 +737,12 @@ class ConversationService(
                     if (current == null || current.chatId != chatId || current.orderIndex != regeneration.target.orderIndex ||
                         current.selected != regeneration.target.selected) throw StError.Conflict("regeneration target changed before dispatch")
                 }
-                if (turnIndex != null) {
+                val groupSpeaker = if (turnIndex != null) {
                     if (!session.isGroup || interjectCharacterId !in session.memberIds) {
                         throw StError.Conflict("scheduled member was removed or chat is no longer a group")
                     }
-                    if (content.getCharacter(interjectCharacterId!!) == null) throw StError.NotFound("scheduled character $interjectCharacterId")
-                    updateProgress(taskId) { progress -> progress.copy(currentTurnIndex = turnIndex,
-                        turns = progress.turns.mapIndexed { index, turn ->
-                            if (index == turnIndex) turn.copy(status = GroupTurnStatus.RUNNING) else turn
-                        }) }
-                }
+                    content.getCharacter(interjectCharacterId!!) ?: throw StError.NotFound("scheduled character $interjectCharacterId")
+                } else null
                 val member = interjectCharacterId?.let { session.memberSettings[it] }
                 val assistantPlan = prepareAssistant(session, providerOverride, throughOrder)
                 val sourceTools = if (assistantPlan == null) prepareSourceTools(session, interjectCharacterId) else null
@@ -569,7 +755,7 @@ class ConversationService(
                     extra = providerOverride.extra + (member?.reasoningEffort?.let { mapOf("reasoning_effort" to it) } ?: emptyMap()),
                 ))
                 activeProvider = provider
-                val searchPlan = resolveSearch(session, provider, webSearch)
+                val searchPlan = resolveSearch(session, interjectCharacterId, provider, webSearch)
                 val providerTools = provider.toolsJson?.let { Jsonx.json.parseToJsonElement(it) as? JsonArray
                     ?: throw StError.Validation("tools must be an array") } ?: JsonArray(emptyList())
                 val configuredTools = if (assistantPlan != null) {
@@ -584,7 +770,13 @@ class ConversationService(
                 val hasSearchTool = configuredTools.any { (it as? JsonObject)?.get("function")?.let { fn ->
                     (fn as? JsonObject)?.get("name") == JsonPrimitive("web_search") } == true }
                 if (hasSearchTool && searchPlan.session == null) throw StError.Validation("independent search tool requires this request's explicit independent search permission")
+                if (searchPlan.session != null && "web_search" in boundTools?.categories.orEmpty())
+                    throw StError.Conflict("助手工具与联网搜索重名，请停用同名工具")
                 val deepSeekWeb = if (searchPlan.deepSeek) com.simpletavern.core.llm.DeepSeekWebClient(provider, searchPlan.searchEnabled, searchPlan.fetchEnabled) else null
+                if (deepSeekWeb != null && configuredTools.any { spec ->
+                        val fn = (spec as? JsonObject)?.get("function") as? JsonObject
+                        (fn?.get("name") as? JsonPrimitive)?.contentOrNull?.let(deepSeekWeb::handles) == true
+                    }) throw StError.Conflict("已配置的工具与 DeepSeek 联网工具重名")
                 val requestTools = if (deepSeekWeb != null) JsonArray(configuredTools + deepSeekWeb.definitions).toString() else if (searchPlan.session != null) JsonArray(configuredTools.filterNot { spec ->
                     (spec as? JsonObject)?.get("function")?.let { (it as? JsonObject)?.get("name") } == JsonPrimitive("web_search")
                 } + WebSearchService.TOOL).toString() else configuredTools.takeIf { it.isNotEmpty() }?.toString()
@@ -608,13 +800,14 @@ class ConversationService(
                     ContextTokens.requireFits(contextTokenBudget, messages, ContextTokens.output(provider), requestTools)
                     val requestId = if (speakerIndex == 0 && round == 0) taskId else id()
                     val assistantId = id()
-                    val meta = GenerationMetadata(requestId = requestId, chatId = chatId, messageId = assistantId,
+                    val meta = GenerationMetadata(requestId = requestId, chatId = chatId, messageId = assistantId, generationTaskId = taskId,
                         provider = provider.providerId, protocol = provider.protocol.name, requestedModel = provider.model,
                         webSearchMode = if (searchPlan.native) "native" else if (searchPlan.session != null) "independent" else "disabled",
                         webSearchProvider = searchPlan.session?.provider ?: provider.protocol.name.takeIf { searchPlan.native },
                         startedAt = now(), status = "running")
                     val initial = MessageCandidate(id = assistantId, role = ChatRole.assistant, content = "",
                         characterId = interjectCharacterId ?: session.characterId.takeUnless { session.isGroup || assistantPlan != null },
+                        senderName = groupSpeaker?.name, senderAvatar = groupSpeaker?.avatarRelativePath,
                         generationMetadataJson = Jsonx.encode(meta), createdAt = now())
                     val current = StreamingAnswer(chatId, requestId, initial, meta)
                     chatLocks.getOrPut(chatId) { Mutex() }.withLock {
@@ -656,7 +849,11 @@ class ConversationService(
                             fileSession.stream(req, beforeExecute,
                                 onFileTransfers = { transfers -> current.lock.withLock { current.fileTransfers = transfers } }).collect { ev ->
                                 when (ev) {
-                                    is StreamEvent.Delta -> { current.delta(ev); flow.tryEmit(ev) }
+                                    is StreamEvent.Delta -> {
+                                        current.delta(ev)
+                                        flow.tryEmit(if (groupSpeaker == null) ev else ev.copy(
+                                            candidateId = assistantId, characterId = groupSpeaker.id))
+                                    }
                                     is StreamEvent.Usage -> {
                                         val captured = TokenRequestAccounting.safeTokens(ev.usage, provider.credentialMaterials)
                                         current.lock.withLock { current.usage = captured }
@@ -673,7 +870,7 @@ class ConversationService(
                                         receivedDone = true
                                         ev.usage?.let { u -> current.lock.withLock { current.usage = TokenRequestAccounting.safeTokens(u, provider.credentialMaterials) } }
                                         continuation = ev.continuation
-                                        current.complete(ev)
+                                        current.complete(ev, calls)
                                     }
                                     is StreamEvent.Error -> throw StError.Provider(ev.message)
                                 }
@@ -684,18 +881,22 @@ class ConversationService(
                     if (!receivedDone) throw StError.Provider("generation stream ended without completion")
                     if (calls.isEmpty() && !continuation) { completed = true; break }
                     if (round == maxTurns - 1) throw StError.Provider("tool round limit reached")
-                    val toolCalls = buildJsonArray {
-                        calls.forEach { call -> add(buildJsonObject {
-                            put("id", call.callId); put("type", "function")
-                            put("function", buildJsonObject { put("name", call.name); put("arguments", call.argumentsJson) })
-                        }) }
-                    }.takeIf { calls.isNotEmpty() }?.toString()
-                    current.lock.withLock { current.callsJson = toolCalls }
                     val toolMessage = current.flush("awaiting_tools")
-                    val projected = memory.previewMessageContentRegex(chatId, toolMessage.id)
-                    messages += contextBuilder.renderContinuation(session, ContextMessage(ChatRole.assistant, projected.content,
-                        toolCallsJson = toolCalls, providerTurn = current.providerTurn, reasoningContent = toolMessage.reasoningContent,
-                        attachments = toolMessage.images + toolMessage.attachments, sourceCreatedAt = toolMessage.createdAt))
+                    // A live Gemini tool exchange must be returned intact, including the original
+                    // text parts, thought signatures and calls that may have no ID. Projecting it
+                    // as edited history would lose the structured response for the pending batch.
+                    val activeGemini = calls.isNotEmpty() &&
+                        current.providerTurn?.protocol == LlmProtocol.GEMINI_GENERATE_CONTENT
+                    val turn = ContextMessage(ChatRole.assistant, toolMessage.content,
+                        toolCallsJson = toolMessage.toolCallsJson, providerTurn = current.providerTurn,
+                        reasoningContent = toolMessage.reasoningContent, attachments = toolMessage.images + toolMessage.attachments,
+                        sourceCreatedAt = toolMessage.createdAt)
+                    messages += if (activeGemini) turn else {
+                        val projected = memory.previewMessageContentRegex(chatId, toolMessage.id)
+                        val unchanged = projected.content == turn.content && projected.reasoningContent == turn.reasoningContent
+                        contextBuilder.renderContinuation(session, turn.copy(content = projected.content,
+                            reasoningContent = projected.reasoningContent, providerTurn = turn.providerTurn.takeIf { unchanged }))
+                    }
                     for ((callIndex, call) in calls.withIndex()) {
                         currentCoroutineContext().ensureActive()
                         flow.tryEmit(call)
@@ -730,6 +931,7 @@ class ConversationService(
                                 if (task.status == TaskStatus.STOPPING || task.status.isTerminal) throw CancellationException("group stopped")
                                 val saved = answer!!.flush("succeeded")
                                 updateProgress(taskId) { progress -> progress.copy(currentTurnIndex = null,
+                                    paused = progress.pauseRequested, pauseRequested = false,
                                     turns = progress.turns.mapIndexed { index, turn ->
                                         if (index == turnIndex) turn.copy(status = GroupTurnStatus.SUCCEEDED) else turn
                                     }) }
@@ -764,7 +966,7 @@ class ConversationService(
                         failure = error
                         answer?.let { a -> candidate = chats.finishGenerationMetadata(chatId, a.initial.id,
                             a.metadata.copy(status = "failed", usage = a.usage, cost = a.cost,
-                                resolvedModel = a.usage?.resolvedModel, fileTransfers = a.fileTransfers)) }
+                                resolvedModel = a.usage?.resolvedModel, fileTransfers = a.fileTransfers, search = a.search)) }
                     }
                     // A reroll cut off or stopped part way keeps what arrived as a new version too, as a new reply
                     // does; one that cannot be committed stays where it was written.
@@ -823,7 +1025,7 @@ class ConversationService(
                         if (status == TaskStatus.SUCCEEDED) status = TaskStatus.FAILED
                         answer?.let { a -> candidate = chats.finishGenerationMetadata(chatId, a.initial.id,
                             a.metadata.copy(status = status.name.lowercase(), usage = a.usage, cost = a.cost,
-                                resolvedModel = a.usage?.resolvedModel, fileTransfers = a.fileTransfers)) }
+                                resolvedModel = a.usage?.resolvedModel, fileTransfers = a.fileTransfers, search = a.search)) }
                     }
                     val error = failure?.let { safeError(it, activeProvider) }
                     finishProgress(taskId, status)
@@ -837,7 +1039,11 @@ class ConversationService(
                         candidate?.generationMetadataJson?.let { Jsonx.decodeOrNull<GenerationMetadata>(it) })
                   }
                   // Publish terminal events only after the transaction has committed.
-                  notification?.let { (error, done) -> error?.let { flow.tryEmit(it) }; flow.tryEmit(done) }
+                  notification?.let { (error, done) ->
+                      error?.let { flow.tryEmit(it) }
+                      // The terminal event represents this candidate only, not sources from earlier rounds.
+                      flow.tryEmit(done.copy(search = done.metadata?.search))
+                  }
                 }
             }
         }

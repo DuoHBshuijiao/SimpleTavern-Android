@@ -14,6 +14,12 @@ object Mappers {
         fields.putIfAbsent("knowledgeGraphBeforeLastRole", JsonPrimitive(role))
         fields.putIfAbsent("sessionSystemPromptEnabled", JsonPrimitive(true))
         fields.putIfAbsent("worldBookSelectionMode", JsonPrimitive("merge"))
+        // Desktop imports made before per-chat regex ordering was typed kept that map in extraJson.
+        (source?.get("contentRegexOrderByRuleId") as? JsonObject)?.let { order ->
+            if (order.values.all { (it as? JsonPrimitive)?.intOrNull != null })
+                fields.putIfAbsent("contentRegexOrderByRuleId", order)
+        }
+        fields.putIfAbsent("contentRegexOrderByRuleId", JsonObject(emptyMap()))
         return JsonObject(fields)
     }
 

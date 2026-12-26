@@ -1,10 +1,10 @@
 package com.simpletavern.app.stage.pages
 
 import android.app.Application
+import com.simpletavern.app.CoreDatabaseTest
 import android.os.Looper
 import com.simpletavern.app.stage.ledger.FullEditorSearch
 import com.simpletavern.core.api.SimpleTavernCore
-import com.simpletavern.core.data.db.AppDatabase
 import com.simpletavern.core.model.CharacterCard
 import com.simpletavern.testing.fakes.FakeAndroidKeyStore
 import kotlinx.coroutines.CoroutineScope
@@ -25,16 +25,13 @@ import org.robolectric.annotation.Config
 /** What the M1a ledger pages write, without their screens: the character form, Persona switching, search. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], application = Application::class)
-class PagesTest {
+class PagesTest : CoreDatabaseTest() {
     private val app get() = RuntimeEnvironment.getApplication()
     private val at = "2026-11-02T00:00:00Z"
 
     @Before fun open() {
         FakeAndroidKeyStore.install()
         app.applicationInfo.nativeLibraryDir = app.filesDir.resolve("native").path
-        listOf(SimpleTavernCore::class.java, AppDatabase::class.java).forEach {
-            it.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
-        }
     }
 
     private fun <T> onCore(block: suspend (SimpleTavernCore) -> T): T {

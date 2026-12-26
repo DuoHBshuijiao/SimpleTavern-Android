@@ -60,6 +60,24 @@ class GeminiCachedContext internal constructor(val metadata: GeminiCacheMetadata
         if (value.name != metadata.name || value.model != metadata.model) throw StError.Provider("cache identity changed during TTL update")
         return GeminiCachedContext(value, owner, prefix, files, contentMode)
     }
+    /** Public capability only. An explicit cache must not confer new tool permissions on a later request. */
+    val webSearchMode: String
+        get() {
+            val tools = (prefix["tools"] as? JsonArray).orEmpty()
+            val native = tools.any { "google_search" in it.jsonObject }
+            val independent = tools.any { tool ->
+                (tool.jsonObject["functionDeclarations"] as? JsonArray).orEmpty().any {
+                    it.jsonObject["name"] == JsonPrimitive("web_search")
+                }
+            }
+            return when {
+                native && independent -> "conflict"
+                native -> "native"
+                independent -> "independent"
+                else -> "disabled"
+            }
+        }
+
     fun forGeneration(mode: GeminiCacheContentMode) = GeminiCachedContext(metadata, owner, prefix, files, mode)
     internal fun apply(provider: ProviderConfig, body: JsonObject, currentFiles: GeminiCacheFiles? = null): JsonObject {
         requireOwner(provider)
@@ -67,6 +85,9 @@ class GeminiCachedContext internal constructor(val metadata: GeminiCacheMetadata
             throw StError.Conflict("cached context has expired; explicitly create a new cache")
         if (files?.available() == false) throw StError.Conflict("cached source files have expired; explicitly create a new cache")
         if (contentMode == GeminiCacheContentMode.PREPEND) {
+            // Preserve ordinary PREPEND semantics. Search permission must come from this request.
+            if (body["tools"] == null && webSearchMode != "disabled")
+                throw StError.Conflict("cached search tools are not enabled for this request")
             if (listOf("systemInstruction", "tools").any { body[it] != null && body[it] != prefix[it] })
                 throw StError.Conflict("cached system or tools differ from the current request")
             val contents = body["contents"] as? JsonArray ?: throw StError.Validation("Gemini contents missing")
@@ -151,7 +172,8 @@ class GeminiCacheClient(http: OkHttpClient = OkHttpClient.Builder()
             })
             if (contents.any { it.role == ChatRole.system }) throw StError.Validation("pass cached system separately from content history")
             if (contents.size > 4096) throw StError.Validation("cached history exceeds message budget")
-            if (contents.isNotEmpty()) put("contents", ProtocolMessages.gemini(contents, provider))
+            if (contents.isNotEmpty()) ProtocolMessages.gemini(contents, provider)
+                .takeIf { it.isNotEmpty() }?.let { put("contents", it) }
         }
         if (prefix.isEmpty()) throw StError.Validation("cache requires a nonempty context prefix")
         val model = route(provider).requestModel(provider.model)

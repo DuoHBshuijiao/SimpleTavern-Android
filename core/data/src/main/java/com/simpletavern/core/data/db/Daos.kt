@@ -97,6 +97,35 @@ interface MessageDao {
     @Query("SELECT * FROM message_nodes WHERE chatId = :chatId ORDER BY orderIndex ASC LIMIT :limit OFFSET :offset")
     suspend fun pageNodes(chatId: String, limit: Int, offset: Int): List<MessageNodeEntity>
 
+    /** Only exceptions to one selected node per visible message. No history bodies cross the cursor. */
+    data class TranscriptException(
+        val nodeOrder: Long, val candidateId: String?, val hidden: Boolean,
+        val callsJson: String?, val followingAssistant: String?,
+    )
+
+    // Without an explicit node lookup SQLite can scan every candidate in the chat for every node.
+    @Query("""
+        SELECT * FROM (
+            SELECT n.orderIndex AS nodeOrder, c.id AS candidateId,
+                CASE WHEN c.id IS NULL OR c.role NOT IN ('user','assistant','system') OR
+                    (trim(c.content, :spaces) = '' AND trim(ifnull(c.reasoningContent, ''), :spaces) = ''
+                     AND c.imagesJson = '[]' AND c.attachmentsJson = '[]')
+                    THEN 1 ELSE 0 END AS hidden,
+                CASE WHEN c.role = 'assistant' THEN c.toolCallsJson END AS callsJson,
+                CASE WHEN c.role = 'assistant' AND c.toolCallsJson IS NOT NULL THEN (
+                    SELECT CASE WHEN d.role = 'assistant' THEN d.id END
+                    FROM message_nodes m JOIN message_candidates d INDEXED BY index_message_candidates_nodeId
+                        ON d.nodeId = m.id AND d.chatId = m.chatId AND d.candidateIndex = m.selectedIndex
+                    WHERE m.chatId = n.chatId AND m.orderIndex > n.orderIndex AND d.role != 'tool'
+                    ORDER BY m.orderIndex LIMIT 1
+                ) END AS followingAssistant
+            FROM message_nodes n LEFT JOIN message_candidates c INDEXED BY index_message_candidates_nodeId
+                ON c.nodeId = n.id AND c.chatId = n.chatId AND c.candidateIndex = n.selectedIndex
+            WHERE n.chatId = :chatId AND n.orderIndex < :before
+        ) WHERE hidden = 1 OR callsJson IS NOT NULL ORDER BY nodeOrder
+    """)
+    suspend fun transcriptExceptions(chatId: String, before: Long, spaces: String): List<TranscriptException>
+
     @Query("SELECT * FROM message_nodes WHERE chatId = :chatId ORDER BY orderIndex DESC LIMIT :limit")
     suspend fun latestNodes(chatId: String, limit: Int): List<MessageNodeEntity>
 
@@ -132,6 +161,9 @@ interface MessageDao {
 
     @Query("DELETE FROM message_nodes WHERE id=:id")
     suspend fun deleteNode(id: String)
+
+    @Query("UPDATE message_nodes SET parentNodeId=:replacement WHERE chatId=:chatId AND parentNodeId IN (:removed)")
+    suspend fun relinkChildren(chatId: String, removed: List<String>, replacement: String)
 
     @Query("UPDATE message_nodes SET parentNodeId=:parentNodeId WHERE chatId=:chatId AND parentNodeId=:nodeId")
     suspend fun reparentChildren(chatId: String, nodeId: String, parentNodeId: String?)
@@ -219,8 +251,11 @@ interface WorldBookDao {
     @Query("SELECT * FROM world_books ORDER BY name ASC")
     suspend fun list(): List<WorldBookEntity>
 
-    @Query("SELECT id, globalActive, sourceNamespace, sessionChatIdsJson FROM world_books ORDER BY name ASC")
+    @Query("SELECT id, name, globalActive, sourceNamespace, sessionChatIdsJson FROM world_books ORDER BY name ASC, id ASC")
     suspend fun activationMetadata(): List<WorldBookActivationMetadata>
+
+    @Query("UPDATE world_books SET sessionChatIdsJson=:ids, updatedAt=:at WHERE id=:id")
+    suspend fun updateSessionIds(id: String, ids: String, at: String): Int
 
     @Query("SELECT * FROM world_books WHERE id IN (:ids)")
     suspend fun getByIds(ids: List<String>): List<WorldBookEntity>
@@ -228,6 +263,7 @@ interface WorldBookDao {
 
 data class WorldBookActivationMetadata(
     val id: String,
+    val name: String,
     val globalActive: Boolean,
     val sourceNamespace: String?,
     val sessionChatIdsJson: String,
@@ -249,6 +285,9 @@ interface MemoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSummaryJob(entity: MemorySummaryJobEntity)
 
+    @Query("SELECT id FROM memory_summary_jobs WHERE chatId = :chatId ORDER BY createdAt DESC, rowid DESC LIMIT 1")
+    suspend fun latestSummaryId(chatId: String): String?
+
     @Query("SELECT * FROM memory_summary_jobs WHERE chatId = :chatId ORDER BY createdAt DESC")
     suspend fun listSummaryJobs(chatId: String): List<MemorySummaryJobEntity>
 
@@ -264,6 +303,28 @@ interface MemoryDao {
 
 @Dao
 interface MvuDao {
+    /** A streaming checkpoint only touches chats.updatedAt. Settings writes replace the row. */
+    @Query("SELECT rowid FROM chats WHERE id=:chatId")
+    suspend fun chatRowId(chatId: String): Long?
+
+    @Query("SELECT id, characterId, isGroup, memberIdsJson, overridesJson, createdAt, sourceNamespace, sourceId, forkedFromChatId FROM chats WHERE id=:chatId")
+    suspend fun panelChat(chatId: String): MvuChatRow?
+
+    @Query("SELECT c.isGroup, c.sourceNamespace, a.mvuEnabled, a.sourceNamespace AS ownerNamespace FROM chats c JOIN characters a ON a.id=c.characterId WHERE c.id=:chatId")
+    suspend fun stripFlags(chatId: String): MvuStripFlags?
+
+    @Query("SELECT id, name, mvuEnabled, mvuMode, mvuDirective, createdAt, updatedAt, sourceNamespace, sourceId FROM characters WHERE id IN (:ids)")
+    suspend fun panelCharacters(ids: List<String>): List<MvuCharacterRow>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM tasks WHERE chatId=:chatId AND kind IN ('MVU_UPDATE','KG_UPDATE') AND status NOT IN ('SUCCEEDED','FAILED','STOPPED','INTERRUPTED'))")
+    suspend fun maintenanceRunning(chatId: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM tasks WHERE chatId=:chatId AND kind IN ('CHAT_GENERATION','GROUP_GENERATION') AND status NOT IN ('SUCCEEDED','FAILED','STOPPED','INTERRUPTED'))")
+    suspend fun generationRunning(chatId: String): Boolean
+
+    @Query("SELECT * FROM mvu_work_logs WHERE chatId=:chatId ORDER BY timestamp DESC, id DESC LIMIT :limit")
+    fun observeLogs(chatId: String, limit: Int): Flow<List<MvuWorkLogEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertState(entity: MvuStateEntity)
 
@@ -295,6 +356,12 @@ interface MvuDao {
     suspend fun deleteLogs(chatId: String): Int
 }
 
+data class MvuChatRow(val id: String, val characterId: String, val isGroup: Boolean, val memberIdsJson: String,
+    val overridesJson: String, val createdAt: String, val sourceNamespace: String?, val sourceId: String?, val forkedFromChatId: String?)
+data class MvuStripFlags(val isGroup: Boolean, val sourceNamespace: String?, val mvuEnabled: Boolean, val ownerNamespace: String?)
+data class MvuCharacterRow(val id: String, val name: String, val mvuEnabled: Boolean, val mvuMode: String,
+    val mvuDirective: String?, val createdAt: String, val updatedAt: String, val sourceNamespace: String?, val sourceId: String?)
+
 @Dao
 interface AttachmentDao {
     @Query("SELECT * FROM attachments WHERE relativePath = :path LIMIT 1")
@@ -317,9 +384,16 @@ interface AttachmentDao {
     @Query("DELETE FROM attachments WHERE id = :id")
     suspend fun delete(id: String): Int
 
-    /** Files sent in sessions, newest first (feature F06). */
-    @Query("SELECT * FROM attachments WHERE chatId IS NOT NULL ORDER BY createdAt DESC LIMIT :limit OFFSET :offset")
-    suspend fun recent(limit: Int, offset: Int): List<AttachmentEntity>
+    /** Filter before paging so a run of unsupported media cannot hide older files. */
+    @Query("""
+        SELECT * FROM attachments
+        WHERE chatId IS NOT NULL AND (
+            lower(trim(mimeType)) LIKE 'text/%' OR
+            lower(trim(substr(mimeType, 1, instr(mimeType || ';', ';') - 1))) IN (:types)
+        )
+        ORDER BY createdAt DESC, id DESC LIMIT :limit OFFSET :offset
+    """)
+    suspend fun recent(limit: Int, offset: Int, types: Set<String>): List<AttachmentEntity>
 }
 
 @Dao
@@ -421,6 +495,8 @@ interface ImportDao {
     @Query("SELECT * FROM source_blobs WHERE namespace = :ns ORDER BY sourcePath ASC")
     suspend fun sourceBlobs(ns: String): List<SourceBlobEntity>
 
+    @Query("SELECT sourcePath FROM source_blobs WHERE namespace = :namespace AND sourcePath != ''")
+    fun activeDraftIds(namespace: String): kotlinx.coroutines.flow.Flow<List<String>>
     @Query("SELECT DISTINCT namespace FROM source_blobs ORDER BY namespace ASC")
     suspend fun sourceNamespaces(): List<String>
 }
@@ -650,6 +726,19 @@ interface UsageDao {
 interface ContentRegexDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: ContentRegexRecordEntity)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM content_regex_records WHERE chatId = :chatId AND queueStatus IN ('pending', 'consumed'))")
+    suspend fun hasBranchExtractions(chatId: String): Boolean
+
+    @Query("""SELECT r.* FROM content_regex_records r
+        JOIN message_candidates c ON c.id = r.messageId AND c.chatId = r.chatId AND c.nodeId = r.nodeId
+        JOIN message_nodes n ON n.id = r.nodeId AND n.chatId = r.chatId AND n.orderIndex = r.orderIndex
+        WHERE r.chatId = :chatId AND r.messageId IN (:ids) AND r.sourceText = c.content
+          AND (r.queueStatus = 'consumed' OR (r.queueStatus = 'pending' AND c.candidateIndex = n.selectedIndex))""")
+    suspend fun branchExtractions(chatId: String, ids: List<String>): List<ContentRegexRecordEntity>
+
+    @Insert
+    suspend fun insertBranchExtractions(rows: List<ContentRegexRecordEntity>)
 
     @Query("UPDATE content_regex_records SET orderIndex = orderIndex + :delta WHERE chatId = :chatId AND orderIndex >= :fromOrder")
     suspend fun shiftOrders(chatId: String, fromOrder: Long, delta: Long)

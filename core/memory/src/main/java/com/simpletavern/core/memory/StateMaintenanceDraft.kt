@@ -5,6 +5,14 @@ import com.simpletavern.core.model.*
 import java.util.UUID
 import kotlinx.serialization.json.*
 
+/** Retain tombstones locally to enforce ID and edge integrity, never present them as model input. */
+internal fun KnowledgeGraph.activeForPrompt(): KnowledgeGraph {
+    val active = entities.filterNot { it.deleted }
+    val ids = active.mapTo(mutableSetOf()) { it.id }
+    val removed = entities.filter { it.deleted }.mapTo(mutableSetOf()) { it.id }
+    return copy(entities = active, relations = relations.filter { it.subject in ids && it.`object` !in removed })
+}
+
 /** All tools are task-local. No database, shell, network or credential is exposed here. */
 internal class StateMaintenanceDraft(
     val chatId: String,
@@ -51,8 +59,10 @@ internal class StateMaintenanceDraft(
         if (maintainMvu) addAll(listOf("mvu_get_session_state", "mvu_define_table", "mvu_set_cell"))
         if (maintainMvu && rules != null) addAll(listOf("chat_content_regex_manage", "character_content_regex_manage"))
         if (maintainKg) addAll(listOf("kg_upsert_entity", "kg_delete_entity", "kg_upsert_relation", "kg_get_context", "kg_query"))
-        add("mvu_get_chat_context")
-        add("read_mvu_logs")
+        if (maintainMvu) {
+            add("mvu_get_chat_context")
+            add("read_mvu_logs")
+        }
     }
 
     fun execute(name: String, raw: String): String {
@@ -82,7 +92,7 @@ internal class StateMaintenanceDraft(
                 "kg_upsert_relation" -> upsertRelation(args)
                 "kg_get_context" -> {
                     args.allow()
-                    buildJsonObject { put("graph", Jsonx.json.parseToJsonElement(Jsonx.encode(kg ?: KnowledgeGraph(chatId)))) }
+                    buildJsonObject { put("graph", Jsonx.json.parseToJsonElement(Jsonx.encode(kg?.activeForPrompt() ?: KnowledgeGraph(chatId)))) }
                 }
                 "kg_query" -> query(args)
                 "chat_content_regex_manage" -> rules!!.manage(false, args)
@@ -153,15 +163,16 @@ internal class StateMaintenanceDraft(
         if (type !in entityTypes) throw StError.Validation("invalid entity type")
         val properties = args["properties"]?.let { raw ->
             val obj = raw as? JsonObject ?: throw StError.Validation("properties must be an object")
-            if (obj.size > 100) throw StError.Validation("too many properties")
+            if (obj.size > 64) throw StError.Validation("too many properties")
             obj.mapValues { (key, value) ->
                 if (key.isBlank() || key.length > 200) throw StError.Validation("invalid property name")
-                (value as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.length <= 8_000 }
+                (value as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.length <= 4_000 }
                     ?: throw StError.Validation("properties must be bounded strings")
             }
         } ?: emptyMap()
         val graph = kg ?: KnowledgeGraph(chatId)
-        val existing = graph.entities.firstOrNull { it.name == name && it.type == type && !it.deleted }
+        val key = GraphValidation.key(name, type)
+        val existing = graph.entities.firstOrNull { !it.deleted && GraphValidation.key(it.name, it.type) == key }
         val entity = existing?.copy(properties = existing.properties + properties,
             firstMentionedAt = existing.firstMentionedAt ?: sourceMessageId)
             ?: KgEntity(id(), name, type, properties, sourceMessageId)
@@ -184,7 +195,7 @@ internal class StateMaintenanceDraft(
         val sourceMessageId = sourceMessage(args)
         val subject = args.text("subject_id")
         val predicate = args.text("predicate")
-        val objectId = args.text("object_id")
+        val objectId = args.text("object_id", max = 4000)
         val confidence = args["confidence"]?.let { (it as? JsonPrimitive)?.takeUnless { p -> p.isString }?.doubleOrNull
             ?: throw StError.Validation("confidence must be a number") } ?: 1.0
         if (!confidence.isFinite() || confidence !in 0.0..1.0) throw StError.Validation("confidence must be 0..1")
@@ -207,8 +218,8 @@ internal class StateMaintenanceDraft(
         val predicate = args.optionalText("relation_type")
         val type = args.optionalText("type")
         if (type != null && type !in entityTypes) throw StError.Validation("invalid entity type")
-        val graph = kg ?: KnowledgeGraph(chatId)
-        val entities = graph.entities.filter { !it.deleted && (name == null || it.name.contains(name)) && (type == null || it.type == type) }
+        val graph = kg?.activeForPrompt() ?: KnowledgeGraph(chatId)
+        val entities = graph.entities.filter { (name == null || it.name.contains(name)) && (type == null || it.type == type) }
         val ids = entities.map { it.id }.toSet()
         return buildJsonObject {
             put("entities", Jsonx.json.parseToJsonElement(Jsonx.encode(entities)))
@@ -291,7 +302,7 @@ internal class StateMaintenanceDraft(
     }.toString()
 
     companion object {
-        val entityTypes = setOf("人物", "地点", "物品", "势力", "事件")
+        val entityTypes = GraphValidation.types
         private fun id() = UUID.randomUUID().toString().replace("-", "")
     }
 }

@@ -186,7 +186,8 @@ internal object ModelCatalog {
             val mode = value as? JsonObject ?: invalid()
             ModelCatalogMode(mode.obj("body") ?: JsonObject(emptyMap()), mode.stringMap("headers"), mode.obj("cost")?.decimals().orEmpty(),
                 mode.obj("extraPricing") ?: JsonObject(emptyMap())) }.orEmpty(),
-        router?.strings("supportedParameters").orEmpty(), router?.obj("cachePricing")?.decimals().orEmpty(), model.text("releaseDate"), source,
+        router?.strings("supportedParameters").orEmpty(), router?.obj("cachePricing")?.decimals(ModelCatalogSources.MAX_PER_TOKEN_SCALE).orEmpty(),
+        model.text("releaseDate"), source,
         model.obj("extraPricing") ?: JsonObject(emptyMap()))
     private fun copyEntry(entry: ModelCatalogEntry) = entry.copy(efforts = entry.efforts.toList(), costPerMillion = entry.costPerMillion.toMap(),
         limits = entry.limits.toMap(), modes = entry.modes.mapValues { (_, m) -> m.copy(body = copyJson(m.body) as JsonObject, headers = m.headers.toMap(),
@@ -204,10 +205,10 @@ internal object ModelCatalog {
     private fun JsonObject.strings(key: String): List<String> = get(key)?.takeIf { it != JsonNull }?.let { value ->
         (value as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: invalid() } ?: invalid() }.orEmpty()
     private fun JsonObject.stringMap(key: String): Map<String, String> = obj(key)?.mapValues { (_, v) -> (v as? JsonPrimitive)?.takeIf { it.isString }?.content ?: invalid() }.orEmpty()
-    private fun JsonObject.decimals(): Map<String, String> = mapValues { (_, v) ->
+    private fun JsonObject.decimals(maxScale: Int = ModelCatalogSources.MAX_DECIMAL_SCALE): Map<String, String> = mapValues { (_, v) ->
         val raw = (v as? JsonPrimitive)?.content ?: invalid()
         val number = raw.takeIf { it.length <= 64 }?.toBigDecimalOrNull() ?: invalid()
-        if (number.signum() < 0 || number.precision() > 64 || number.scale() !in -12..18) invalid()
+        if (number.signum() < 0 || number.precision() > 64 || number.scale() !in -12..maxScale) invalid()
         raw // Preserve the source decimal, including per-token OpenRouter values, without floating point conversion.
     }
     private fun invalid(): Nothing = throw StError.Validation("invalid model catalog or identity")

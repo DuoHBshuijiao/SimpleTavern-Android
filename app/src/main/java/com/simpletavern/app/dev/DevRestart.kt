@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Process
-import com.simpletavern.app.stage.StageActivity
+import com.simpletavern.app.ui.MainActivity
 
 /**
  * Restarts the app's process, so a pending snapshot load or wipe runs before the backend opens
@@ -16,7 +16,7 @@ class DevRestart : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Process.killProcess(intent.getIntExtra(EXTRA_PID, -1))
-        startActivity(Intent(this, StageActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         finish()
         Runtime.getRuntime().exit(0)
     }

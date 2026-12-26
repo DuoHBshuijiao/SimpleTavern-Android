@@ -1,5 +1,26 @@
 package com.simpletavern.app.stage.session
 
+import com.simpletavern.app.stage.ledger.Ledger
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.simpletavern.app.stage.pages.AccountBackend
+import com.simpletavern.app.stage.pages.AccountKind
+import com.simpletavern.app.stage.pages.AccountSessions
+import com.simpletavern.app.stage.pages.accountLabel
+import com.simpletavern.core.api.ProviderOAuthStatus
+import com.simpletavern.app.stage.pages.DefaultConnectionPage
+import com.simpletavern.app.stage.pages.SessionFastRow
+import com.simpletavern.app.stage.pages.QueryField
+import com.simpletavern.core.api.DefaultConnection
+import com.simpletavern.core.api.PromptCacheChoice
+import com.simpletavern.core.api.PromptCacheEditor
+import com.simpletavern.app.stage.ledger.LedgerButton
+import com.simpletavern.app.stage.ledger.LedgerButtons
+import com.simpletavern.app.stage.ledger.LedgerNote
+import com.simpletavern.app.stage.ledger.LedgerRow
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
@@ -21,10 +42,14 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,17 +62,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.simpletavern.core.api.SimpleTavernCore
+import com.simpletavern.core.data.CredentialStore
 import com.simpletavern.core.llm.ProviderHttpOptions
+import com.simpletavern.core.model.AwsBedrockCredentials
 import com.simpletavern.core.model.ModelPreset
+import com.simpletavern.core.model.ProviderModelPage
 import com.simpletavern.core.model.StError
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -79,10 +115,52 @@ class PresetInfo(
 ) {
     /** Signs in with a Google service account (Vertex AI) rather than an API key. */
     val vertex: Boolean get() = config.text("providerId") == VERTEX
+    internal val account = AccountKind.of(config)
+    val bedrock: Boolean get() = config.text("providerId") == BEDROCK || protocol == CONVERSE ||
+        BedrockSettings.regionFromBase(baseUrl) != null
+    val sigV4: Boolean get() = config.text("authStyle").trim().replace('-', '_').equals("aws_sigv4", ignoreCase = true)
 }
 
 /** The backend's provider id for Vertex AI presets. */
 const val VERTEX = "google-vertex"
+private const val BEDROCK = "amazon-bedrock"
+private const val CONVERSE = "bedrock_converse"
+
+/** Only the public region, authentication style and the core's credential reference enter preset JSON. */
+class BedrockSettings(val region: String, val sigV4: Boolean, val replacement: AwsBedrockCredentials? = null) {
+    companion object {
+        private val regionPattern = Regex("[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+")
+        private val endpointPattern = Regex("https://bedrock-runtime\\.(${regionPattern.pattern})\\.amazonaws\\.com(?:\\.cn)?/?")
+        fun regionFromBase(base: String): String? = endpointPattern.matchEntire(base)?.groupValues?.get(1)
+    }
+
+    fun configure(config: JSONObject) {
+        val region = region.trim().lowercase()
+        if (!regionPattern.matches(region)) throw StError.Validation("请输入有效的 AWS 区域，例如 us-east-1")
+        val suffix = if (region.startsWith("cn-")) "amazonaws.com.cn" else "amazonaws.com"
+        config.put("providerId", BEDROCK)
+        config.put("providerParams", (config.optJSONObject("providerParams") ?: JSONObject()).put("region", region))
+        config.put("baseUrl", "https://bedrock-runtime.$region.$suffix")
+        config.put("authStyle", if (sigV4) "aws_sigv4" else "bearer")
+        config.put("protocolVariant", if (config.text("protocol") == CONVERSE) "bedrock_converse" else "bedrock")
+    }
+
+    suspend fun credential(core: SimpleTavernCore, config: JSONObject, id: String, key: String): String {
+        if (sigV4 && replacement != null) {
+            replacement.validate()
+            return core.setBedrockAwsCredentials(id, replacement.accessKeyId, replacement.secretAccessKey, replacement.sessionToken)
+        }
+        if (!sigV4 && key.isNotBlank()) {
+            core.setProviderCredential(id, key.trim())
+            return id
+        }
+        val existing = ModelSettings.credentialOf(id, config)
+        if (existing.startsWith(CredentialStore.AWS_PREFIX) != sigV4 || !core.hasProviderCredential(existing)) {
+            throw StError.Validation(if (sigV4) "请填写 AWS 访问密钥 ID 和秘密访问密钥" else "请填写 Bedrock API Key")
+        }
+        return existing
+    }
+}
 
 object ModelSettings {
     /** Thinking depths as the desktop offers them; null is the preset's own. */
@@ -134,24 +212,16 @@ object ModelSettings {
 
     /** Puts session [chatId] on [choice]. Its time of last play is kept: choosing a model is not playing. */
     suspend fun apply(core: SimpleTavernCore, chatId: String, choice: ModelChoice) = withContext(Dispatchers.IO) {
-        val chat = core.getChat(chatId)
-        val p = runCatching { JSONObject(chat.overrides.paramsJson ?: "{}") }.getOrDefault(JSONObject())
-        if (choice.model.isNullOrBlank()) p.remove("model") else p.put("model", choice.model)
-        p.remove("reasoningEffort")
-        if (choice.effort == null) p.remove("reasoning_effort") else p.put("reasoning_effort", choice.effort)
-        core.saveChat(chat.copy(overrides = chat.overrides.copy(presetId = choice.presetId, paramsJson = if (p.length() == 0) null else p.toString())))
+        core.selectSessionModel(chatId, choice.presetId, choice.model, choice.effort)
     }
 
-    /** Whether the app has a connection of its own for sessions that name no preset (desktop's default connection). */
-    suspend fun hasDefaultConnection(core: SimpleTavernCore): Boolean = withContext(Dispatchers.IO) {
-        val s = runCatching { JSONObject(core.getSettingsJson() ?: "{}") }.getOrDefault(JSONObject())
-        val llm = s.optJSONObject("llm") ?: s
-        llm.text("baseUrl").isNotBlank() && (llm.text("model").isNotBlank() || llm.text("defaultModel").isNotBlank())
-    }
+    suspend fun hasDefaultConnection(core: SimpleTavernCore): Boolean = core.defaultConnection().usable
 
     /** The key stored for [p], shown in its editor. */
     suspend fun keyOf(core: SimpleTavernCore, p: PresetInfo): String =
-        withContext(Dispatchers.IO) { runCatching { core.getProviderCredential(p.credentialId) }.getOrNull().orEmpty() }
+        if (p.account != null) "" else withContext(Dispatchers.IO) {
+            runCatching { core.getProviderCredential(p.credentialId) }.getOrNull().orEmpty()
+        }
 
     class Draft(
         val id: String?,
@@ -166,46 +236,100 @@ object ModelSettings {
         val replayReasoning: Boolean? = null,
         /** Extra request headers, a `name: value` a line (feature M08); null leaves the preset as it is. */
         val headers: String? = null,
+        val bedrock: BedrockSettings? = null,
+        val maxTokenField: String? = null,
+        val expectedUpdatedAt: String? = null,
+        val clearKey: Boolean = false,
+        val modelsChanged: Boolean = true,
+        val promptCache: PromptCacheChoice? = null,
     )
 
-    /** The `name: value` lines of a preset's extra headers. A key must not sit here in plain text: it goes in the key field. */
-    fun parseHeaders(text: String): Map<String, String> = text.lines().map { it.trim() }.filter { it.isNotEmpty() }.associate { line ->
-        val at = line.indexOf(':')
-        if (at <= 0) throw StError.Validation("请求头要写成「名字: 值」：$line")
-        val name = line.substring(0, at).trim()
-        val value = line.substring(at + 1).trim()
-        runCatching { ProviderHttpOptions.validateHeader(name, value) }.onFailure { throw StError.Validation("这个请求头不能用：$name") }
-        if (ProviderHttpOptions.sensitive(name)) throw StError.Validation("「$name」放的是密钥，这里不存明文。Key 写在上面的 API Key 里。")
-        name to value
-    }
+    fun parseHeaders(text: String) = AdvancedConnection.parseHeaders(text)
 
-    fun headersText(config: JSONObject?): String = config?.optJSONObject("headers")?.let { h ->
-        h.keys().asSequence().joinToString("\n") { "$it: ${h.optString(it)}" }
-    }.orEmpty()
+    fun headersText(config: JSONObject?) = AdvancedConnection.headersText(config)
+
+    internal fun changedEndpoint(old: JSONObject, address: String, protocol: String?): Boolean {
+        val before = old.text("protocol").ifBlank { "auto" }
+        return address.trim().trimEnd('/') != old.text("baseUrl").trim().trimEnd('/') ||
+            (protocol != null && !protocol.ifBlank { "auto" }.equals(before, ignoreCase = true))
+    }
 
     /** Saves [d] (the connection fields only; other configuration a preset carries is kept); returns its id. */
     suspend fun save(core: SimpleTavernCore, d: Draft): String = withContext(Dispatchers.IO) {
         val models = d.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        val missing = listOfNotNull("地址".takeIf { d.baseUrl.isBlank() && !d.vertex }, "模型".takeIf { models.isEmpty() },
-            "API Key".takeIf { d.id == null && d.key.isBlank() && !d.vertex })
-        if (missing.isNotEmpty()) throw StError.Validation("还差：" + missing.joinToString("、"))
+        // A new SigV4 connection can read its directory before the user knows any model ID.
+        val directoryOnly = d.id == null && d.bedrock?.sigV4 == true && models.isEmpty()
+        val missing = listOfNotNull("地址".takeIf { d.baseUrl.isBlank() && !d.vertex && d.bedrock == null }, "模型".takeIf { models.isEmpty() && !directoryOnly },
+            "API Key".takeIf { d.id == null && d.key.isBlank() && !d.vertex && d.bedrock == null })
+        if (missing.isNotEmpty()) throw StError.Validation("还差" + missing.joinToString("、") + "。")
         val now = Instant.now().toString()
         val old = d.id?.let { core.getPreset(it) }
-        val config = (old?.configJson?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject())
-        d.protocol?.let { config.put("protocol", it) }
-        // A Vertex preset's address is worked out from its project and region when it is configured.
-        if (!d.vertex || config.text("baseUrl").isBlank()) config.put("baseUrl", d.baseUrl.trim().trimEnd('/').ifBlank { "https://aiplatform.googleapis.com" })
-        d.replayReasoning?.let { if (it) config.put("replayReasoningContent", true) else config.remove("replayReasoningContent") }
-        d.headers?.let { text ->
-            val headers = parseHeaders(text)
-            if (headers.isEmpty()) config.remove("headers") else config.put("headers", JSONObject(headers))
+        if (d.expectedUpdatedAt != null && old?.updatedAt != d.expectedUpdatedAt)
+            throw StError.Conflict("预设已在别处修改，请返回列表后重新打开。")
+        var config = old?.let { runCatching { JSONObject(it.configJson) }.getOrElse {
+            throw StError.Validation("原预设格式无效，已保留原文。")
+        } } ?: JSONObject()
+        if (AccountKind.of(config) != null) throw StError.Validation("请在账号预设中管理订阅登录。")
+        val moved = old != null && !d.vertex && d.bedrock == null && changedEndpoint(config, d.baseUrl, d.protocol)
+        val key = d.key.trim()
+        if (d.clearKey && key.isNotEmpty()) throw StError.Validation("请先取消移除密钥。")
+        if (moved) {
+            if (AdvancedConnection.hasProtectedHeaders(config) || !config.isNull("selectedModel") ||
+                config.text("providerId") in setOf(VERTEX, BEDROCK, "github-copilot", "openai-codex", "openai-chatgpt", "xai-oauth"))
+                throw StError.Validation("预设含有专用配置或凭据，请新建连接后更换服务。")
+            if (key.isBlank() && !d.clearKey)
+                throw StError.Validation("更改地址或协议后，请重新填写密钥或明确移除密钥。")
+            listOf("providerId", "sourceProviderId", "providerParams", "authStyle", "protocolPaths", "protocolVariant",
+                "generationPath", "apiVersion", "supportedProtocols", "defaultProtocol").forEach { config.remove(it) }
         }
-        config.put("model", models.first())
-        config.put("models", JSONArray(models))
+        if (!d.vertex && d.bedrock == null && (old == null || moved)) {
+            val address = runCatching { java.net.URI(d.baseUrl.trim()) }.getOrNull()
+            if (address == null || address.scheme !in setOf("http", "https") || address.host.isNullOrBlank() ||
+                address.rawUserInfo != null || address.rawQuery != null || address.rawFragment != null ||
+                address.port != -1 && address.port !in 1..65535 || address.path?.split('/')?.any { it in setOf(".", "..") } == true)
+                throw StError.Validation("请填写完整的 API 地址，不要带登录信息、查询参数或片段。")
+        }
+        if (key.isNotEmpty() && !d.vertex && d.bedrock?.sigV4 != true) {
+            try { ProviderHttpOptions.validateSecret(key) }
+            catch (_: StError.Validation) { throw StError.Validation("请检查密钥格式，去除空格和换行。") }
+        }
+        d.protocol?.let { config.put("protocol", it) }
+        // Preserve the exact provider metadata for renamed and imported presets.
+        if (old == null || moved) config.put("baseUrl", d.baseUrl.trim().trimEnd('/').ifBlank { "https://aiplatform.googleapis.com" })
+        d.replayReasoning?.let { if (it) config.put("replayReasoningContent", true) else config.remove("replayReasoningContent") }
+        AdvancedConnection.apply(config, d.headers, d.maxTokenField)
+        if (old == null || d.modelsChanged) {
+            models.firstOrNull()?.let { config.put("model", it) }
+            val byId = config.optJSONArray("models")?.let { saved ->
+                (0 until saved.length()).mapNotNull { saved.optJSONObject(it) }.associateBy { it.text("modelId") }
+            }.orEmpty()
+            config.put("models", JSONArray(models.map { byId[it] ?: it }))
+        }
         val id = old?.id ?: UUID.randomUUID().toString().replace("-", "")
-        val name = d.name.trim().ifBlank { models.first() }
-        core.savePreset(old?.copy(name = name, configJson = config.toString(), updatedAt = now) ?: ModelPreset(id, name, config.toString(), now, now))
-        if (d.key.isNotBlank() && !d.vertex) core.setProviderCredential(credentialOf(id, config), d.key.trim())
+        val name = d.name.trim().ifBlank { models.firstOrNull() ?: "AWS Bedrock" }
+        if (old != null && !d.vertex && d.bedrock == null) {
+            // A visible key pasted into an innocuous-looking header must not end up in public JSON.
+            val previous = core.getProviderCredential(credentialOf(old.id, JSONObject(old.configJson)))
+            if (!previous.isNullOrBlank() && previous.length >= 6 &&
+                (name.contains(previous) || config.toString().contains(previous)))
+                throw StError.Validation("请勿将密钥放入名称、地址或请求头。")
+        }
+        d.bedrock?.configure(config)
+        if (d.promptCache != null || moved) {
+            val source = PromptCacheEditor.read(config.toString())
+            if (source.readOnly) throw StError.Validation("请在原来源管理缓存设置。更换地址时请新建预设。")
+            val choice = d.promptCache ?: source.value
+            if (d.promptCache != null || choice.mode.isNotEmpty()) {
+                val next = PromptCacheEditor.update(config.toString(), choice, models.firstOrNull().orEmpty(), d.vertex)
+                if (d.promptCache != null) config = JSONObject(next)
+            }
+        }
+        d.bedrock?.let { config.put("credentialId", it.credential(core, config, id, d.key)) }
+        val updated = old?.copy(name = name, configJson = config.toString(), updatedAt = now)
+            ?: ModelPreset(id, name, config.toString(), now, now)
+        if (!d.vertex && d.bedrock == null && (key.isNotEmpty() || d.clearKey))
+            core.savePresetWithCredential(updated, old?.updatedAt, key)
+        else core.savePreset(updated, old?.updatedAt)
         id
     }
 
@@ -229,50 +353,27 @@ object ModelSettings {
         val now = Instant.now().toString()
         val id = UUID.randomUUID().toString().replace("-", "")
         val config = JSONObject(old.configJson)
-        // A key kept under the old preset's own id goes with the copy under its own.
-        val key = if (p.credentialId == p.id && !p.vertex) core.getProviderCredential(p.id) else null
-        core.savePreset(ModelPreset(id, p.name + "（副本）", config.toString(), now, now))
-        if (!key.isNullOrBlank()) core.setProviderCredential(id, key)
+        if (old.updatedAt != p.updatedAt) throw StError.Conflict("预设已在别处修改，请重新打开。")
+        val key = if (AccountKind.of(config) == null && !p.imported && !p.vertex && !p.bedrock) core.getProviderCredential(p.credentialId) else null
+        AdvancedConnection.detachReferences(config)
+        if (p.bedrock) config.put("credentialId", id)
+        val copy = ModelPreset(id, p.name + "（副本）", config.toString(), now, now)
+        if (!key.isNullOrBlank()) core.savePresetWithCredential(copy, null, key) else core.savePreset(copy)
         id
     }
 
     fun readable(e: Throwable): String = (e as? StError)?.message ?: e.message ?: e.javaClass.simpleName
 }
 
-private val ivory = Color(0xFFE9E1CF)
-private val muted = Color(0x99E9E1CF)
-private val gold = Color(0xFFC9A354)
-private val sheet = Color(0xF5171411)
-private val serif = FontFamily.Serif
+internal fun org.json.JSONObject.text(key: String): String = if (isNull(key)) "" else optString(key)
 
-/**
- * The capsule at the thumb (bottom right): this session's model and thinking depth; a tap opens [ModelPanel].
- * Without a model chosen it asks for one, in gold.
- */
-@Composable
-fun ModelChip(choice: ModelChoice?, presets: List<PresetInfo>, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    val preset = presets.firstOrNull { it.id == choice?.presetId }
-    val model = choice?.model ?: preset?.models?.firstOrNull()
-    // A preset that is not (or no longer) among the text presets plays nothing.
-    val none = preset == null
-    val text = if (none) "选择模型" else listOfNotNull(model ?: "模型", choice?.effort?.let { "思考 " + ModelSettings.effortLabel(it) }).joinToString("  ·  ")
-    BasicText(
-        text,
-        style = TextStyle(fontFamily = serif, fontSize = 13.sp, color = if (none) gold else ivory),
-        maxLines = 1, overflow = TextOverflow.Ellipsis,
-        modifier = modifier
-            .background(Color(0xCC15120F), RoundedCornerShape(20.dp))
-            .border(1.dp, if (none) gold else Color(0x55C9A354), RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 11.dp),
-    )
-}
+private val bodyColor @Composable get() = Ledger.ink
+private val muted @Composable get() = Ledger.muted
+private val accent @Composable get() = Ledger.accent
+private val sheet @Composable get() = Ledger.paper
+private val sans = FontFamily.SansSerif
+private enum class EditorExit { List, Panel }
 
-/**
- * The model panel (scene-spec §15's ledger, the connection part brought forward): a sheet from the bottom, so
- * all of it is under the thumb. Every preset's models, tapped to play on; the thinking depth at the very bottom;
- * presets made, edited (key shown on request, as the desktop does), tested and deleted from here.
- */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelPanel(
@@ -285,34 +386,65 @@ fun ModelPanel(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val sessions: AccountSessions = viewModel()
+    val backend = remember(core) { AccountBackend(core) }
     var presets by remember { mutableStateOf<List<PresetInfo>?>(null) }
     var editing by remember { mutableStateOf<PresetInfo?>(null) }
     var creating by remember { mutableStateOf(false) }
+    var exit by remember { mutableStateOf<EditorExit?>(null) }
     var line by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var reloads by remember { mutableStateOf(0) }
-    LaunchedEffect(reloads) {
-        runCatching { ModelSettings.presets(core) }.onSuccess { presets = it; onPresets(it) }.onFailure { line = ModelSettings.readable(it) to true }
+    var connection by remember { mutableStateOf<DefaultConnection?>(null) }
+    var editDefault by remember { mutableStateOf(false) }
+    var picking by remember { mutableStateOf(false) }
+    var imported by remember { mutableStateOf(false) }
+    var effortOpen by remember { mutableStateOf(false) }
+    var filter by remember { mutableStateOf("") }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(filter) { if (listState.firstVisibleItemIndex != 0) listState.scrollToItem(0) }
+    LaunchedEffect(reloads, chatId, sessions.revision) {
+        try {
+            imported = chatId != null && core.getChat(chatId).sourceNamespace != null
+            presets = ModelSettings.presets(core).also(onPresets)
+            if (!imported) connection = core.defaultConnection()
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { line = "未能读取连接，请重新打开面板。" to true }
     }
+    if (editDefault) {
+        DefaultConnectionPage(core) { editDefault = false; reloads++ }
+        return
+    }
+    fun requestExit(destination: EditorExit) {
+        if (!picking) {
+            if (creating || editing != null) exit = destination else onDismiss()
+        }
+    }
+    BackHandler { requestExit(EditorExit.List) }
     fun pick(c: ModelChoice) {
-        if (chatId == null) return
+        if (chatId == null || picking) return
+        picking = true
+        line = null
         scope.launch {
-            runCatching { ModelSettings.apply(core, chatId, c) }
-                .onSuccess { onChoice(c) }
-                .onFailure { line = ModelSettings.readable(it) to true }
+            try {
+                ModelSettings.apply(core, chatId, c)
+                onChoice(c)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { line = "未能切换，请检查会话和模型预设。" to true }
+            finally { picking = false }
         }
     }
 
     Box(
-        Modifier.fillMaxSize().background(Color(0x66000000))
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onDismiss),
+        Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f))
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { requestExit(EditorExit.Panel) },
         contentAlignment = Alignment.BottomCenter,
     ) {
         Column(
             Modifier
-                .fillMaxWidth()
-                .heightIn(max = 640.dp)
+                .statusBarsPadding().widthIn(max = 640.dp).fillMaxWidth()
+                .heightIn(max = 720.dp)
                 .background(sheet, RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                .border(1.dp, Color(0x40C9A354), RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                .border(1.dp, Ledger.rule, RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
                 .navigationBarsPadding()
                 .imePadding()
@@ -320,50 +452,147 @@ fun ModelPanel(
         ) {
             val edit = editing
             if (edit != null || creating) {
-                PresetEditor(core, edit, onDone = { msg ->
-                    editing = null; creating = false
-                    msg?.let { line = it to false }
-                    reloads++
-                }, onLine = { line = it })
+                PresetEditor(
+                    core, edit, exitRequested = exit != null, line = line,
+                    onBack = { requestExit(EditorExit.List) }, onKeep = { exit = null },
+                    onDone = { msg ->
+                        val dismissPanel = msg == null && exit == EditorExit.Panel
+                        editing = null; creating = false; exit = null
+                        line = msg?.let { it to false }
+                        if (msg != null) reloads++
+                        if (dismissPanel) onDismiss()
+                    },
+                    onLine = { line = it },
+                    onAccount = { provider, clean ->
+                        if (clean) creating = false
+                        sessions.open(backend, provider)
+                    },
+                )
             } else {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                    BasicText(if (chatId == null) "模型预设" else "本局模型", style = TextStyle(fontFamily = serif, fontSize = 17.sp, color = ivory, letterSpacing = 2.sp))
-                    Spacer(Modifier.weight(1f))
-                    Pill("新建预设", false) { creating = true }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText(if (chatId == null) "模型预设" else "会话模型", Modifier.weight(1f), style = Ledger.title,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Pill("新建预设", false) { line = null; creating = true }
+                    BasicText("完成", style = Ledger.action, modifier = Modifier.clickable(role = Role.Button) { requestExit(EditorExit.Panel) }
+                        .padding(horizontal = 12.dp, vertical = 14.dp))
                 }
-                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp)) {
-                    val list = presets
-                    when {
-                        list == null -> Small("读取中…")
-                        list.isEmpty() -> Small("还没有预设。点右上角「新建预设」，填地址、模型和 API Key。")
-                        else -> list.forEach { p ->
-                            Row(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                BasicText(p.name, style = TextStyle(fontFamily = serif, fontSize = 14.sp, color = muted), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                BasicText("编辑", style = TextStyle(fontFamily = serif, fontSize = 13.sp, color = gold), modifier = Modifier.clickable { editing = p }.padding(horizontal = 8.dp, vertical = 4.dp))
-                            }
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (p.models.isEmpty()) Small("这个预设还没有模型，点「编辑」添上。")
-                                p.models.forEach { m ->
-                                    val on = choice?.presetId == p.id && (choice.model ?: p.models.firstOrNull()) == m
-                                    Pill(m, on) { pick(ModelChoice(p.id, m, choice?.effort)) }
-                                }
+                line?.let { (message, bad) ->
+                    BasicText(message, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                        style = if (bad) Ledger.error else Ledger.note, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+                val local = connection
+                val search = presets.orEmpty().sumOf { it.models.size + 1 } + (local?.candidates?.size ?: 0) > 9
+                val term = if (search) filter.trim() else ""
+                val visible = remember(presets, term) {
+                    presets.orEmpty().filter { preset -> preset.name.contains(term, true) || preset.models.any { it.contains(term, true) } }
+                }
+                val localMatches = remember(local, term, imported) {
+                    if (local == null || imported) emptyList()
+                    else (listOf(local.model) + local.candidates).filter { it.contains(term, true) }
+                }
+                if (search) QueryField(filter, "搜索预设或模型", false, { filter = it },
+                    Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp))
+                LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth().padding(horizontal = 18.dp),
+                    state = listState, contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 16.dp)) {
+                    if (local != null && !imported && (term.isEmpty() || localMatches.isNotEmpty())) item("default") {
+                        val detail = when {
+                            !local.configured -> "设置地址、密钥和模型"
+                            !local.usable -> "${local.model} · 需要密钥"
+                            chatId != null -> "点此编辑 · " + local.baseUrl.substringAfter("://").substringBefore('/')
+                            else -> local.model
+                        }
+                        LedgerRow("默认连接", detail) { line = null; editDefault = true }
+                    }
+                    if (term.isEmpty()) item("accounts") {
+                        LedgerRow("订阅登录", "ChatGPT、Grok、Copilot 与旧版 Codex") { sessions.open(backend) }
+                    }
+                    if (imported && term.isEmpty()) item("source") {
+                        LedgerNote("导入会话使用明确选择的预设，不会自动使用本机默认连接。")
+                    }
+                    if (chatId != null && !imported && local?.usable == true) {
+                        if (localMatches.isNotEmpty()) item("local-models") {
+                            ConnectionModels(localMatches, choice?.takeIf { it.presetId == null }?.let { it.model ?: local.model }) { selected ->
+                                pick(ModelChoice(null, selected.takeUnless { it == local.model }, choice?.effort))
                             }
                         }
                     }
-                }
-                line?.let { (t, bad) -> Small(t, if (bad) Color(0xFFE08A7A) else gold, Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) }
-                // The thinking depth: last, nearest the thumb.
-                if (chatId != null) BasicText("思考深度", style = TextStyle(fontFamily = serif, fontSize = 13.sp, color = muted), modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 8.dp))
-                if (chatId != null) FlowRow(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ModelSettings.EFFORTS.forEach { (value, label) ->
-                        Pill(label, choice?.effort == value) {
-                            val c = choice ?: ModelChoice(null, null, null)
-                            pick(c.copy(effort = value))
+                    if (presets == null) item("loading") { Small("读取中…") }
+                    if (presets?.isEmpty() == true && term.isEmpty()) item("empty") {
+                        LedgerNote(if (local?.usable == true && !imported) "还没有模型预设，可继续使用默认连接。"
+                            else if (imported) "还没有模型预设。请新建预设后再选择。" else "还没有模型预设。可配置默认连接，或为不同服务新建预设。")
+                    }
+                    if (term.isNotEmpty() && visible.isEmpty() && localMatches.isEmpty()) item("no-match") {
+                        LedgerNote("没有匹配的预设或模型。")
+                    }
+                    items(visible.size, key = { "preset:" + visible[it].id }) { i ->
+                        val preset = visible[i]
+                        val account = preset.account
+                        val revision = sessions.revision
+                        var status by remember(preset, revision) { mutableStateOf<ProviderOAuthStatus?>(null) }
+                        if (account != null) LaunchedEffect(preset, revision) {
+                            status = try { backend.status(preset.id).takeIf { it.providerId == account.id && it.presetId == preset.id } }
+                                catch (e: CancellationException) { throw e } catch (_: Exception) { null }
                         }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                BasicText(preset.name, style = Ledger.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (account != null) BasicText("${account.title} · ${status.accountLabel()}", style = Ledger.note)
+                                if (preset.imported) BasicText("导入预设", style = Ledger.note)
+                            }
+                            BasicText(if (account == null) "编辑" else "账号", style = Ledger.action, modifier = Modifier.clickable(role = Role.Button) {
+                                line = null
+                                if (account != null) sessions.open(backend, account, preset) else editing = preset
+                            }.padding(horizontal = 12.dp, vertical = 14.dp))
+                        }
+                        val models = if (term.isBlank() || preset.name.contains(term, true)) preset.models
+                            else preset.models.filter { it.contains(term, true) }
+                        when {
+                            account != null && models.isEmpty() -> LedgerNote("点「账号」登录并添加模型。")
+                            models.isEmpty() -> LedgerNote("还没有模型，点「编辑」添加。")
+                            chatId == null -> BasicText(models.take(4).joinToString(" · ") +
+                                if (models.size > 4) " 等 ${models.size} 个模型" else "",
+                                style = Ledger.note, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            else -> ConnectionModels(models, choice?.takeIf { it.presetId == preset.id }?.let {
+                                it.model ?: preset.models.firstOrNull()
+                            }) {
+                                if (account != null && (status?.loggedIn != true || status?.subscriptionAuthorized == false))
+                                    sessions.open(backend, account, preset)
+                                else pick(ModelChoice(preset.id, it, choice?.effort))
+                            }
+                        }
+                    }
+                    if (chatId != null && term.isEmpty() && (!presets.isNullOrEmpty() || local?.usable == true && !imported)) {
+                        item("effort") {
+                            LedgerRow("思考深度", ModelSettings.effortLabel(choice?.effort)) { effortOpen = !effortOpen }
+                            androidx.compose.animation.AnimatedVisibility(visible = effortOpen) {
+                                LedgerButtons {
+                                    ModelSettings.EFFORTS.forEach { (value, label) ->
+                                        Pill(label, choice?.effort == value) {
+                                            val current = choice ?: ModelChoice(null, null, null)
+                                            pick(current.copy(effort = value))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        item("fast") { SessionFastRow(core, chatId, choice to reloads) }
                     }
                 }
             }
         }
+    }
+}
+
+/** Keep very large directories compact, while keeping the chosen model easy to find. */
+@Composable
+private fun ConnectionModels(models: List<String>, selected: String?, pick: (String) -> Unit) {
+    var limit by remember(models) { mutableStateOf(8) }
+    val shown = models.take(limit)
+    LedgerButtons {
+        if (selected != null && selected in models && selected !in shown)
+            Pill(selected, true) { pick(selected) }
+        shown.forEach { name -> Pill(name, name == selected) { pick(name) } }
+        if (limit < models.size) LedgerButton("更多模型") { limit += 20 }
     }
 }
 
@@ -374,32 +603,100 @@ fun ModelPanel(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (String?) -> Unit, onLine: (Pair<String, Boolean>) -> Unit) {
+private fun PresetEditor(
+    core: SimpleTavernCore,
+    preset: PresetInfo?,
+    exitRequested: Boolean,
+    line: Pair<String, Boolean>?,
+    onBack: () -> Unit,
+    onKeep: () -> Unit,
+    onDone: (String?) -> Unit,
+    onLine: (Pair<String, Boolean>?) -> Unit,
+    onAccount: (AccountKind?, Boolean) -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var name by remember { mutableStateOf(preset?.name.orEmpty()) }
     var protocol by remember { mutableStateOf(preset?.protocol ?: if (preset == null) ModelSettings.PROTOCOLS.first().first else null) }
     var base by remember { mutableStateOf(preset?.baseUrl ?: ModelSettings.PROTOCOLS.first().third) }
     var models by remember { mutableStateOf(preset?.models?.joinToString("\n").orEmpty()) }
-    var key by remember { mutableStateOf("") }
+    // A null edit follows async loading. An explicit edit, including clearing the field, always wins.
+    val loadKey = preset != null && !preset.vertex && !preset.bedrock
+    var storedKey by remember { mutableStateOf(if (loadKey) null else "") }
+    var editedKey by remember { mutableStateOf<String?>(null) }
     var showKey by remember { mutableStateOf(false) }
-    var fetched by remember { mutableStateOf<List<String>>(emptyList()) }
+    var removeKey by remember { mutableStateOf(false) }
+    var pickingModels by remember { mutableStateOf(false) }
+    var confirmTest by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var committing by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var vertex by remember { mutableStateOf(preset?.vertex == true) }
+    var bedrock by remember { mutableStateOf(preset?.bedrock == true) }
+    var sigV4 by remember { mutableStateOf(preset?.sigV4 == true) }
+    var region by remember { mutableStateOf(preset?.config?.optJSONObject("providerParams")?.text("region").orEmpty()
+        .ifBlank { BedrockSettings.regionFromBase(base).orEmpty() }) }
+    var accessId by remember { mutableStateOf("") }
+    var secret by remember { mutableStateOf("") }
+    var sessionToken by remember { mutableStateOf("") }
     var replay by remember { mutableStateOf(preset?.config?.optBoolean("replayReasoningContent") == true) }
-    var headers by remember { mutableStateOf(ModelSettings.headersText(preset?.config)) }
+    val originalHeaders = remember { ModelSettings.headersText(preset?.config) }
+    val editableHeaders = remember { AdvancedConnection.editable(preset?.config) }
+    val protectedHeaders = remember { preset?.config?.let(AdvancedConnection::hasProtectedHeaders) == true }
+    val originalField = remember { AdvancedConnection.maxTokenField(preset?.config) }
+    val cacheSource = remember { PromptCacheEditor.read(preset?.config?.toString() ?: "{}") }
+    var cache by remember { mutableStateOf(cacheSource.value) }
+    var headers by remember { mutableStateOf(originalHeaders) }
+    var maxTokenField by remember { mutableStateOf(originalField) }
+    fun moved() = preset != null && !bedrock && !vertex && ModelSettings.changedEndpoint(preset.config, base, protocol)
+    fun currentKey() = if (removeKey) "" else editedKey ?: if (moved()) "" else storedKey.orEmpty()
+    fun forgetKey() {
+        editedKey = null
+        removeKey = false
+        showKey = false
+    }
     var location by remember { mutableStateOf(preset?.config?.optJSONObject("googleVertex")?.text("location")?.ifBlank { null } ?: "global") }
     /** The service account file picked: its e-mail and its text. */
     var account by remember { mutableStateOf<Pair<String, String>?>(null) }
     var catalog by remember { mutableStateOf<List<ProviderCatalogEntry>?>(null) }
     var catalogQuery by remember { mutableStateOf("") }
-    LaunchedEffect(preset?.id) { if (preset != null && !preset.vertex) key = ModelSettings.keyOf(core, preset) }
-    fun draft() = ModelSettings.Draft(preset?.id, name, protocol, base, models.lines(), key, vertex, replay, headers.takeUnless { preset?.imported == true })
-    fun work(block: suspend () -> Unit) {
-        if (busy) return
+    LaunchedEffect(preset?.id) { if (preset != null && loadKey) storedKey = ModelSettings.keyOf(core, preset) }
+    // Compare only when leaving, so reverting a field also clears its dirty state. Search and reveal are transient.
+    fun fields() = listOf(name, protocol, base, models, vertex, bedrock, sigV4, region, accessId, secret,
+        sessionToken, replay, headers, location, account, maxTokenField, removeKey, cache)
+    val original = remember { fields() }
+    fun changed() = (editedKey != null && editedKey != storedKey) || fields() != original
+    fun draft(): ModelSettings.Draft {
+        val aws = if (bedrock && sigV4 && (accessId.isNotBlank() || secret.isNotBlank() || sessionToken.isNotBlank())) {
+            if (accessId.isBlank() || secret.isBlank()) throw StError.Validation("请同时填写 AWS 访问密钥 ID 和秘密访问密钥")
+            AwsBedrockCredentials(accessId.trim(), secret.trim(), sessionToken.trim().ifEmpty { null })
+        } else null
+        val replacement = editedKey?.takeUnless { !moved() && it == storedKey }.orEmpty()
+        if (!removeKey && !bedrock && !vertex && editedKey != null && replacement.isBlank() && !storedKey.isNullOrEmpty() && editedKey != storedKey)
+            throw StError.Validation("要删除已保存的密钥，请点「移除密钥」。")
+        return ModelSettings.Draft(preset?.id, name, protocol, base, models.lines(), replacement,
+            vertex, replay.takeIf { it != (preset?.config?.optBoolean("replayReasoningContent") == true) },
+            headers.takeIf { editableHeaders && it != originalHeaders }, if (bedrock) BedrockSettings(region, sigV4, aws) else null,
+            maxTokenField.takeIf { it != originalField }, preset?.updatedAt, removeKey,
+            modelsChanged = preset == null || models != preset.models.joinToString("\n"),
+            promptCache = cache.takeIf { it != cacheSource.value })
+    }
+    fun work(commit: Boolean = false, block: suspend () -> Unit) {
+        if (busy || exitRequested) return
         busy = true
-        scope.launch { runCatching { block() }.onFailure { onLine(ModelSettings.readable(it) to true) }; busy = false }
+        committing = commit
+        scope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onLine(ModelSettings.readable(e) to true)
+            } finally {
+                busy = false
+                committing = false
+            }
+        }
     }
     suspend fun saveAll(): String {
         if (vertex && account == null && preset?.vertex != true) throw StError.Validation("还差：服务账号 JSON 文件")
@@ -418,116 +715,298 @@ private fun PresetEditor(core: SimpleTavernCore, preset: PresetInfo?, onDone: (S
         }
     }
 
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            BasicText(if (preset == null) "新建预设" else "编辑预设", style = TextStyle(fontFamily = serif, fontSize = 17.sp, color = ivory, letterSpacing = 2.sp))
-            Spacer(Modifier.weight(1f))
-            Pill("返回", false) { onDone(null) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            BasicText(if (preset == null) "新建预设" else "编辑预设", style = Ledger.title,
+                modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            LedgerButton("返回", onClick = onBack)
+            LedgerButton(if (committing) "保存中…" else "保存", selected = true, enabled = !busy) {
+                work(commit = true) { saveAll(); onDone(if (preset == null) "预设已保存" else "修改已保存") }
+            }
         }
-        if (preset?.imported == true) Small("从桌面导入的预设：这里只改地址、模型和 Key，其余配置保持原样。", modifier = Modifier.padding(top = 6.dp))
-        if (preset == null) {
-            // Start from a known provider: its address, protocol and suggested models filled in.
-            val list = catalog
-            if (list == null) FlowRow(Modifier.padding(top = 10.dp)) {
-                Pill("从供应商目录选…", false) { work { catalog = withContext(Dispatchers.IO) { core.getProviderCatalog().providers.filter { !it.requiresOAuth || it.authStyle == "google_service_account" } } } }
-            } else {
-                Field("搜索供应商", catalogQuery, { catalogQuery = it }, hint = "DeepSeek、OpenRouter、硅基流动…")
-                val q = catalogQuery.trim().lowercase()
-                val shown = list.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.name.lowercase().contains(q) || it.keywords.any { k -> k.lowercase().contains(q) } }
-                shown.groupBy { it.group.ifBlank { it.region } }.forEach { (group, rows) ->
-                    Small(group, modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        rows.forEach { e ->
-                            Pill(e.label.ifBlank { e.name }, false) {
-                                val picked = CatalogPick.of(e)
-                                name = picked.name
-                                picked.protocol?.let { protocol = it }
-                                picked.baseUrl?.let { base = it }
-                                if (picked.models.isNotEmpty()) models = picked.models.joinToString("\n")
-                                vertex = picked.vertex
-                                catalog = null
-                                onLine((if (picked.baseUrl == null && !picked.vertex) "已填好「${picked.name}」，地址里有要你补的部分。" else "已填好「${picked.name}」，再补上" + (if (picked.vertex) "服务账号文件" else " Key") + "就能用。") to false)
+        line?.let { (message, bad) ->
+            BasicText(message, style = if (bad) Ledger.error else Ledger.note,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+                    .heightIn(max = 84.dp).verticalScroll(rememberScrollState()).padding(vertical = 6.dp))
+        }
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp)) {
+            if (preset?.imported == true && !bedrock) Small("导入预设。修改只影响本机。替换密钥后，本预设会单独保存新密钥。", modifier = Modifier.padding(top = 6.dp))
+            if (preset == null) {
+                // Start from a known provider: its address, protocol and suggested models filled in.
+                val list = catalog
+                if (list == null) FlowRow(Modifier.padding(top = 10.dp)) {
+                    Pill("订阅登录", false) { if (!busy) onAccount(null, !changed()) }
+                    Pill("从供应商目录选…", false) {
+                        work {
+                            catalog = withContext(Dispatchers.IO) {
+                                core.getProviderCatalog().providers.filter { entry ->
+                                    !entry.requiresOAuth || entry.authStyle == "google_service_account" ||
+                                        AccountKind.entries.any { kind -> kind.id == entry.id }
+                                }
                             }
                         }
                     }
-                }
-                if (shown.isEmpty()) Small("没找到。", modifier = Modifier.padding(top = 6.dp))
-                FlowRow(Modifier.padding(top = 8.dp)) { Pill("不用目录", false) { catalog = null } }
-            }
-        }
-        Field("名称", name, { name = it }, hint = "留空则用模型名")
-        BasicText("协议", style = labelStyle, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (preset != null && preset.protocol == null) Pill("按导入类型", protocol == null) { protocol = null }
-            ModelSettings.PROTOCOLS.forEach { (id, label, defaultBase) ->
-                Pill(label, protocol == id) {
-                    if (base.isBlank() || ModelSettings.PROTOCOLS.any { it.third == base }) base = defaultBase
-                    protocol = id
-                }
-            }
-        }
-        BasicText("登录方式", style = labelStyle, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Pill("API Key", !vertex) { vertex = false }
-            Pill("Vertex 服务账号", vertex) { vertex = true; if (protocol == null || protocol == ModelSettings.PROTOCOLS.first().first) protocol = "gemini_generate_content" }
-        }
-        if (!vertex) Field("API 地址", base, { base = it })
-        if (protocol == ModelSettings.PROTOCOLS.first().first) {
-            FlowRow(Modifier.padding(top = 12.dp)) { Pill(if (replay) "回传思考内容：开" else "回传思考内容：关", replay) { replay = !replay } }
-            Small("开了就把之前回复的思考作为 reasoning_content 发回去。DeepSeek 思考模式带工具时必须开；有的模型收到会报错。", modifier = Modifier.padding(top = 4.dp))
-        }
-        if (preset?.imported != true) {
-            Field("额外的请求头（可不填）", headers, { headers = it }, single = false, hint = "一行一个，比如 X-Title: SimpleTavern")
-            Small("有的供应商要特定的头才能稳定命中缓存。Key 不写在这里。", modifier = Modifier.padding(top = 4.dp))
-        }
-        Field("模型（一行一个，第一个是默认）", models, { models = it }, single = false)
-        if (fetched.isNotEmpty()) {
-            Small("点一下加入：", modifier = Modifier.padding(top = 6.dp, bottom = 4.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                fetched.forEach { m ->
-                    val have = models.lines().any { it.trim() == m }
-                    Pill(m, have) { models = if (have) models.lines().filter { it.trim() != m }.joinToString("\n") else (models.trimEnd() + "\n" + m).trim() }
+                } else {
+                    Field("搜索供应商", catalogQuery, { catalogQuery = it }, hint = "DeepSeek、OpenRouter、硅基流动…")
+                    val q = catalogQuery.trim().lowercase()
+                    val shown = list.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.name.lowercase().contains(q) || it.keywords.any { k -> k.lowercase().contains(q) } }
+                    shown.groupBy { it.group.ifBlank { it.region } }.forEach { (group, rows) ->
+                        Small(group, modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            rows.forEach { e ->
+                                Pill(e.label.ifBlank { e.name }, false) {
+                                    val login = AccountKind.entries.find { it.id == e.id }
+                                    if (login != null) {
+                                        if (!busy) onAccount(login, !changed())
+                                        return@Pill
+                                    }
+                                    val picked = CatalogPick.of(e)
+                                    if (bedrock != (e.id == BEDROCK) || base != picked.baseUrl || protocol != picked.protocol) {
+                                        forgetKey()
+                                        headers = ""
+                                        maxTokenField = ""
+                                        cache = PromptCacheChoice()
+                                    }
+                                    bedrock = e.id == BEDROCK
+                                    name = picked.name
+                                    picked.protocol?.let { protocol = it }
+                                    picked.baseUrl?.let { base = it }
+                                    if (picked.models.isNotEmpty()) models = picked.models.joinToString("\n")
+                                    vertex = picked.vertex
+                                    catalog = null
+                                    onLine((if (bedrock) "请填写 AWS 区域、模型与凭据。" else if (picked.baseUrl == null && !picked.vertex) "已填好「${picked.name}」，地址里有要你补的部分。" else "已填好「${picked.name}」，再补上" + (if (picked.vertex) "服务账号文件" else " Key") + "就能用。") to false)
+                                }
+                            }
+                        }
+                    }
+                    if (shown.isEmpty()) Small("没找到。", modifier = Modifier.padding(top = 6.dp))
+                    FlowRow(Modifier.padding(top = 8.dp)) { Pill("不用目录", false) { catalog = null } }
                 }
             }
-        }
-        if (vertex) {
-            Field("区域（location）", location, { location = it }, hint = "global")
-            Small(account?.let { "服务账号：${it.first}" } ?: if (preset?.vertex == true) "已存过服务账号；要换就再选一次文件。" else "选 Google Cloud 下载的服务账号 JSON 密钥文件，项目从文件里读。",
-                modifier = Modifier.padding(top = 10.dp))
-            FlowRow(Modifier.padding(top = 6.dp)) { Pill("选服务账号文件…", false) { pickAccount.launch(arrayOf("application/json", "*/*")) } }
-        } else Field("API Key", key, { key = it }, secret = !showKey, trailing = if (showKey) "隐藏" else "显示", onTrailing = { showKey = !showKey })
-        FlowRow(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Pill(if (busy) "…" else "保存", true) {
-                work { saveAll(); onDone(if (preset == null) "预设已存下。" else "改好了。") }
-            }
-            if (preset != null) {
-                Pill("拉取模型列表", false) {
-                    work {
-                        saveAll()
-                        fetched = core.listProviderModels(preset.id).models.map { it.id }.sorted()
-                        if (fetched.isEmpty()) onLine("服务器没有列出模型" to true)
+            Field("名称", name, { name = it }, hint = "留空则用模型名")
+            BasicText("协议", style = labelStyle, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!bedrock && preset != null && preset.protocol == null) Pill("按导入类型", protocol == null) { protocol = null }
+                if (preset?.bedrock != true) ModelSettings.PROTOCOLS.forEach { (id, label, defaultBase) ->
+                    Pill(label, !bedrock && protocol == id) {
+                        if (bedrock || protocol != id) forgetKey()
+                        if (bedrock) bedrock = false
+                        if (base.isBlank() || ModelSettings.PROTOCOLS.any { it.third == base }) base = defaultBase
+                        protocol = id
                     }
                 }
-                // Sends one real (billable) request, so only ever from this button.
-                Pill("测试连接", false) {
-                    work {
-                        saveAll()
-                        onLine("正在试牌…" to false)
-                        val r = core.testConnection(preset.id)
-                        onLine(if (r.success) "通了 · ${r.latencyMs} ms" + (r.model?.let { " · $it" } ?: "") to false
-                            else "没通 · " + listOfNotNull(r.errorCode, r.message).joinToString(" · ").ifBlank { "未知错误" } to true)
+                if (preset == null || bedrock) Pill("Bedrock Converse", bedrock && protocol == CONVERSE) {
+                    if (!bedrock) { editedKey = ""; showKey = false }
+                    bedrock = true
+                    vertex = false
+                    protocol = CONVERSE
+                }
+                if (bedrock) Pill("Bedrock Anthropic", protocol != CONVERSE) { protocol = "anthropic_messages" }
+            }
+            BasicText("登录方式", style = labelStyle, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (bedrock) {
+                    Pill("Bedrock API Key", !sigV4) { sigV4 = false }
+                    Pill("AWS SigV4", sigV4) { sigV4 = true; showKey = false }
+                } else {
+                    Pill("API Key", !vertex) { vertex = false }
+                    Pill("Vertex 服务账号", vertex) { vertex = true; if (protocol == null || protocol == ModelSettings.PROTOCOLS.first().first) protocol = "gemini_generate_content" }
+                }
+            }
+            if (bedrock) {
+                Field("AWS 区域", region, { region = it }, hint = "例如 us-east-1")
+                Small("按区域自动使用 AWS 官方地址。" + when {
+                    !sigV4 -> "使用 API Key 时请手动填写模型。拉取模型列表需要 SigV4。"
+                    preset == null -> "模型可以先留空，保存后点编辑即可拉取模型列表。"
+                    else -> "使用已保存的 SigV4 凭据拉取模型列表。"
+                })
+            } else if (!vertex) Field("API 地址", base, {
+                if (base.trim().trimEnd('/') != it.trim().trimEnd('/')) forgetKey()
+                base = it
+            })
+            Field("模型（一行一个，第一个是默认）", models, { models = it }, single = false)
+            if (bedrock && preset != null && preset.sigV4 == sigV4) {
+                Small("留空沿用原凭据。更换凭据时请完整填写。", modifier = Modifier.padding(top = 8.dp))
+            }
+            if (bedrock && sigV4) {
+                Field("访问密钥 ID（Access Key ID）", accessId, { accessId = it }, secret = true)
+                Field("秘密访问密钥（Secret Access Key）", secret, { secret = it }, secret = true)
+                Field("会话令牌（临时凭据需要）", sessionToken, { sessionToken = it }, secret = true)
+            } else if (vertex) {
+                Field("区域（location）", location, { location = it }, hint = "global")
+                Small(account?.let { "服务账号：${it.first}" } ?: if (preset?.vertex == true) "已存过服务账号；要换就再选一次文件。" else "选 Google Cloud 下载的服务账号 JSON 密钥文件，项目从文件里读。",
+                    modifier = Modifier.padding(top = 10.dp))
+                FlowRow(Modifier.padding(top = 6.dp)) { Pill("选服务账号文件…", false) { pickAccount.launch(arrayOf("application/json", "*/*")) } }
+            } else {
+                if (moved()) LedgerNote("更换地址或协议后不会带入原密钥，请重新填写。")
+                Field("API Key", currentKey(), { editedKey = it; removeKey = false }, secret = !showKey,
+                    trailing = if (showKey) "隐藏" else "显示", onTrailing = { showKey = !showKey })
+                if (loadKey && (!storedKey.isNullOrBlank() || moved())) {
+                    LedgerButtons {
+                        LedgerButton(if (removeKey) "撤销移除" else "移除密钥", danger = !removeKey) {
+                            removeKey = !removeKey
+                            editedKey = null
+                            showKey = false
+                        }
+                    }
+                    if (removeKey) LedgerNote("保存后本预设将不再使用原密钥。")
+                }
+            }
+            AdvancedConnectionFields(protocol, headers, { headers = it }, maxTokenField, { maxTokenField = it },
+                editableHeaders, protectedHeaders)
+            PromptCacheFields(cacheSource, cache, protocol,
+                if (bedrock) "https://bedrock-runtime.${region.trim()}.amazonaws.com" +
+                    if (region.trim().startsWith("cn-")) ".cn" else "" else base,
+                models.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty(),
+                when { vertex -> VERTEX; bedrock -> BEDROCK; moved() -> null; else -> cacheSource.providerId }
+            ) { if (!busy) { cache = it; onLine(null) } }
+            if (protocol == ModelSettings.PROTOCOLS.first().first) {
+                LedgerRow("回传思考内容", when {
+                    replay -> "已开启 · 将之前回复的思考一并发送"
+                    com.simpletavern.core.llm.isDeepSeekChatEndpoint(base) -> "自动 · 携带工具时按 DeepSeek 要求回传，开启后所有请求都回传"
+                    else -> "已关闭 · 部分模型使用工具时需要开启"
+                },
+                    picked = replay) { replay = !replay }
+            }
+            if (preset != null) Small("拉取模型和测试连接只使用已保存的配置。要使用刚修改的地址或密钥，请先保存。", modifier = Modifier.padding(top = 10.dp))
+            FlowRow(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (preset != null) {
+                    if (!preset.bedrock || preset.sigV4) Pill("拉取模型列表", false) { if (!busy) pickingModels = true }
+                    if (preset.models.isNotEmpty()) Pill("测试连接", false) { if (!busy) confirmTest = true }
+                    Pill("复制一份", false) {
+                        if (changed()) onLine("请先保存当前修改，再复制预设。" to true)
+                        else work(commit = true) { ModelSettings.copy(core, preset); onDone("复制好了：「${preset.name}（副本）」" + when {
+                            preset.bedrock -> "，请为副本单独填写 Bedrock 凭据。"
+                            preset.vertex -> "，要再选一次服务账号文件。"
+                            preset.imported || protectedHeaders -> "，请单独配置密钥。受保护的请求头不会复制。"
+                            else -> "。"
+                        }) }
+                    }
+                    Pill(if (confirmDelete) "再点一次删除" else "删除", confirmDelete, danger = true) {
+                        if (!confirmDelete) confirmDelete = true
+                        else work(commit = true) { core.deletePreset(preset.id, preset.updatedAt); onDone("「${preset.name}」已删除。") }
                     }
                 }
-                Pill("复制一份", false) {
-                    work { ModelSettings.copy(core, preset); onDone("复制好了：「${preset.name}（副本）」" + if (preset.vertex) "，要再选一次服务账号文件。" else "。") }
-                }
-                Pill(if (confirmDelete) "再点一次删除" else "删除", confirmDelete, danger = true) {
-                    if (!confirmDelete) confirmDelete = true
-                    else work { core.deletePreset(preset.id, preset.updatedAt); onDone("「${preset.name}」已删除。") }
+            }
+            Spacer(Modifier.padding(bottom = 8.dp))
+        }
+    }
+    if (exitRequested) {
+        when {
+            committing -> LaunchedEffect(Unit) { onKeep() }
+            !changed() -> LaunchedEffect(Unit) { onDone(null) }
+            else -> Dialog(onDismissRequest = onKeep) {
+                Column(Modifier.background(sheet, RoundedCornerShape(20.dp)).verticalScroll(rememberScrollState()).padding(20.dp)) {
+                    BasicText("预设尚未保存", style = Ledger.title)
+                    BasicText("放弃后将丢失本次修改。", style = Ledger.body, modifier = Modifier.padding(vertical = 14.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("继续编辑", true, onClick = onKeep)
+                        Pill("放弃修改", false, danger = true) { onDone(null) }
+                    }
                 }
             }
         }
-        Spacer(Modifier.padding(bottom = 8.dp))
+    }
+    if (preset != null && pickingModels) {
+        Dialog(onDismissRequest = { pickingModels = false }) {
+            ModelDirectoryContent(models, load = { token -> core.listProviderModels(preset.id, pageToken = token) },
+                onApply = { models = it; pickingModels = false }, onDismiss = { pickingModels = false })
+        }
+    }
+    if (preset != null && confirmTest) {
+        Dialog(onDismissRequest = { confirmTest = false }) {
+            Column(Modifier.background(sheet, RoundedCornerShape(20.dp)).verticalScroll(rememberScrollState()).padding(20.dp)) {
+                BasicText("测试已保存的连接", style = Ledger.title)
+                BasicText("将用「${preset.name}」已保存的配置发送一条请求，可能产生费用。当前修改不会保存。", style = Ledger.body, modifier = Modifier.padding(vertical = 14.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Pill("取消", false) { confirmTest = false }
+                    Pill("发送测试", true) {
+                        confirmTest = false
+                        work {
+                            onLine("正在测试已保存的连接…" to false)
+                            val r = core.testConnection(preset.id)
+                            onLine(if (r.success) "连接成功 · ${r.latencyMs} ms" + (r.model?.let { " · $it" } ?: "") to false
+                                else "连接失败 · " + listOfNotNull(r.errorCode, r.message).joinToString(" · ").ifBlank { "未知错误" } to true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** A failed page leaves the previous cursor and rows intact. Repeated cursors must not loop. */
+internal data class ModelDirectory(
+    val ids: List<String> = emptyList(),
+    val nextToken: String? = null,
+    private val usedTokens: Set<String> = emptySet(),
+) {
+    fun append(newIds: List<String>, next: String?): ModelDirectory {
+        val used = if (nextToken == null) usedTokens else usedTokens + nextToken
+        val merged = (ids + newIds.filter { it.isNotBlank() }.sorted()).distinct()
+        return ModelDirectory(merged, next?.takeUnless { it.isBlank() || it in used }, used)
+    }
+}
+
+@Composable
+internal fun ModelDirectoryContent(
+    models: String,
+    load: suspend (String?) -> ProviderModelPage,
+    onApply: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var directory by remember { mutableStateOf(ModelDirectory()) }
+    var selected by remember { mutableStateOf(models.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()) }
+    var query by remember { mutableStateOf("") }
+    var request by remember { mutableStateOf(0) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(request) {
+        loading = true
+        error = null
+        try {
+            val page = load(directory.nextToken)
+            directory = directory.append(page.models.map { it.id }, page.nextPageToken)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = ModelSettings.readable(e)
+        } finally {
+            loading = false
+        }
+    }
+    val shown = remember(directory, query) {
+        val term = query.trim()
+        directory.ids.filter { it.contains(term, ignoreCase = true) }
+    }
+    Column(Modifier.fillMaxWidth().heightIn(max = 560.dp).background(sheet, RoundedCornerShape(20.dp)).padding(horizontal = 16.dp)) {
+        Field("搜索已加载的模型（${directory.ids.size}）", query, { query = it }, hint = "输入模型名称")
+        LazyColumn(Modifier.fillMaxWidth().weight(1f).padding(vertical = 8.dp)) {
+            items(shown, key = { it }) { id ->
+                val picked = id in selected
+                Row(Modifier.fillMaxWidth().background(if (picked) Ledger.highlight else Color.Transparent, RoundedCornerShape(10.dp))
+                    .toggleable(value = picked, role = Role.Checkbox) { selected = if (it) selected + id else selected - id }
+                    .heightIn(min = 48.dp).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BasicText(id, style = Ledger.body, modifier = Modifier.weight(1f))
+                    if (picked) BasicText("✓", style = Ledger.action, modifier = Modifier.padding(start = 6.dp))
+                }
+            }
+            item {
+                when {
+                    loading -> Small("正在加载模型…")
+                    error != null -> Small(error.orEmpty(), Ledger.red)
+                    shown.isEmpty() -> Small(if (directory.ids.isEmpty()) "尚未获取到模型" else "已加载的模型中没有匹配项")
+                }
+                if (!loading && (error != null || directory.nextToken != null)) {
+                    Pill(if (error != null) "重试" else "加载更多", false) { request++ }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            Pill("取消", false, onClick = onDismiss)
+            Pill("应用到草稿（${selected.size}）", true) { onApply(selected.joinToString("\n")) }
+        }
     }
 }
 
@@ -542,7 +1021,7 @@ class CatalogPick(val name: String, val protocol: String?, val baseUrl: String?,
     }
 }
 
-private val labelStyle = TextStyle(fontFamily = serif, fontSize = 13.sp, color = muted)
+private val labelStyle @Composable get() = Ledger.label
 
 @Composable
 private fun Field(
@@ -557,40 +1036,43 @@ private fun Field(
 ) {
     BasicText(label, style = labelStyle, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
     Row(
-        Modifier.fillMaxWidth().background(Color(0x14E9E1CF), RoundedCornerShape(10.dp)).border(1.dp, Color(0x33C9A354), RoundedCornerShape(10.dp)),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).background(Ledger.field, RoundedCornerShape(10.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp)) {
-            if (value.isEmpty() && hint != null) BasicText(hint, style = TextStyle(fontFamily = serif, fontSize = 14.sp, color = Color(0x55E9E1CF)))
+            if (value.isEmpty() && hint != null) BasicText(hint, style = Ledger.body.copy(color = muted))
             BasicTextField(
                 value, onValue,
                 singleLine = single,
-                textStyle = TextStyle(fontFamily = if (secret || trailing != null) FontFamily.Monospace else serif, fontSize = 14.sp, color = ivory),
-                cursorBrush = SolidColor(gold),
+                maxLines = if (single) 1 else 8,
+                textStyle = Ledger.body.copy(fontFamily = if (secret || trailing != null) FontFamily.Monospace else sans),
+                cursorBrush = SolidColor(accent),
+                keyboardOptions = if (secret || trailing != null) KeyboardOptions(keyboardType = KeyboardType.Password) else KeyboardOptions.Default,
                 visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
             )
         }
-        if (trailing != null) BasicText(trailing, style = TextStyle(fontFamily = serif, fontSize = 13.sp, color = gold), modifier = Modifier.clickable(onClick = onTrailing).padding(12.dp))
+        if (trailing != null) Box(Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onTrailing)
+            .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+            BasicText(trailing, style = Ledger.action)
+        }
     }
 }
 
 @Composable
 private fun Pill(text: String, on: Boolean, danger: Boolean = false, onClick: () -> Unit) {
-    val edge = when { danger && on -> Color(0xFFE08A7A); danger -> Color(0x66E08A7A); on -> gold; else -> Color(0x44C9A354) }
-    BasicText(
-        text,
-        style = TextStyle(fontFamily = serif, fontSize = 13.sp, color = if (danger) Color(0xFFE08A7A) else if (on) Color(0xFF15120F) else ivory),
-        maxLines = 1, overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
-            .background(if (on && !danger) gold else Color(0x10E9E1CF), RoundedCornerShape(16.dp))
-            .border(1.dp, edge, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 9.dp),
-    )
+    val fill = when { danger -> Ledger.red.copy(alpha = .1f); on -> Ledger.actionFill; else -> Ledger.highlight }
+    val ink = when { danger -> Ledger.red; on -> Ledger.onAction; else -> Ledger.accent }
+    val color by androidx.compose.animation.animateColorAsState(fill, androidx.compose.animation.core.tween(140), label = "选项")
+    Box(Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp))
+        .semantics { if (on) selected = true }.clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center) {
+        BasicText(text, style = Ledger.action.copy(color = ink), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.background(color, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 10.dp))
+    }
 }
 
 @Composable
 private fun Small(text: String, color: Color = muted, modifier: Modifier = Modifier) {
-    BasicText(text, style = TextStyle(fontFamily = serif, fontSize = 12.sp, color = color, lineHeight = 17.sp), modifier = modifier)
+    BasicText(text, style = Ledger.note.copy(color = color), modifier = modifier)
 }

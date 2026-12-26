@@ -30,4 +30,8 @@ data class GroupGenerationProgress(
     val turns: List<GroupGenerationTurn>,
     val currentTurnIndex: Int? = null,
     val updatedAt: String,
+    /** Finish the current member, including its tool rounds, before parking the schedule. */
+    val pauseRequested: Boolean = false,
+    /** No member is running. Only an explicit resume of this same task can dispatch the next turn. */
+    val paused: Boolean = false,
 )

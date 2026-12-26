@@ -1,7 +1,3 @@
-import java.util.Properties
-
-val filamentVersion = "1.75.1"
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -18,7 +14,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0-core"
+        versionName = "0.14.0-classic"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -47,7 +43,6 @@ android {
 
     lint { checkReleaseBuilds = false }
 
-    androidResources { noCompress += listOf("filamat", "ktx") }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -103,10 +98,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.5")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Scene layer. Materials are compiled by matc into src/main/assets/materials (see compileMaterials below).
-    implementation("com.google.android.filament:filament-android:$filamentVersion")
-    implementation("com.google.android.filament:filament-utils-android:$filamentVersion")
-    // Card faces render message Markdown into spans (scene/CardMarkdown.kt).
+    // Chat Markdown
     implementation("org.commonmark:commonmark:0.22.0")
     implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.22.0")
 
@@ -118,38 +110,9 @@ dependencies {
     testImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 
-    // On-device scene screenshots: ./gradlew :app:connectedDebugAndroidTest, see SceneScreenshotTest.
+
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test:rules:1.6.1")
     androidTestImplementation("androidx.test:core:1.6.1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
-
-// matc must match filamentVersion exactly (the runtime rejects materials from another version).
-// Set filament.matc=<path to matc.exe> in local.properties; without it the committed .filamat files are used.
-val matc: String? = rootProject.file("local.properties").takeIf { it.exists() }
-    ?.let { f -> Properties().apply { f.inputStream().use(::load) }.getProperty("filament.matc") }
-    ?.takeIf { file(it).exists() }
-
-val compileMaterials by tasks.registering {
-    group = "build"
-    description = "Compiles src/main/materials/*.mat into assets/materials/*.filamat with matc."
-    val sources = fileTree("src/main/materials") { include("*.mat") }
-    val outDir = file("src/main/assets/materials")
-    // Shared shader code the materials #include.
-    inputs.files(fileTree("src/main/materials") { include("*.inc") })
-    inputs.files(sources)
-    outputs.dir(outDir)
-    onlyIf { matc != null }
-    doLast {
-        outDir.mkdirs()
-        sources.forEach { src ->
-            val out = File(outDir, src.nameWithoutExtension + ".filamat")
-            val proc = ProcessBuilder(matc, "-p", "mobile", "-a", "opengl", "-o", out.absolutePath, src.absolutePath)
-                .redirectErrorStream(true).start()
-            val log = proc.inputStream.bufferedReader().readText()
-            if (proc.waitFor() != 0) throw GradleException("matc failed on ${src.name}: $log")
-        }
-    }
-}
-tasks.named("preBuild") { dependsOn(compileMaterials) }

@@ -7,12 +7,12 @@ import com.simpletavern.core.data.DataOperationGate
 import com.simpletavern.core.data.Jsonx
 import com.simpletavern.core.data.NativeJsonInput
 import com.simpletavern.core.llm.ProviderHttpOptions
+import com.simpletavern.core.model.ModelPreset
 import com.simpletavern.core.model.StError
 import java.net.URI
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -27,38 +27,41 @@ data class ProviderDeviceLogin(
     val intervalSeconds: Int, val nextPollAt: Long, val state: String = "pending",
     val errorCode: String? = null,
     val method: String = "device_code",
-)
+) {
+    override fun toString() = "ProviderDeviceLogin(provider=$providerId, state=$state)"
+}
 
 @Serializable
 data class ProviderOAuthStatus(
     val presetId: String, val providerId: String = "github-copilot", val loggedIn: Boolean,
     val expiresAt: Long? = null, val needsRefresh: Boolean = false, val accountId: String? = null,
     val subscriptionAuthorized: Boolean? = null,
-)
+) {
+    override fun toString() = "ProviderOAuthStatus(provider=$providerId, loggedIn=$loggedIn)"
+}
 
 /** Desktop-compatible GitHub.com device flow. Not a public, supported Copilot API contract. */
 internal class CopilotAuthService(
     private val content: ContentRepository, private val credentials: CredentialStore,
-    private val gate: DataOperationGate,
+    private val gate: DataOperationGate, private val http: ProviderAuthHttp = ProviderAuthHttp(),
 ) {
     @Serializable
     private class TokenRecord(val provider: String = "github-copilot", val accessToken: String,
-        val githubToken: String, val expiresAt: Long, val baseUrl: String) {
+        val githubToken: String, val expiresAt: Long, val baseUrl: String, val loginScope: String? = null) {
         override fun toString() = "CopilotToken(<redacted>)"
     }
-    private class Login(val deviceCode: String, var view: ProviderDeviceLogin,
+    private class Login(val preset: ModelPreset, val deviceCode: String, var view: ProviderDeviceLogin,
         val deadline: Long, var nextPoll: Long)
 
-    internal class Connection(val token: String, val githubToken: String, val baseUrl: String) {
+    internal class Connection(val token: String, val githubToken: String, val baseUrl: String, val loginScope: String?) {
         override fun toString() = "CopilotConnection(<redacted>)"
     }
 
-    private val lock = Mutex()
+    private val lock = ProviderAuthOperations()
     private val sessions = linkedMapOf<String, Login>()
-    private val http = ProviderAuthHttp()
 
-    suspend fun start(presetId: String): ProviderDeviceLogin = gate.write { lock.withLock {
-        checkPreset(presetId)
+    suspend fun start(presetId: String): ProviderDeviceLogin = gate.write { lock.withLock(presetId) {
+        val preset = checkPreset(presetId)
         sessions.entries.removeAll { it.value.deadline <= SystemClock.elapsedRealtime() || it.value.view.state != "pending" }
         if (sessions.values.any { it.view.presetId == presetId }) throw StError.Conflict("a device login is already pending for this preset")
         if (sessions.size >= 16) throw StError.Conflict("too many pending device logins")
@@ -74,30 +77,38 @@ internal class CopilotAuthService(
         val view = ProviderDeviceLogin("copilot:" + UUID.randomUUID(), presetId, userCode = code,
             verificationUri = uri, expiresAt = now + seconds * 1000, intervalSeconds = interval,
             nextPollAt = now + interval * 1000L)
-        sessions[view.loginId] = Login(device, view, SystemClock.elapsedRealtime() + seconds * 1000,
+        content.requireAuthPreset(preset)
+        sessions[view.loginId] = Login(preset, device, view, SystemClock.elapsedRealtime() + seconds * 1000,
             SystemClock.elapsedRealtime() + interval * 1000L)
         view
     } }
 
     /** One explicit poll, never an autonomous job. Early calls return state without an HTTP request. */
-    suspend fun poll(loginId: String): ProviderDeviceLogin = gate.write { lock.withLock {
+    suspend fun poll(loginId: String): ProviderDeviceLogin = gate.write { lock.withLock(loginId = loginId) {
         val login = sessions[loginId] ?: throw StError.NotFound("device login")
         if (login.view.state != "pending") return@withLock login.view
+        lock.bind(login.view.presetId)
         if (SystemClock.elapsedRealtime() >= login.deadline) return@withLock finish(login, "expired", "expired_token")
+        if (content.getPreset(login.view.presetId) != login.preset) return@withLock finish(login, "failed", "preset_changed")
         if (SystemClock.elapsedRealtime() < login.nextPoll) return@withLock login.view
-        checkPreset(login.view.presetId)
         schedule(login, login.view.intervalSeconds)
-        val obj = request("https://github.com/login/oauth/access_token", form("client_id" to CLIENT_ID,
-            "device_code" to login.deviceCode, "grant_type" to "urn:ietf:params:oauth:grant-type:device_code"))
-        val github = obj.text("access_token")
+        val reply = http.request("https://github.com/login/oauth/access_token", form("client_id" to CLIENT_ID,
+            "device_code" to login.deviceCode, "grant_type" to "urn:ietf:params:oauth:grant-type:device_code"),
+            mapOf("User-Agent" to HEADERS.getValue("User-Agent")))
+        if (SystemClock.elapsedRealtime() >= login.deadline) return@withLock finish(login, "expired", "expired_token")
+        val obj = if (reply.status == 400) reply.body ?: invalidResponse() else reply.requireObject()
+        val github = obj.text("access_token")?.takeIf { reply.status in 200..299 && "error" !in obj }
         if (github != null) {
             ProviderHttpOptions.validateSecret(github)
             // A consumed device code is never retried after a failed exchange.
             try {
-                val record = exchange(github)
-                checkPreset(login.view.presetId)
-                credentials.putSecret(credentialId(login.view.presetId), Jsonx.json.encodeToString(record))
-                finish(login, "completed")
+                val record = exchange(github, UUID.randomUUID().toString())
+                val saved = content.saveAuthSecret(login.preset, credentials, credentialId(login.view.presetId),
+                    Jsonx.json.encodeToString(record), login.deadline) { finish(login, "completed") }
+                if (saved) login.view else finish(login, "expired", "expired_token")
+            } catch (e: CancellationException) {
+                if (login.view.state == "pending") finish(login, "cancelled")
+                throw e
             } catch (e: Exception) {
                 finish(login, "failed", "copilot_exchange_failed")
                 throw e
@@ -115,42 +126,46 @@ internal class CopilotAuthService(
         }
     } }
 
-    suspend fun cancel(loginId: String): ProviderDeviceLogin = lock.withLock {
-        val login = sessions.remove(loginId) ?: throw StError.NotFound("device login")
-        if (login.view.state == "pending") finish(login, "cancelled") else login.view
+    suspend fun cancel(loginId: String): ProviderDeviceLogin {
+        lock.cancel(loginId)
+        return lock.withLock {
+            val login = sessions.remove(loginId) ?: throw StError.NotFound("device login")
+            if (login.view.state == "pending") finish(login, "cancelled") else login.view
+        }
     }
 
-    suspend fun status(presetId: String): ProviderOAuthStatus = gate.write { lock.withLock {
+    suspend fun status(presetId: String): ProviderOAuthStatus = gate.write { content.transaction {
         checkPreset(presetId)
         val record = read(presetId)
         ProviderOAuthStatus(presetId, loggedIn = record != null, expiresAt = record?.expiresAt,
             needsRefresh = record != null && record.expiresAt <= System.currentTimeMillis() + REFRESH_MARGIN)
     } }
 
-    suspend fun logout(presetId: String) = gate.write { lock.withLock {
+    fun interrupt(presetId: String) = lock.logout(presetId)
+    suspend fun logout(presetId: String) = gate.write { interrupt(presetId); lock.withLock {
         // Can also remove orphaned credentials after the preset was deleted.
         credentialId(presetId)
         sessions.entries.removeAll { it.value.view.presetId == presetId }
         credentials.remove(credentialId(presetId))
     } }
 
-    suspend fun connection(presetId: String, forceRefresh: Boolean = false, allowRefresh: Boolean = true): Connection = gate.write { lock.withLock {
-        checkPreset(presetId)
+    suspend fun connection(presetId: String, forceRefresh: Boolean = false, allowRefresh: Boolean = true): Connection = gate.write { lock.connection(presetId, allowRefresh) {
+        val preset = checkPreset(presetId)
         var record = read(presetId) ?: throw StError.Validation("Copilot login is required for this preset")
         if (allowRefresh && (forceRefresh || record.expiresAt <= System.currentTimeMillis() + REFRESH_MARGIN)) {
-            record = exchange(record.githubToken)
-            checkPreset(presetId)
-            credentials.putSecret(credentialId(presetId), Jsonx.json.encodeToString(record))
+            record = exchange(record.githubToken, record.loginScope)
+            content.saveAuthSecret(preset, credentials, credentialId(presetId), Jsonx.json.encodeToString(record))
         }
-        Connection(record.accessToken, record.githubToken, record.baseUrl)
+        Connection(record.accessToken, record.githubToken, record.baseUrl, record.loginScope)
     } }
 
-    private suspend fun checkPreset(id: String) {
+    private suspend fun checkPreset(id: String): ModelPreset {
         credentialId(id)
         val preset = content.getPreset(id) ?: throw StError.NotFound("model preset")
         val config = NativeJsonInput.parse(preset.configJson) as? JsonObject ?: throw StError.Validation("model preset must be an object")
         if (!ProviderConnectionSettings.isCopilot(config)) throw StError.Unsupported("preset does not select the GitHub.com Copilot adapter")
         withContext(Dispatchers.IO) { ProviderConnectionSettings.select(config, "") }
+        return preset
     }
 
     private suspend fun read(id: String): TokenRecord? {
@@ -167,7 +182,7 @@ internal class CopilotAuthService(
         return record
     }
 
-    private suspend fun exchange(github: String): TokenRecord {
+    private suspend fun exchange(github: String, loginScope: String?): TokenRecord {
         val obj = request("https://api.github.com/copilot_internal/v2/token", null,
             HEADERS + ("Authorization" to "Bearer $github"))
         val token = obj.text("token") ?: invalidResponse()
@@ -177,7 +192,7 @@ internal class CopilotAuthService(
         val proxy = token.split(';').firstOrNull { it.startsWith("proxy-ep=") }?.substringAfter('=')
         val base = if (proxy == null) DEFAULT_BASE else "https://" + proxy.removePrefix("https://").replaceFirst(Regex("^proxy\\."), "api.")
         validateBase(base)
-        return TokenRecord(accessToken = token, githubToken = github, expiresAt = expires, baseUrl = base)
+        return TokenRecord(accessToken = token, githubToken = github, expiresAt = expires, baseUrl = base, loginScope = loginScope)
     }
 
     private fun schedule(login: Login, seconds: Int) {

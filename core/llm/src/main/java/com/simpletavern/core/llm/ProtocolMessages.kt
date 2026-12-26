@@ -2,16 +2,34 @@ package com.simpletavern.core.llm
 
 import com.simpletavern.core.model.*
 import kotlinx.serialization.json.*
+import okio.ByteString.Companion.encodeUtf8
+
+// Only routing metadata goes into the digest. Never hash an access token, account ID or header.
+// A refreshed login can still resume a turn, whereas a change of endpoint or preset cannot.
+internal fun ProviderConfig.computeNativeSourceFingerprint(): String = buildJsonArray {
+    add(providerId)
+    add(JsonPrimitive(presetId))
+    add(JsonPrimitive(subscriptionScope))
+    val path = if (protocol == LlmProtocol.ANTHROPIC_MESSAGES) "messages" else "responses"
+    add(ProviderEndpoints.operation(this@computeNativeSourceFingerprint, "v1", path).toString())
+    add(chatgptSubscription)
+    add(codexBackend)
+}.toString().encodeUtf8().sha256().hex()
+
+internal val ProviderConfig.subscriptionRoute: Boolean
+    get() = subscriptionScope != null || chatgptSubscription || codexBackend || providerId.startsWith("oauth:xai-oauth:") ||
+        providerId.startsWith("oauth:github-copilot:")
 
 /** Local canonical function records; each protocol is encoded at the HTTP boundary. */
 internal object ProtocolMessages {
     private val json = Json { ignoreUnknownKeys = true }
+    private const val MAX_CALL_HISTORY = 4_194_304
     data class Call(val id: String, val name: String, val arguments: JsonObject)
     data class Exchange(val message: ContextMessage, val calls: List<Call>, val results: List<ContextMessage>)
 
     fun calls(raw: String?): List<Call> {
         if (raw == null) return emptyList()
-        if (raw.length > 4_194_304) throw StError.Validation("tool history exceeds budget")
+        if (raw.length > MAX_CALL_HISTORY) throw StError.Validation("tool history exceeds budget")
         val array = parse(raw) as? JsonArray ?: throw StError.Validation("tool calls must be an array")
         if (array.size > 64) throw StError.Validation("too many tool calls in a turn")
         return array.map { item ->
@@ -23,6 +41,24 @@ internal object ProtocolMessages {
                 fn.text("name")?.takeIf { it.isNotBlank() } ?: throw StError.Validation("tool name missing"),
                 parse(args) as? JsonObject ?: throw StError.Validation("tool arguments must be an object"))
         }.also { if (it.map { c -> c.id }.distinct().size != it.size) throw StError.Validation("duplicate tool call ID") }
+    }
+
+    /** Check the complete batch before the first call can run. The runtime limits arguments by
+     * UTF-8 bytes, while the next turn reads a JSON array containing escaped arguments strings. */
+    fun checkCallBudgets(calls: List<StreamEvent.ToolCall>) {
+        var size = 2 // array brackets
+        for ((index, call) in calls.withIndex()) {
+            if (call.argumentsJson.toByteArray(Charsets.UTF_8).size > 1_000_000)
+                throw StError.Provider("tool arguments exceed 1000000 UTF-8 bytes")
+            if (call.callId.length > MAX_CALL_HISTORY) throw StError.Provider("tool history exceeds budget")
+            val saved = buildJsonObject {
+                put("id", call.callId)
+                put("type", "function")
+                put("function", buildJsonObject { put("name", call.name); put("arguments", call.argumentsJson) })
+            }
+            size += saved.toString().length + if (index == 0) 0 else 1
+            if (size > MAX_CALL_HISTORY) throw StError.Provider("tool history exceeds budget")
+        }
     }
 
     fun definitions(raw: String?, protocol: LlmProtocol): JsonArray? {
@@ -69,8 +105,9 @@ internal object ProtocolMessages {
         })
     }
 
-    /** Reject missing/orphan/duplicate results before making any request. Native protocols need whole groups. */
-    private fun exchanges(messages: List<ContextMessage>, provider: ProviderConfig): List<Exchange> {
+    /** Results can finish out of order. Only the assistant's original call order is safe for
+     * same-name Gemini functions without wire IDs. Keep native and Chat Completions in sync. */
+    fun ordered(messages: List<ContextMessage>): List<Exchange> {
         val result = mutableListOf<Exchange>()
         var index = 0
         while (index < messages.size) {
@@ -78,11 +115,25 @@ internal object ProtocolMessages {
             if (message.role == ChatRole.tool) throw StError.Validation("orphan tool result")
             val calls = calls(message.toolCallsJson)
             if (calls.isNotEmpty() && message.role != ChatRole.assistant) throw StError.Validation("only assistant messages can call tools")
-            val results = mutableListOf<ContextMessage>()
-            while (index < messages.size && messages[index].role == ChatRole.tool) results += messages[index++]
-            if (results.size != calls.size || results.map { it.toolCallId }.toSet() != calls.map { it.id }.toSet()) {
-                throw StError.Validation("incomplete tool exchange")
+            if (calls.isEmpty()) {
+                result += Exchange(message, calls, emptyList())
+                continue
             }
+            val byId = mutableMapOf<String, ContextMessage>()
+            while (index < messages.size && messages[index].role == ChatRole.tool) {
+                val response = messages[index++]
+                val id = response.toolCallId ?: throw StError.Validation("tool result ID missing")
+                if (byId.put(id, response) != null) throw StError.Validation("duplicate tool result")
+                if (byId.size > calls.size) throw StError.Validation("orphan tool result")
+            }
+            result += Exchange(message, calls, calls.map { byId[it.id] ?: throw StError.Validation("incomplete tool exchange") })
+        }
+        return result
+    }
+
+    private fun exchanges(messages: List<ContextMessage>, provider: ProviderConfig): List<Exchange> {
+        val result = mutableListOf<Exchange>()
+        for ((message, calls, results) in ordered(messages)) {
             val turn = message.providerTurn
             val preserved = native(message, provider)
             val staleBody = preserved != null && visibleText(preserved, provider.protocol) != message.content
@@ -111,6 +162,9 @@ internal object ProtocolMessages {
     private fun native(message: ContextMessage, provider: ProviderConfig): JsonArray? {
         val turn = message.providerTurn ?: return null
         if (message.role != ChatRole.assistant || turn.protocol != provider.protocol || turn.model != provider.model) return null
+        if ((turn.protocol == LlmProtocol.OPENAI_RESPONSES || turn.protocol == LlmProtocol.ANTHROPIC_MESSAGES) &&
+            (turn.sourceFingerprint != null || provider.subscriptionRoute) &&
+            turn.sourceFingerprint != provider.nativeSourceFingerprint) return null
         if (turn.contentJson.length > 4_194_304) throw StError.Validation("native response exceeds budget")
         val output = parse(turn.contentJson) as? JsonArray ?: throw StError.Validation("native response must be an array")
         fun encoded(index: Int): String {
@@ -143,16 +197,25 @@ internal object ProtocolMessages {
     }
 
     fun responses(messages: List<ContextMessage>, provider: ProviderConfig, cacheSystem: Boolean = false): JsonArray = buildJsonArray {
-        val lastSystem = messages.lastOrNull { it.role == ChatRole.system && it.content.isNotEmpty() }
+        val lastSystem = messages.lastOrNull { it.role == ChatRole.system && it.content.isNotBlank() }
         for (exchange in exchanges(messages, provider)) {
             val message = exchange.message
+            if (provider.subscriptionRoute && message.role == ChatRole.reasoning) continue
             val preserved = native(message, provider)
             if (preserved != null) {
                 validateNativeCalls(preserved, exchange.calls, "type", "function_call", "call_id", "name")
                 preserved.forEach { item ->
                     val obj = item as? JsonObject ?: throw StError.Validation("invalid Responses output")
                     if (obj.text("type") !in setOf("message", "reasoning", "function_call", "web_search_call", "image_generation_call")) throw StError.Unsupported("unsupported Responses history item")
-                    add(obj)
+                    // ChatGPT rejects plaintext reasoning even from an otherwise valid Responses history.
+                    // Project the outgoing request only, keeping the stored transcript intact.
+                    when {
+                        obj.text("type") == "reasoning" && (provider.chatgptSubscription || provider.codexBackend) &&
+                            obj.text("encrypted_content").isNullOrBlank() -> Unit
+                        obj.text("type") == "function_call" && provider.chatgptSubscription ->
+                            add(JsonObject(obj + ("namespace" to JsonPrimitive("simpletavern"))))
+                        else -> add(obj)
+                    }
                 }
             } else {
                 if (message.content.isNotEmpty() || message.media.isNotEmpty() || exchange.calls.isEmpty()) add(buildJsonObject {
@@ -169,6 +232,7 @@ internal object ProtocolMessages {
                 })
                 exchange.calls.forEach { call -> add(buildJsonObject {
                     put("type", "function_call"); put("call_id", call.id); put("name", call.name); put("arguments", call.arguments.toString())
+                    if (provider.chatgptSubscription) put("namespace", "simpletavern")
                 }) }
             }
             exchange.results.forEach { result -> add(buildJsonObject {
@@ -261,18 +325,21 @@ internal object ProtocolMessages {
         }
         for (exchange in exchanges(messages, provider)) {
             val message = exchange.message
-            if (message.role == ChatRole.system) continue
+            if (message.role == ChatRole.system || provider.subscriptionRoute && message.role == ChatRole.reasoning) continue
             val assistant = message.role in setOf(ChatRole.assistant, ChatRole.reasoning)
             val parts = mutableListOf<JsonElement>()
             val preserved = native(message, provider)
+            val geminiCalls = if (gemini) preserved?.mapNotNull { part ->
+                part.jsonObject["functionCall"]?.let { it as? JsonObject ?: throw StError.Validation("invalid Gemini function call") }
+            } else null
             if (preserved != null) {
                 if (!gemini) validateNativeCalls(preserved, exchange.calls, "type", "tool_use", "id", "name")
-                else {
-                    val nativeCalls = preserved.mapNotNull { (it as? JsonObject)?.get("functionCall") as? JsonObject }
-                    if (nativeCalls.size != exchange.calls.size || nativeCalls.zip(exchange.calls).any { (fn, call) ->
-                            fn.text("name") != call.name || (fn["args"] ?: JsonObject(emptyMap())) != call.arguments ||
-                                fn.text("id")?.let { it != call.id } == true }) throw StError.Validation("native Gemini calls do not match saved tool records")
-                }
+                else if (geminiCalls == null || geminiCalls.size != exchange.calls.size ||
+                    geminiCalls.zip(exchange.calls).any { (fn, call) ->
+                        fn.text("name") != call.name || (fn["args"] ?: JsonObject(emptyMap())) != call.arguments ||
+                            ("id" in fn && fn.text("id") != call.id) || "partialArgs" in fn ||
+                            ("willContinue" in fn && fn["willContinue"] != JsonPrimitive(false))
+                    }) throw StError.Validation("native Gemini calls do not match saved tool records")
                 parts.addAll(preserved)
             } else {
                 parts.addAll(MediaContent.blocks(message, gemini))
@@ -285,15 +352,13 @@ internal object ProtocolMessages {
             }
             append(if (assistant) if (gemini) "model" else "assistant" else "user", parts)
             val supplements = mutableListOf<JsonElement>()
-            if (exchange.results.isNotEmpty()) append("user", exchange.results.map { originalResult ->
+            if (exchange.results.isNotEmpty()) append("user", exchange.results.mapIndexed { index, originalResult ->
                 val result = MediaContent.tool(originalResult, if (gemini) LlmProtocol.GEMINI_GENERATE_CONTENT else LlmProtocol.ANTHROPIC_MESSAGES)
-                val call = exchange.calls.first { it.id == result.toolCallId }
+                val call = exchange.calls[index]
                 buildJsonObject {
                     if (gemini) put("functionResponse", buildJsonObject {
                         // Older Gemini responses omit IDs: keep the name and ordered result association.
-                        val original = preserved?.mapNotNull { (it as? JsonObject)?.get("functionCall") as? JsonObject }
-                            ?.getOrNull(exchange.calls.indexOf(call))
-                        if (original == null || original.text("id") != null) put("id", call.id)
+                        if (geminiCalls == null || "id" in geminiCalls[index]) put("id", call.id)
                         put("name", call.name); put("response", resultObject(result.content))
                         val nativeMedia = result.media.filter { provider.model.removePrefix("models/").startsWith("gemini-3") &&
                             it.mimeType in setOf("image/png", "image/jpeg", "image/webp", "application/pdf") && it.base64 != null }
@@ -339,7 +404,7 @@ internal object ProtocolMessages {
             }) throw StError.Validation("native Bedrock calls do not match saved tool records")
     }
     private fun text(value: String, gemini: Boolean) = buildJsonObject { if (!gemini) put("type", "text"); put("text", value) }
-    private fun visibleText(items: JsonArray, protocol: LlmProtocol): String = buildString {
+    fun visibleText(items: JsonArray, protocol: LlmProtocol): String = buildString {
         for (item in items) {
             val obj = item as? JsonObject ?: throw StError.Validation("invalid native content block")
             when (protocol) {
@@ -361,5 +426,5 @@ internal object ProtocolMessages {
         ?: buildJsonObject { put("output", raw) }
     private fun parse(raw: String): JsonElement = try { json.parseToJsonElement(raw) }
         catch (_: Exception) { throw StError.Validation("invalid tool conversation JSON") }
-    private fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
+    private fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 }

@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import java.util.UUID
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Dispatchers
@@ -148,6 +149,41 @@ class ChatRepository(private val db: AppDatabase) {
         db.withTransaction { db.chats().upsert(Mappers.fromDomain(session)) }
     }
 
+    /** Patch only the two MVU overrides. Imported unknowns and scenario bindings remain intact. */
+    suspend fun saveMvuOverrides(chatId: String, mode: String?, directive: String?, updatedAt: String) = db.withTransaction {
+        MvuValidation.config(mode, directive)
+        val current = db.chats().get(chatId) ?: throw StError.NotFound("会话不存在")
+        val fields = Jsonx.json.parseToJsonElement(current.overridesJson).jsonObject.toMutableMap()
+        if (mode == null) fields.remove("mvuMode") else fields["mvuMode"] = JsonPrimitive(mode)
+        if (directive == null) fields.remove("mvuDirective") else fields["mvuDirective"] = JsonPrimitive(directive)
+        db.chats().upsert(current.copy(overridesJson = JsonObject(fields).toString(), updatedAt = updatedAt))
+    }
+
+    suspend fun saveGraphOverrides(chatId: String, settings: GraphSettings, updatedAt: String) = db.withTransaction {
+        GraphValidation.settings(settings)
+        val row = db.chats().get(chatId) ?: throw StError.NotFound("会话不存在")
+        val fields = Jsonx.json.parseToJsonElement(row.overridesJson).jsonObject.toMutableMap()
+        if (settings.enabled == null) fields.remove("knowledgeGraphEnabled")
+        else fields["knowledgeGraphEnabled"] = JsonPrimitive(settings.enabled)
+        if (settings.position == null) fields.remove("knowledgeGraphInjectPosition")
+        else fields["knowledgeGraphInjectPosition"] = JsonPrimitive(settings.position)
+        fields["knowledgeGraphInjectDepth"] = JsonPrimitive(settings.depth)
+        fields["knowledgeGraphBeforeLastRole"] = JsonPrimitive(settings.role)
+        db.chats().upsert(row.copy(overridesJson = JsonObject(fields).toString(), updatedAt = updatedAt))
+    }
+
+    /** Patch just the four regex settings, retaining other fields and the original import snapshot. */
+    suspend fun saveContentRegexOverrides(chatId: String, overrides: ChatOverrides, updatedAt: String) = db.withTransaction {
+        val current = db.chats().get(chatId) ?: throw StError.NotFound("conversation")
+        val fields = Jsonx.json.parseToJsonElement(current.overridesJson).jsonObject.toMutableMap()
+        val local = overrides.contentRegexRulesJson
+        if (local == null) fields.remove("contentRegexRulesJson") else fields["contentRegexRulesJson"] = JsonPrimitive(local)
+        fields["contentRegexScanDepthDefault"] = JsonPrimitive(overrides.contentRegexScanDepthDefault)
+        fields["contentRegexEnabledByRuleId"] = Jsonx.json.encodeToJsonElement(overrides.contentRegexEnabledByRuleId)
+        fields["contentRegexOrderByRuleId"] = Jsonx.json.encodeToJsonElement(overrides.contentRegexOrderByRuleId)
+        db.chats().upsert(current.copy(overridesJson = JsonObject(fields).toString(), updatedAt = updatedAt))
+    }
+
     suspend fun deleteSession(id: String) {
         db.withTransaction {
             if (db.tasks().hasNonTerminalForChat(id)) throw StError.Conflict("stop the chat's active tasks before deleting it")
@@ -165,6 +201,7 @@ class ChatRepository(private val db: AppDatabase) {
             db.mvu().deleteState(id)
             db.mvu().deleteKg(id)
             db.mvu().deleteLogs(id)
+            ChatDraftStore(db).delete(id)
             db.chats().delete(id)
         }
     }
@@ -180,6 +217,23 @@ class ChatRepository(private val db: AppDatabase) {
     }
 
     suspend fun messageCount(chatId: String): Long = db.messages().countNodes(chatId)
+
+    /** Order indices omitted from display numbering when tool rounds are folded into the reply. */
+    suspend fun foldedMessageOrdersBefore(chatId: String, before: Long, hasCalls: (String?) -> Boolean): LongArray {
+        val spaces = "\t\n\u000B\u000C\r\u001C\u001D\u001E\u001F \u00A0\u1680" +
+            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000"
+        val exceptions = db.messages().transcriptExceptions(chatId, before, spaces)
+        val calls = exceptions.filter { hasCalls(it.callsJson) }.mapTo(hashSetOf()) { it.candidateId }
+        val blank = exceptions.filter { it.hidden }.mapTo(hashSetOf()) { it.candidateId }
+        return exceptions.mapNotNull { row ->
+            // A run ending without a visible reply still owns one row (a stopped tool request).
+            val folded = if (row.candidateId in calls) {
+                val next = row.followingAssistant
+                next != null && (next in calls || next !in blank)
+            } else row.hidden
+            row.nodeOrder.takeIf { folded }
+        }.toLongArray()
+    }
 
     suspend fun getMessageNode(nodeId: String): MessageNode? = db.withTransaction {
         val node = db.messages().getNode(nodeId) ?: return@withTransaction null
@@ -266,7 +320,7 @@ class ChatRepository(private val db: AppDatabase) {
         }
     }
 
-    suspend fun appendNode(chatId: String, candidate: MessageCandidate, parentNodeId: String? = null): MessageNode {
+    suspend fun appendNode(chatId: String, candidate: MessageCandidate, parentNodeId: String? = null, draftToken: String? = null): MessageNode {
         return db.withTransaction {
             if (db.chats().get(chatId) == null) throw StError.NotFound("chat $chatId")
             if (db.messages().getCandidate(candidate.id) != null) throw StError.Conflict("candidate ID already exists")
@@ -277,6 +331,7 @@ class ChatRepository(private val db: AppDatabase) {
             val nodeId = UUID.randomUUID().toString().replace("-", "")
             val node = MessageNodeEntity(nodeId, chatId, order, 0, parentNodeId)
             db.messages().upsertNode(node)
+            draftToken?.let { ChatDraftStore(db).consume(chatId, it, candidate) }
             db.messages().upsertCandidates(listOf(Mappers.fromDomain(nodeId, chatId, 0, candidate)))
             db.chats().touch(chatId, java.time.Instant.now().toString())
             Mappers.toDomain(node, db.messages().candidatesForNode(nodeId))
@@ -507,6 +562,63 @@ class ChatRepository(private val db: AppDatabase) {
         }
     }
 
+    /** Copy queue state with the MVU snapshot, never the parent worker. Consumed alternates must
+     * remain consumed if selected again. The normal scan still checks the current rule set. */
+    suspend fun copyBranchExtractions(original: List<MessageNode>, copied: List<MessageNode>) = db.withTransaction {
+        require(original.size == copied.size)
+        if (original.isEmpty()) return@withTransaction
+        val sourceId = original.first().chatId
+        val targetId = copied.first().chatId
+        require(sourceId != targetId)
+        val queue = db.contentRegex()
+        if (!queue.hasBranchExtractions(sourceId)) return@withTransaction
+        // Bound the number of full text/output pairs materialised at once, even for many alternates.
+        val pairs = original.indices.asSequence().flatMap { index ->
+            val from = original[index]
+            val target = copied[index]
+            require(from.chatId == sourceId && target.chatId == targetId && from.candidates.size == target.candidates.size)
+            from.candidates.asSequence().mapIndexed { i, c -> c.id to (target to target.candidates[i].id) }
+        }
+        for (batch in pairs.chunked(32)) {
+            currentCoroutineContext().ensureActive()
+            val targets = batch.toMap()
+            val rows = queue.branchExtractions(sourceId, targets.keys.toList()).map { record ->
+                val (node, messageId) = targets.getValue(record.messageId)
+                record.copy(chatId = targetId, nodeId = node.id, orderIndex = node.orderIndex, messageId = messageId,
+                    consumedByTaskId = null, revision = 1)
+            }
+            if (rows.isNotEmpty()) queue.insertBranchExtractions(rows)
+        }
+    }
+
+    /** Called after rechecking the complete preview in the same transaction. Keep the tail's IDs,
+     * versions, ordering and attachments intact. A lost coverage marker must never become a guess. */
+    suspend fun replaceHistoryPrefix(chatId: String, count: Int, checkpoint: MessageCandidate) = db.withTransaction {
+        val messages = db.messages()
+        val chat = getSession(chatId) ?: throw StError.NotFound("会话不存在")
+        require(count >= 2 && checkpoint.content.isNotBlank())
+        if (db.tasks().hasNonTerminalForChat(chatId)) throw StError.Conflict("请先结束会话中的任务")
+        val ids = messages.pageNodes(chatId, count, 0).map { it.id }
+        if (ids.size != count || messages.getCandidate(checkpoint.id) != null) throw StError.Conflict("消息已变化")
+        val nodeId = UUID.randomUUID().toString().replace("-", "")
+        val removed = HashSet<String>()
+        for (batch in ids.chunked(400)) {
+            currentCoroutineContext().ensureActive()
+            removed.addAll(batch)
+            removed.addAll(messages.candidateIdsForNodes(batch))
+            db.contentRegex().deleteForNodes(batch)
+            messages.relinkChildren(chatId, batch, nodeId)
+            messages.deleteCandidatesForNodes(batch)
+            messages.deleteNodes(batch)
+        }
+        messages.upsertNode(MessageNodeEntity(nodeId, chatId, 0L, 0, null))
+        messages.upsertCandidates(listOf(Mappers.fromDomain(nodeId, chatId, 0, checkpoint)))
+        val at = java.time.Instant.now().toString()
+        saveSession(chat.copy(overrides = chat.overrides.copy(contextStartMessageId = null,
+            contextStartKeepBeforeMessages = null, autoMemorySummaryNextAskTier = 1), updatedAt = at))
+        touchAfterMessageRemoval(chatId, removed, at)
+    }
+
     suspend fun replaceAllMessages(chatId: String, nodes: List<MessageNode>) {
         db.withTransaction {
             require(nodes.all { it.chatId == chatId && it.candidates.isNotEmpty() && it.selectedIndex in it.candidates.indices }) {
@@ -594,6 +706,29 @@ class ContentRepository(private val db: AppDatabase) {
     suspend fun saveCharacter(c: CharacterCard) = db.characters().upsert(Mappers.fromDomain(c))
 
     // ---- prompt injections (X15) and character settings, kept as source blobs: no schema change ----
+    // Compare inside the same Room transaction as the edit. A missing row is only valid for creation.
+    private suspend inline fun <reified T> checkEntry(key: String, expected: T?) {
+        val row = db.imports().getBlob(key)
+        if (if (row == null) expected != null else expected == null || Jsonx.decodeOrNull<T>(row.contentJson) != expected)
+            throw StError.Conflict("条目已变更，请刷新后再试")
+    }
+    suspend fun saveQuickMessage(q: QuickMessage, expected: QuickMessage?) = db.withTransaction {
+        checkEntry("quick-message:${q.id}", expected)
+        saveQuickMessage(q)
+    }
+    suspend fun deleteQuickMessage(id: String, expected: QuickMessage) = db.withTransaction {
+        checkEntry("quick-message:$id", expected)
+        deleteQuickMessage(id)
+    }
+    suspend fun savePromptInjection(p: PromptInjection, expected: PromptInjection?) = db.withTransaction {
+        checkEntry("prompt-injection:${p.id}", expected)
+        savePromptInjection(p)
+    }
+    suspend fun deletePromptInjection(id: String, expected: PromptInjection) = db.withTransaction {
+        checkEntry("prompt-injection:$id", expected)
+        deletePromptInjection(id)
+    }
+
     suspend fun listPromptInjections(): List<PromptInjection> = db.imports().sourceBlobs(PROMPT_INJECTIONS)
         .mapNotNull { Jsonx.decodeOrNull<PromptInjection>(it.contentJson) }
         .sortedWith(compareByDescending<PromptInjection> { it.priority }.thenBy { it.name }.thenBy { it.id })
@@ -603,7 +738,20 @@ class ContentRepository(private val db: AppDatabase) {
         if (p.injectDepth !in 1..1000) throw StError.Validation("prompt injection depth must be 1..1000")
         db.imports().upsertBlob(SourceBlobEntity("prompt-injection:${p.id}", PROMPT_INJECTIONS, p.id, Jsonx.encode(p), p.updatedAt))
     }
-    suspend fun deletePromptInjection(id: String) = db.imports().deleteBlob("prompt-injection:$id")
+    suspend fun deletePromptInjection(id: String) = db.withTransaction {
+        val blobs = db.imports()
+        blobs.deleteBlob("prompt-injection:$id")
+        val now = java.time.Instant.now().toString()
+        for (record in blobs.sourceBlobs(CHARACTER_SETTINGS)) {
+            // Patch just the matching reference. Preserve foreign fields and unknown imported options.
+            val data = Jsonx.decodeOrNull<JsonObject>(record.contentJson) ?: continue
+            val ids = data["promptInjectionIds"] as? JsonArray ?: continue
+            val retained = ids.filterNot { it is JsonPrimitive && it.isString && it.content == id }
+            if (retained.size == ids.size) continue
+            val updated = JsonObject(data + ("promptInjectionIds" to JsonArray(retained)))
+            blobs.upsertBlob(record.copy(contentJson = Jsonx.encode(updated), importedAt = now))
+        }
+    }
 
     suspend fun listQuickMessages(): List<QuickMessage> = db.imports().sourceBlobs(QUICK_MESSAGES)
         .mapNotNull { Jsonx.decodeOrNull<QuickMessage>(it.contentJson) }.sortedWith(compareBy<QuickMessage> { it.name }.thenBy { it.id })
@@ -615,11 +763,22 @@ class ContentRepository(private val db: AppDatabase) {
 
     suspend fun characterSettings(characterId: String): CharacterSettings = db.imports().getBlob("character-settings:$characterId")
         ?.let { Jsonx.decodeOrNull<CharacterSettings>(it.contentJson) } ?: CharacterSettings()
-    suspend fun saveCharacterSettings(characterId: String, settings: CharacterSettings) {
+    suspend fun saveCharacterSettings(characterId: String, settings: CharacterSettings) = db.withTransaction {
         if (db.characters().get(characterId) == null) throw StError.NotFound("character $characterId")
         if (settings.localTools.any { it !in CharacterSettings.LOCAL_TOOLS }) throw StError.Validation("unknown character tool")
-        db.imports().upsertBlob(SourceBlobEntity("character-settings:$characterId", CHARACTER_SETTINGS, characterId,
-            Jsonx.encode(settings.copy(localTools = settings.localTools.distinct(), promptInjectionIds = settings.promptInjectionIds.distinct())),
+        val key = "character-settings:$characterId"
+        val existing = db.imports().getBlob(key)
+        val raw = existing?.let { Jsonx.decodeOrNull<JsonObject>(it.contentJson) }
+        if (existing != null && (raw == null || Jsonx.decodeOrNull<CharacterSettings>(existing.contentJson) == null))
+            throw StError.Conflict("无法读取原角色设置，未覆盖旧数据。")
+        // Keep existing references from older imports. A stale editor cannot add back a deleted entry.
+        val previous = (raw?.get("promptInjectionIds") as? JsonArray).orEmpty().toSet()
+        val ids = settings.promptInjectionIds.distinct().filter { id ->
+            JsonPrimitive(id) in previous || db.imports().getBlob("prompt-injection:$id")?.namespace == PROMPT_INJECTIONS
+        }
+        val next = settings.copy(localTools = settings.localTools.distinct(), promptInjectionIds = ids)
+        val data = JsonObject(raw.orEmpty() + Jsonx.decode<JsonObject>(Jsonx.encode(next)))
+        db.imports().upsertBlob(SourceBlobEntity(key, CHARACTER_SETTINGS, characterId, Jsonx.encode(data),
             java.time.Instant.now().toString()))
     }
 
@@ -632,6 +791,24 @@ class ContentRepository(private val db: AppDatabase) {
             pattern.isNotEmpty() && seenTriples.add(Triple(pattern, rule.action.trim(), rule.replacement.orEmpty().trim()))
         }.mapIndexed { index, rule -> rule.copy(order = index) }
             .distinctBy { it.id }
+    }
+
+    /** An imported conversation can be displayed against a native card. Never borrow that
+     * card's state defaults or a template from a different source during generation. */
+    suspend fun mvuTemplate(chat: ChatSession, owner: CharacterCard): CharacterCard? {
+        if (chat.overrides.assistant != null) return null
+        if (owner.id != chat.characterId || owner.sourceNamespace != null && owner.sourceNamespace != chat.sourceNamespace)
+            throw StError.Conflict("角色状态来源与会话不一致")
+        if (owner.sourceNamespace != chat.sourceNamespace) return null
+        val id = chat.mvuProfileId()
+        val template = if (id == owner.id) owner else getCharacter(id) ?: throw StError.NotFound("状态模板已不存在")
+        if (template.sourceNamespace != chat.sourceNamespace) throw StError.Conflict("状态模板来源与会话不一致")
+        val anchor = chat.overrides.groupMvuAnchorCharacterId
+        if (chat.isGroup && anchor != null && anchor != id && anchor != owner.id) {
+            val linked = getCharacter(anchor) ?: throw StError.NotFound("状态锚点已不存在")
+            if (linked.sourceNamespace != chat.sourceNamespace) throw StError.Conflict("状态锚点来源与会话不一致")
+        }
+        return template
     }
 
     fun hasMvuProfileData(character: CharacterCard): Boolean {
@@ -663,6 +840,7 @@ class ContentRepository(private val db: AppDatabase) {
         if (!deleteRelatedChats && owned.isNotEmpty()) throw StError.Conflict("character owns chats; explicitly allow related chat deletion")
         val chats = ChatRepository(db)
         owned.forEach { chats.deleteSession(it.id) }
+        db.imports().sourceBlobs("scenario:$id").forEach { db.imports().deleteBlob(it.id) }
         val at = java.time.Instant.now().toString()
         db.chats().list().map(Mappers::toDomain).filter { id in it.memberIds || id in it.memberSettings ||
             it.overrides.groupMvuAnchorCharacterId == id || it.overrides.groupMvuTemplateCharacterId == id }
@@ -860,24 +1038,20 @@ class ContentRepository(private val db: AppDatabase) {
         Unit
     }
 
+    suspend fun bookIndex() = db.worldBooks().activationMetadata().map {
+        BookListing(it.id, it.name, it.globalActive, it.sourceNamespace,
+            if (it.globalActive) emptyList() else Jsonx.decode<List<String>>(it.sessionChatIdsJson))
+    }
+
+    /** Only call with metadata read in this transaction. No entry payload is materialized or rewritten. */
+    suspend fun removeSessionBookLink(book: BookListing, chatId: String, at: String) {
+        if (db.worldBooks().updateSessionIds(book.id, Jsonx.encode(book.sessionChatIds.filterNot { it == chatId }), at) != 1)
+            throw StError.Conflict("世界书已删除，请重新载入。")
+    }
+
     /** Explicit attachments first, then active library books; global exclusions only suppress global activation. */
     suspend fun activeWorldBooks(session: ChatSession, character: CharacterCard?): List<WorldBook> = db.withTransaction {
-        val metadata = db.worldBooks().activationMetadata()
-        val metadataById = metadata.associateBy { it.id }
-        val sessionIds = session.overrides.worldBookAttachments.map { it.worldBookId }
-        val characterIds = character?.attachedWorldBookIds.orEmpty()
-        val attached = when (session.overrides.worldBookSelectionMode) {
-            "merge" -> sessionIds + characterIds
-            "character" -> characterIds
-            "session" -> sessionIds
-            else -> throw StError.Validation("worldbook selection mode must be merge/character/session")
-        }.distinct().filter(metadataById::containsKey)
-        val active = metadata.filter { book ->
-            if (book.globalActive) book.id !in session.overrides.worldBookGlobalExclusions &&
-                (book.sourceNamespace == null || book.sourceNamespace == session.sourceNamespace)
-            else session.id in Jsonx.decode<List<String>>(book.sessionChatIdsJson)
-        }.map { it.id }
-        val selectedIds = (attached + active).distinct()
+        val selectedIds = WorldBookOrder.selected(session, character?.attachedWorldBookIds.orEmpty(), bookIndex()).map { it.id }
         buildList {
             selectedIds.asSequence().chunked(500).forEach { ids ->
                 val booksById = db.worldBooks().getByIds(ids).associateBy { it.id }
@@ -888,7 +1062,7 @@ class ContentRepository(private val db: AppDatabase) {
 
     suspend fun getSettingsJson(): String? = db.config().getSettings()?.settingsJson
     /** Exact import settings mapping, never another assistant chosen by iteration order. */
-    suspend fun getSourceSettingsJson(namespace: String): String? = db.withTransaction {
+    suspend fun getSourceSettingsJson(namespace: String, requireMapping: Boolean = false): String? = db.withTransaction {
         SpeechText.validate(namespace, 1024)
         val database = db.openHelper.readableDatabase
         val mapping = database.query(androidx.sqlite.db.SimpleSQLiteQuery(
@@ -900,6 +1074,7 @@ class ContentRepository(private val db: AppDatabase) {
                 it.getLong(0)
             }
         }
+        if (mapping == null && requireMapping) return@withTransaction null
         val mapped = mapping?.let { rowId -> database.query(androidx.sqlite.db.SimpleSQLiteQuery(
             "SELECT targetId FROM id_maps WHERE rowid=?", arrayOf(rowId))).use { it.moveToFirst(); it.getString(0) } }
         val id = mapped ?: db.openHelper.readableDatabase.query(androidx.sqlite.db.SimpleSQLiteQuery(
@@ -1064,6 +1239,7 @@ class MemoryStore(private val db: AppDatabase) {
         require(limit in 1..500)
         return db.mvu().listLogs(chatId, limit).map { MvuWorkLog(it.id, it.chatId, it.timestamp, it.eventType, it.summary, it.detailJson) }
     }
+    suspend fun latestSummaryId(chatId: String) = db.memory().latestSummaryId(chatId)
     suspend fun getSummaryJob(id: String) = db.memory().getSummaryJob(id)?.let(::summaryToDomain)
     suspend fun listSummaryJobs(chatId: String) = db.memory().listSummaryJobs(chatId).map(::summaryToDomain)
     suspend fun incompleteSummaryJobs() = db.memory().incompleteSummaryJobs().map(::summaryToDomain)
@@ -1120,12 +1296,32 @@ class MemoryStore(private val db: AppDatabase) {
     suspend fun putScenario(scenario: Scenario) = db.imports().upsertBlob(SourceBlobEntity(scenarioBlob(scenario.id),
         scenarioNamespace(scenario.characterId), scenario.id, Jsonx.encode(scenario), scenario.updatedAt))
 
+    /** Switching stories invalidates both forms of session-local coverage, never the shared text. */
+    suspend fun mountScenario(chatId: String, scenarioId: String?): ChatSession = db.withTransaction {
+        val chat = db.chats().get(chatId)?.let(Mappers::toDomain) ?: throw StError.NotFound(chatId)
+        if (scenarioId != null) {
+            val story = getScenario(scenarioId) ?: throw StError.NotFound("scenario $scenarioId")
+            if (story.characterId != chat.characterId) throw StError.Validation("a scenario belongs to one character")
+        }
+        if (chat.overrides.scenarioId == scenarioId) return@withTransaction chat
+        if (db.tasks().activeSummariesForChat(chat.id).isNotEmpty())
+            throw StError.Conflict("请先处理或停止当前会话的记忆总结。")
+        // Never discard unmigrated legacy text, including during a partial backup restore.
+        if (!db.memory().getMemory(chatId)?.content.isNullOrBlank()) settleLegacyMemories()
+        if (!db.memory().getMemory(chatId)?.content.isNullOrBlank()) throw StError.Conflict("尚有旧记忆未迁移。")
+        db.memory().deleteMemory(chatId)
+        val updated = chat.copy(overrides = chat.overrides.copy(scenarioId = scenarioId,
+            lastAutoMemorySummaryAfterMessageId = null, autoMemorySummaryNextAskTier = 1),
+            updatedAt = java.time.Instant.now().toString())
+        db.chats().upsert(Mappers.fromDomain(updated))
+        updated
+    }
+
     /** Deletes a scenario; the sessions that mounted it are left with none. */
     suspend fun deleteScenario(id: String) = db.withTransaction {
         val scenario = getScenario(id) ?: throw StError.NotFound("scenario $id")
-        val at = java.time.Instant.now().toString()
         db.chats().list().map(Mappers::toDomain).filter { it.overrides.scenarioId == id }.forEach { chat ->
-            db.chats().upsert(Mappers.fromDomain(chat.copy(overrides = chat.overrides.copy(scenarioId = null), updatedAt = at)))
+            mountScenario(chat.id, null)
         }
         db.imports().deleteBlob(scenarioBlob(scenario.id))
     }
@@ -1146,8 +1342,10 @@ class MemoryStore(private val db: AppDatabase) {
         moved
     }
 
-    private suspend fun mountedScenario(chatId: String): Scenario? =
-        db.chats().get(chatId)?.let(Mappers::toDomain)?.overrides?.scenarioId?.let { getScenario(it) }
+    private suspend fun mountedScenario(chatId: String): Scenario? {
+        val chat = db.chats().get(chatId)?.let(Mappers::toDomain) ?: return null
+        return chat.overrides.scenarioId?.let { getScenario(it) }?.takeIf { it.characterId == chat.characterId }
+    }
 
     private suspend fun startScenario(chat: ChatSession, content: String = "", at: String = java.time.Instant.now().toString()): Scenario {
         val scenario = Scenario(UUID.randomUUID().toString(), chat.characterId, chat.title.ifBlank { "情景" }, content,
@@ -1538,7 +1736,7 @@ class ImportStore(private val db: AppDatabase) {
     suspend fun sourceNamespaces() = db.imports().sourceNamespaces().filterNot {
         it.startsWith("assistant-workspace:") || it.startsWith("assistant-workspace-assets:") ||
             it.startsWith("skill-catalog:") || it.startsWith("skill-files:") || it == "tool-user-answers" ||
-            it.startsWith("scenario:") || it == PROMPT_INJECTIONS || it == CHARACTER_SETTINGS || it == QUICK_MESSAGES
+            it.startsWith("scenario:") || it == PROMPT_INJECTIONS || it == CHARACTER_SETTINGS || it == QUICK_MESSAGES || it == ChatDraftStore.NAMESPACE
     }
     suspend fun retainBlob(id: String, ns: String, path: String, content: String, at: String) =
         db.imports().upsertBlob(SourceBlobEntity(id, ns, path, content, at))
@@ -1551,6 +1749,6 @@ class AttachmentStore(private val db: AppDatabase, private val paths: StoragePat
     suspend fun upsert(e: AttachmentEntity) = db.attachments().upsert(e)
     suspend fun get(id: String) = db.attachments().get(id)
     suspend fun forChat(chatId: String) = db.attachments().forChat(chatId)
-    suspend fun recent(limit: Int, offset: Int) = db.attachments().recent(limit, offset)
+    suspend fun recent(limit: Int, offset: Int) = db.attachments().recent(limit, offset, AttachmentMimeTypes.reusableTypes)
     fun resolveFile(relativePath: String) = paths.attachmentFile(relativePath)
 }
