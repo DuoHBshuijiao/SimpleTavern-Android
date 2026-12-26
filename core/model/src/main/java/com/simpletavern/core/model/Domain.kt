@@ -1,8 +1,10 @@
 package com.simpletavern.core.model
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
 enum class ChatRole { system, user, assistant, tool, reasoning }
@@ -20,6 +22,19 @@ data class AttachmentRef(
     val sourceUri: String? = null,
     val modelVisible: Boolean = true,
 )
+
+/** Local composer input sent as system text. Attachments keep their separate provider envelope. */
+const val PURE_AI_INPUT = """{"pureAiInput":true}"""
+val MessageCandidate.isSystemInput: Boolean
+    get() {
+        if (role != ChatRole.system) return false
+        val raw = extraJson ?: return false
+        if (raw == PURE_AI_INPUT) return true
+        // Adding metadata such as a speech binding must not detach this input from its files.
+        return try {
+            (Json.parseToJsonElement(raw) as? JsonObject)?.get("pureAiInput") == JsonPrimitive(true)
+        } catch (_: IllegalArgumentException) { false }
+    }
 
 @Serializable
 data class MessageCandidate(
@@ -181,6 +196,7 @@ data class ChatOverrides(
     val groupMvuTemplateCharacterId: String? = null,
     /** The mounted [Scenario], whose memory this session reads and adds to; none means no long-term memory. */
     val scenarioId: String? = null,
+    val contentRegexOrderByRuleId: Map<String, Int> = emptyMap(),
 )
 
 @Serializable
@@ -452,17 +468,25 @@ data class GenerationMetadata(
     val webSearchMode: String? = null,
     val webSearchProvider: String? = null,
     val fileTransfers: List<ProviderFileTransfer> = emptyList(),
+    /** All rounds of one generation share a task. In groups, speakers still have distinct character IDs. */
+    val generationTaskId: String? = null,
 )
 
 /** Completed native assistant output, including opaque reasoning state; never executable by itself. */
 @Serializable
 data class ProviderTurn(val protocol: LlmProtocol, val model: String, val contentJson: String,
-    val mediaAttachmentIds: List<String> = emptyList())
+    val mediaAttachmentIds: List<String> = emptyList(),
+    /** Non-secret route digest. Old histories have no reliable origin for encrypted reasoning. */
+    val sourceFingerprint: String? = null)
 
 @Serializable
 sealed class StreamEvent {
     @Serializable
-    data class Delta(val text: String, val reasoning: Boolean = false) : StreamEvent()
+    data class Delta(
+        val text: String, val reasoning: Boolean = false,
+        // A group task can stream several speakers and rounds before its single terminal Done.
+        val candidateId: String? = null, val characterId: String? = null,
+    ) : StreamEvent()
 
     @Serializable
     data class ToolCall(

@@ -22,8 +22,12 @@ object AttachmentMimeTypes {
         val mime = value.substringBefore(';').trim().lowercase()
         return aliases[mime] ?: mime
     }
-    fun isText(mime: String) = mime.startsWith("text/") || mime in setOf("application/json", "application/xml",
+    private val textDocuments = setOf("application/json", "application/xml",
         "application/javascript", "application/yaml", "application/x-yaml", "application/toml")
+    /** Exact types in the recent-files query in addition to all text subtypes. Audio is excluded. */
+    val reusableTypes = images + video + documents + textDocuments +
+        aliases.filterValues { it in images || it in video || it in documents || it in textDocuments }.keys
+    fun isText(mime: String) = mime.startsWith("text/") || mime in textDocuments
     fun isBinary(mime: String) = mime in images || mime in audio || mime in video || mime in documents
     fun fromFilename(filename: String): String? = when (filename.substringAfterLast('.', "").lowercase()) {
         "md", "log", "yaml", "yml", "toml", "kt", "py", "js", "ts" -> "text/plain"

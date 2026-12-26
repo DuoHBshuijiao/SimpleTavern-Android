@@ -33,7 +33,9 @@ data class WebSearchStatus(val version: Int = 1, val configurationVersion: WebSe
     val nativeModes: List<String> = listOf("openai_responses", "anthropic_messages", "gemini_generate_content"))
 @Serializable
 data class WebSearchOptions(val enabled: Boolean = false, val geminiSearch: String? = null, val assistantId: String? = null,
-    val source: String? = null, val searchEnabled: Boolean = true, val fetchEnabled: Boolean = true)
+    val source: String? = null, val searchEnabled: Boolean = true, val fetchEnabled: Boolean = true,
+    /** Per-speaker, process-bound route fingerprints. null preserves one-shot API calls without a prior preview. */
+    val confirmedRoutes: Map<String, String>? = null)
 @Serializable
 data class WebSearchHit(val title: String, val url: String, val snippet: String,
     val publishedAt: String? = null, val truncated: Boolean = false)
